@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -557,10 +558,32 @@ class GithubPrMergeTest(unittest.TestCase):
         graph = self.empty_rules_proof()
         repo = {'private': True, 'full_name': 'Example/project', 'permissions': {'admin': True}}
         limited = {'status': 403, 'value': None, 'detail': ADAPTER.PLAN_LIMIT_MESSAGE}
-        replies = [{'value': value} for value in (repo, {'login': 'fixture'}, {}, {}, graph)]
-        with mock.patch.object(ADAPTER, 'run_json', side_effect=replies) as query, \
-             mock.patch.object(ADAPTER, 'observe_acceptance_authority', return_value=self.acceptance_authority()), \
-             mock.patch.object(ADAPTER, '_optional_api', return_value=limited) as rest:
+        independent_reads = threading.Barrier(4, timeout=5)
+
+        def read_json(argv, cwd):
+            if argv == ['api', 'repos/Example/project']:
+                return {'value': repo}
+            if argv == ['api', 'user']:
+                return {'value': {'login': 'fixture'}}
+            if argv[:3] == ['pr', 'view', '25']:
+                return {'value': {}}
+            if 'query=' + ADAPTER.THREAD_QUERY in argv:
+                independent_reads.wait()
+                return {'value': {}}
+            self.assertIn('query=' + ADAPTER.EMPTY_RULES_QUERY, argv)
+            return {'value': graph}
+
+        def read_rules(**kwargs):
+            independent_reads.wait()
+            return limited
+
+        def read_acceptance(request, cwd):
+            independent_reads.wait()
+            return self.acceptance_authority()
+
+        with mock.patch.object(ADAPTER, 'run_json', side_effect=read_json) as query, \
+             mock.patch.object(ADAPTER, 'observe_acceptance_authority', side_effect=read_acceptance), \
+             mock.patch.object(ADAPTER, '_optional_api', side_effect=read_rules) as rest:
             observed = ADAPTER.observe({
                 'repository': 'Example/project', 'baseBranch': 'main', 'pullRequestNumber': 25,
             }, self.repo)
