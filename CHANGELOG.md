@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.8 - 2026-11-29
+
+- Run independent GitHub merge preflight reads concurrently while preserving the existing evidence checks and deadline.
+
 ## 0.53.7 - 2026-11-28
 
 - Confine advisory absent-projection delivery to the authorized primary target with genuinely absent integration refs. Bind its authority to the exact forge-observed published target, reject local authority elevation and surface blocked layout anomalies in top-level warnings.

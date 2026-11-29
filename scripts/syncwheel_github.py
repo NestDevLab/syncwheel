@@ -2,6 +2,7 @@
 """Fixed GitHub adapter for Syncwheel's plan-first PR merge contract."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 from urllib.parse import quote
@@ -729,30 +730,42 @@ def observe(request, cwd):
         "--json", PR_FIELDS,
     ], cwd)["value"]
 
-    thread_result = run_json([
+    thread_command = [
         "api", "graphql", "-f", f"query={THREAD_QUERY}",
         "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={number}",
-    ], cwd)
-    graph = thread_result["value"]
+    ]
+    # These reads are independent. Keep the evidence and the outer deadline,
+    # but let repeated CLI startup and authentication overlap.
+    with ThreadPoolExecutor(max_workers=4) as reads:
+        thread_query = reads.submit(run_json, thread_command, cwd)
+        protection_query = reads.submit(
+            _optional_api, repo=repository, path=f"repos/{repository}/branches/{base_branch}/protection", cwd=cwd,
+        )
+        rulesets_query = reads.submit(
+            _optional_api, repo=repository, path=f"repos/{repository}/rules/branches/{base_branch}", cwd=cwd,
+        )
+        authority_query = reads.submit(observe_acceptance_authority, request, cwd)
+        graph = thread_query.result()["value"]
+        protection = protection_query.result()
+        rulesets = rulesets_query.result()
+        checks, checks_incomplete = _observed_checks(pr, graph, repository, cwd)
+        try:
+            acceptance_authority = authority_query.result()
+            acceptance_error = None
+        except AdapterError as exc:
+            acceptance_authority, acceptance_error = None, str(exc)
+
     thread_page = (
         (((graph or {}).get("data") or {}).get("repository") or {}).get("pullRequest") or {}
     ).get("reviewThreads") or {}
     threads = thread_page.get("nodes") or []
     threads_truncated = bool((thread_page.get("pageInfo") or {}).get("hasNextPage"))
 
-    protection = _optional_api(repo=repository, path=f"repos/{repository}/branches/{base_branch}/protection", cwd=cwd)
-    rulesets = _optional_api(repo=repository, path=f"repos/{repository}/rules/branches/{base_branch}", cwd=cwd)
-    checks, checks_incomplete = _observed_checks(pr, graph, repository, cwd)
     allow = {
         "squash": bool(repo_info.get("allow_squash_merge")),
         "merge": bool(repo_info.get("allow_merge_commit")),
         "rebase": bool(repo_info.get("allow_rebase_merge")),
     }
-    try:
-        acceptance_authority = observe_acceptance_authority(request, cwd)
-        acceptance_error = None
-    except AdapterError as exc:
-        acceptance_authority, acceptance_error = None, str(exc)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "repository": repository,
