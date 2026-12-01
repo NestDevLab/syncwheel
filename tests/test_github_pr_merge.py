@@ -381,6 +381,184 @@ class GithubPrMergeTest(unittest.TestCase):
         self.assertEqual(plan['status'], 'blocked')
         self.assertTrue(any(item['code'] == 'base_not_in_head' for item in plan['blockers']))
 
+    def configure_merge_policy(self, preferences=None):
+        self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        path = self.repo / '.syncwheel' / 'profile.local.json'
+        profile = json.loads(path.read_text())
+        profile['github_pr_merge'] = self.policy()
+        if preferences is not None:
+            profile['worktree_policy'] = preferences
+        path.write_text(json.dumps(profile))
+
+    def test_behind_follows_github_rules_or_explicit_syncwheel_alignment(self):
+        self.manifest['stacks'][0]['base'] = self.base
+        self.git('switch', '-qc', 'advance-main', self.base)
+        (self.repo / 'later.txt').write_text('later\n')
+        self.git('add', 'later.txt')
+        self.git('commit', '-qm', 'advance main independently')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('switch', 'main-integration')
+        observed = self.observation(decision='APPROVED')
+        observed['pr']['mergeStateStatus'] = 'BEHIND'
+        observed['pr']['baseRefOid'] = self.git('rev-parse', 'origin/main')
+        observed['pr']['checks'][0]['headSha'] = self.head
+
+        def plan(preferences):
+            self.configure_merge_policy(preferences)
+            with mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=observed):
+                return SYNCWHEEL.build_github_pr_merge_plan(
+                    self.repo, self.manifest, self.manifest_path, 'feature', self.args(),
+                )
+
+        normal = plan({})
+        self.assertEqual(normal['status'], 'ready', normal['blockers'])
+        self.assertNotIn('--admin', normal['command'])
+        for preferences in ({'preset': 'strict'}, {'pr_base_alignment': 'required'}):
+            with self.subTest(preferences=preferences):
+                self.assertIn('base_not_in_head', [item['code'] for item in plan(preferences)['blockers']])
+
+        protection = observed['rules']['branchProtection']
+        protection['required_status_checks'] = {'strict': True, 'contexts': ['ci']}
+        observed['pr']['mergeStateStatus'] = 'CLEAN'  # The observed forge rule still applies.
+        self.assertIn('base_not_in_head', [item['code'] for item in plan({})['blockers']])
+        del protection['required_status_checks']
+        observed['rules']['rulesets'] = [{'type': 'required_status_checks', 'parameters': {
+            'strict_required_status_checks_policy': True, 'required_status_checks': [{'context': 'ci'}],
+        }}]
+        blocked = plan({'pr_base_alignment': 'forge'})
+        self.assertIn('base_not_in_head', [item['code'] for item in blocked['blockers']])
+        self.assertEqual(blocked['executionPolicy']['sources']['pr_base_alignment'], 'floor')
+
+        observed['rules']['rulesets'][0]['parameters']['strict_required_status_checks_policy'] = False
+        observed['pr']['checks'] = []
+        self.assertIn('required_check_missing', [item['code'] for item in plan({})['blockers']])
+        observed['pr']['mergeable'] = 'CONFLICTING'
+        self.assertIn('not_mergeable', [item['code'] for item in plan({})['blockers']])
+
+    def test_merge_pr_from_clean_lane_preserves_primary_index_and_files(self):
+        self.configure_merge_policy({})
+        self.git('add', '.syncwheel/manifest.json')
+        self.git('commit', '-qm', 'Track canonical manifest')
+        lane = self.tmp / 'lane'
+        lane_branch = 'syncwheel/lane/merge-test'
+        self.git('worktree', 'add', '-qb', lane_branch, str(lane), self.head)
+        registry, registry_path = SYNCWHEEL.load_governed_worktree_registry(self.repo)
+        registry['lanes'].append({
+            'id': 'merge-test', 'path': str(lane), 'branch': lane_branch, 'target': 'feature',
+            'owner': 'test', 'base': self.head, 'state': 'active', 'full': False,
+            'created_at': '2025-01-01T00:00:00+00:00', 'lease_expires_at': '2099-01-01T00:00:00+00:00',
+        })
+        SYNCWHEEL.save_governed_worktree_registry(self.repo, registry)
+        profile = self.repo / '.syncwheel' / 'profile.local.json'
+        observed = self.observation(decision='APPROVED')
+        observed['pr']['mergeStateStatus'] = 'CLEAN'
+        merged = self.observation(state='MERGED', decision='APPROVED')
+        merged['pr']['mergeCommit'] = self.head
+
+        def cli(*extra, path=lane):
+            output, error = io.StringIO(), io.StringIO()
+            args = ['syncwheel', 'stack', 'merge-pr', 'feature', '--repo', str(path),
+                    '--manifest', str(self.manifest_path), '--json', *extra]
+            with mock.patch.object(os.sys, 'argv', args), contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stderr(error):
+                result = SYNCWHEEL.main()
+            return result, json.loads(output.getvalue()) if output.getvalue() else error.getvalue()
+
+        def apply(plan):
+            return cli('--apply', '--operation-id', plan['operationId'], '--plan-digest', plan['planDigest'])
+
+        def snapshot():
+            return (self.repo.joinpath('.git/index').read_bytes(), self.repo.joinpath('base.txt').read_bytes(),
+                    self.manifest_path.read_bytes(), self.git('rev-parse', 'HEAD'), registry_path.read_bytes())
+
+        def unmerge(path, name):
+            old_blob = subprocess.check_output(['git', 'rev-parse', f'HEAD:{name}'], cwd=path, text=True).strip()
+            new_blob = subprocess.check_output(['git', 'rev-parse', f':{name}'], cwd=path, text=True).strip()
+            subprocess.run(['git', 'update-index', '--index-info'], cwd=path, text=True, check=True,
+                           input=f'0 {"0" * len(old_blob)}\t{name}\n'
+                                 f'100644 {old_blob} 1\t{name}\n'
+                                 f'100644 {new_blob} 2\t{name}\n'
+                                 f'100644 {old_blob} 3\t{name}\n')
+            self.assertTrue(subprocess.check_output(['git', 'ls-files', '-u', '--', name], cwd=path))
+
+        def adapter(_root, request):
+            if request['operation'] == 'observe_acceptance_authority':
+                return observed
+            if request['operation'] == 'merge':
+                self.assertFalse(request['admin'])
+                self.assertEqual(request['headSha'], self.head)
+                return {'ok': True}
+            return merged if adapter.merged else observed
+
+        adapter.merged = False
+        with mock.patch.dict(os.environ, {'SYNCWHEEL_UPDATE_MODE': 'off'}):
+            for state in ('staged', 'unmerged'):
+                with self.subTest(state=state):
+                    product = self.repo / 'base.txt'
+                    product.write_text('primary work\n')
+                    self.git('add', 'base.txt')
+                    if state == 'unmerged':
+                        unmerge(self.repo, 'base.txt')
+                    before = snapshot()
+                    with mock.patch.object(SYNCWHEEL, 'github_adapter_request', side_effect=adapter) as gateway:
+                        rc, plan = cli()
+                        self.assertEqual(rc, 0, plan)
+                        self.assertEqual(plan['status'], 'ready', plan['blockers'])
+                        self.assertIn('unrelated_primary_index', [item['code'] for item in plan['warnings']])
+                        self.assertEqual(snapshot(), before)
+                        for preferences in ({'preset': 'strict'}, {'pr_primary_index': 'required'}):
+                            self.configure_merge_policy(preferences)
+                            rc, error = apply(plan)
+                            self.assertEqual(rc, 2)
+                            self.assertIn('primary checkout has index changes or conflicts', error)
+                            self.assertEqual(snapshot(), before)
+                        self.configure_merge_policy({})
+                        (lane / 'feature.txt').write_text('dirty lane\n')
+                        subprocess.run(['git', 'add', 'feature.txt'], cwd=lane, check=True)
+                        unmerge(lane, 'feature.txt')
+                        rc, error = apply(plan)
+                        self.assertEqual(rc, 2)
+                        self.assertIn('use a clean governed lane', error)
+                        subprocess.run(['git', 'restore', '--source=HEAD', '--staged', '--worktree', 'feature.txt'],
+                                       cwd=lane, check=True)
+                        self.assertEqual(cli(path=self.repo)[0], 2)
+                        hook = self.repo / '.git/hooks/reference-transaction'
+                        hook.write_text('#!/bin/sh\nexit 0\n')
+                        hook.chmod(0o755)
+                        try:
+                            rc, error = apply(plan)
+                            self.assertEqual(rc, 2)
+                            self.assertIn('unverified reference-transaction hook', error)
+                        finally:
+                            hook.unlink()
+                        if state == 'unmerged':
+                            # Dispatch the exact merge once, then return its observable receipt.
+                            def merge_and_observe(root, request):
+                                value = adapter(root, request)
+                                if request['operation'] == 'merge':
+                                    adapter.merged = True
+                                return value
+                            gateway.side_effect = merge_and_observe
+                            rc, result = apply(plan)
+                            self.assertEqual(rc, 0, result)
+                            self.assertEqual(result['status'], 'succeeded')
+                            self.assertEqual(snapshot(), before)
+                            receipts = SYNCWHEEL.load_ledger_events(self.repo, self.manifest_path)
+                            self.assertEqual(receipts[-1]['type'], 'github_pr_merge_receipt')
+                    self.assertEqual(snapshot(), before)
+            # Even an otherwise clean lane must not consume a staged control manifest.
+            self.manifest_path.write_text(self.manifest_path.read_text() + '\n')
+            self.git('add', '.syncwheel/manifest.json')
+            unmerge(self.repo, '.syncwheel/manifest.json')
+            for preferences in ({}, {'preset': 'strict'}):
+                profile.write_text(json.dumps({
+                    **json.loads(profile.read_text()), 'worktree_policy': preferences,
+                }))
+                rc, error = cli()
+                self.assertEqual(rc, 2)
+                self.assertIn('control manifest is dirty', error)
+
     def test_failed_check_blocks_and_never_selects_bypass(self):
         self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
         self.manifest_path.write_text(json.dumps(self.manifest, indent=2) + '\n')

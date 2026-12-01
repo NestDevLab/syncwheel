@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.53.10 - 2026-12-01
+
+- Let GitHub govern PR base alignment by default and retain explicit and strict alignment checks.
+- Allow a clean governed lane to plan and apply a PR merge with unrelated primary index changes, while keeping control-state and strict-policy refusals.
+
 ## 0.53.8 - 2026-11-29
 
 - Run independent GitHub merge preflight reads concurrently while preserving the existing evidence checks and deadline.
