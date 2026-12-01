@@ -5820,6 +5820,35 @@ with module.coordination_publication_lock(Path(repo_path)):
         self.assertEqual(draft['state'], 'draft')
         self.assertEqual(state['managed_refs']['refs/heads/pr/feature-a'], feature_sha)
 
+    def ownership_error_for_stack_push(self, foreign_branch):
+        origin = self.create_remote()
+        repo = self.clone(origin, 'publisher')
+        self.init_coordinated(repo)
+        self.run_cli(repo, 'int', 'push')
+        tip = self.commit_on_branch(repo, 'pr/feature', 'feature.txt')
+        self.run_cli(repo, 'stack', 'create', 'feature', tip, '--branch', 'pr/feature')
+        module = self.load_module()
+        _, foreign = self.remote_state(origin)
+        foreign['coordination_id'] = 'other-team'
+        foreign['managed_refs'] = {foreign_branch: tip}
+        foreign['claims'] = {}
+        foreign_tip = module.create_coordination_state_commit(repo, foreign)
+        self.git(repo, 'push', '--no-verify', 'origin',
+                 f'{foreign_tip}:refs/heads/syncwheel/state/other-team')
+        return self.run_cli(repo, 'stack', 'push', 'feature', '--dry-run', expected=2).stderr
+
+    def test_stack_push_reports_conflict_on_requested_branch(self):
+        error = self.ownership_error_for_stack_push('refs/heads/pr/feature')
+        self.assertIn('other-team: refs/heads/pr/feature', error)
+        self.assertIn('Requested branch refs/heads/pr/feature is part of this ownership conflict', error)
+        self.assertNotIn('selective coordination compose', error)
+
+    def test_stack_push_reports_conflict_on_another_managed_branch(self):
+        error = self.ownership_error_for_stack_push('refs/heads/integration/shared')
+        self.assertIn('other-team: refs/heads/integration/shared', error)
+        self.assertIn('Requested branch refs/heads/pr/feature is outside this ownership conflict', error)
+        self.assertIn('Check whether a selective coordination compose plan applies', error)
+
     def test_coordination_domains_cannot_claim_the_same_managed_ref(self):
         origin = self.create_remote()
         first = self.clone(origin, 'owner-one')

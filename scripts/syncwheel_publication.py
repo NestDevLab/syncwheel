@@ -266,7 +266,7 @@ class PublicationStates(Protocol):
     def remote_ref_tips(self, remote, refs): ...
     def coordination_state_control_manifest(self, state, remote=None): ...
     def coordination_state_from_commit(self, commit, expected_id=None, claims_mode='advisory'): ...
-    def require_exclusive_coordination_ownership(self, config, managed_refs, expected_state_refs=None, *, fetch=True): ...
+    def require_exclusive_coordination_ownership(self, config, managed_refs, expected_state_refs=None, *, fetch=True, requested_ref=None): ...
     def verify_coordination_state_manifest_digest(self, state, remote=None): ...
 
 
@@ -1340,7 +1340,8 @@ class PublicationCoordinator:
                         )
                     manifest = recovered_source
         changed_refs = dict(changed_refs)
-        stack_scope = _publication_policy.stack_publication_source_refs(manifest, scope) is not None
+        stack_refs = _publication_policy.stack_publication_source_refs(manifest, scope)
+        stack_scope = stack_refs is not None
         publication_manifest = publication_manifest or manifest
         integration_ref = f"refs/heads/{manifest['integration']['branch']}"
         if recovery_state.get('recovered') and not stack_scope:
@@ -1469,6 +1470,7 @@ class PublicationCoordinator:
             config,
             selective.required_ref_values(dict.fromkeys(managed), ref_validation_scope),
             expected_state_refs=expected_coordination_state_refs,
+            requested_ref=next(iter(stack_refs)) if stack_scope else None,
         )
         claim_refs = {ref: coordination_claim_ref(ref) for ref in touched_refs}
         observation_refs = list(dict.fromkeys([*managed, *claim_refs.values()]))
