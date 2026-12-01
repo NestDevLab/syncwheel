@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.9 - 2026-12-01
+
+- Explain whether a branch requested for stack publication is involved in a reported ownership conflict.
+
 ## 0.53.8 - 2026-11-29
 
 - Run independent GitHub merge preflight reads concurrently while preserving the existing evidence checks and deadline.
