@@ -465,8 +465,9 @@ class GithubPrMergeTest(unittest.TestCase):
                 result = SYNCWHEEL.main()
             return result, json.loads(output.getvalue()) if output.getvalue() else error.getvalue()
 
-        def apply(plan):
-            return cli('--apply', '--operation-id', plan['operationId'], '--plan-digest', plan['planDigest'])
+        def apply(plan, path=lane):
+            return cli('--apply', '--operation-id', plan['operationId'], '--plan-digest', plan['planDigest'],
+                       path=path)
 
         def snapshot():
             return (self.repo.joinpath('.git/index').read_bytes(), self.repo.joinpath('base.txt').read_bytes(),
@@ -522,7 +523,7 @@ class GithubPrMergeTest(unittest.TestCase):
                         self.assertIn('use a clean governed lane', error)
                         subprocess.run(['git', 'restore', '--source=HEAD', '--staged', '--worktree', 'feature.txt'],
                                        cwd=lane, check=True)
-                        self.assertEqual(cli(path=self.repo)[0], 2)
+                        self.assertEqual(apply(plan, path=self.repo)[0], 2)
                         hook = self.repo / '.git/hooks/reference-transaction'
                         hook.write_text('#!/bin/sh\nexit 0\n')
                         hook.chmod(0o755)

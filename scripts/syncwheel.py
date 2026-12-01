@@ -6118,7 +6118,7 @@ def github_pr_merge_control_root(repo_root, manifest_path):
     return repo_root
 
 
-def github_pr_merge_primary_index(repo_root, manifest_path, stack_id, report):
+def github_pr_merge_primary_index(repo_root, manifest_path, stack_id, report, *, applying):
     """Allow only an isolated merge command to leave a busy primary index alone."""
     shared_path = primary_authority_manifest_path(repo_root)
     primary = shared_path.parent.parent
@@ -6128,20 +6128,27 @@ def github_pr_merge_primary_index(repo_root, manifest_path, stack_id, report):
     control_paths = [(primary, ('.syncwheel', '.gitignore'))]
     if selected.is_relative_to(control_root) and selected != shared_path:
         control_paths.append((control_root, (str(selected),)))
+    primary_preview = repo_root == primary and not applying
     for root, paths in control_paths:
-        status = git(root, '-c', 'core.fsmonitor=false', 'status', '--porcelain',
-                     '--untracked-files=no', '--', *paths, env=no_index_write)
-        if status.stdout:
+        if primary_preview:
+            # Preview can diagnose a non-conflicted working manifest. Apply
+            # never uses that preview to authorize a dirty control checkout.
+            changed = git(root, 'ls-files', '-u', '--', *paths, env=no_index_write)
+        else:
+            changed = git(root, '-c', 'core.fsmonitor=false', 'status', '--porcelain',
+                          '--untracked-files=no', '--', *paths, env=no_index_write)
+        if changed.stdout:
             raise SyncwheelError(dirty_primary_control_manifest_refusal(root))
 
     indexed = git(primary, '-c', 'core.fsmonitor=false', 'diff', '--cached',
                   '--name-only', '-z', '--', env=no_index_write)
-    if not indexed.stdout:
+    requires_clean_index = report['effective']['pr_primary_index'] == 'required'
+    if not indexed.stdout or (primary_preview and not requires_clean_index):
         if any(pending_control_manifest_intents(load_ledger_events(root, path))
                for root, path in dict.fromkeys(((control_root, selected), (primary, shared_path)))):
             raise SyncwheelError('control manifest recovery is pending; recover it before stack merge-pr')
         return None
-    if repo_root == primary or report['effective']['pr_primary_index'] == 'required':
+    if repo_root == primary or requires_clean_index:
         raise SyncwheelError('primary checkout has index changes or conflicts')
 
     registry, _ = load_governed_worktree_registry(repo_root)
@@ -6212,7 +6219,9 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
         policy['integration'] = selected_preferences['integration_validation']
     stack = require_stack(manifest, stack_id)
     blockers = []
-    primary_index_warning = github_pr_merge_primary_index(repo_root, manifest_path, stack_id, execution_report)
+    primary_index_warning = github_pr_merge_primary_index(
+        repo_root, manifest_path, stack_id, execution_report, applying=getattr(args, 'apply', False),
+    )
     warnings = [primary_index_warning] if primary_index_warning else []
     source_revision, declared = github_stack_git_preflight(
         repo_root, manifest, stack, blockers, warnings,
@@ -6715,7 +6724,7 @@ def apply_github_pr_merge(args, repo_root, control_root, manifest_path):
     manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
     if manifest is None:
         raise SyncwheelError('GitHub PR merge selected manifest disappeared; preview again')
-    github_pr_merge_primary_index(repo_root, manifest_path, args.stack, execution_policy_report(repo_root))
+    github_pr_merge_primary_index(repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True)
     if not args.operation_id or not args.plan_digest:
         raise SyncwheelError('stack merge-pr --apply requires --operation-id and --plan-digest')
     existing = reconcile_github_pr_merge_operation(
@@ -6745,7 +6754,7 @@ def apply_github_pr_merge(args, repo_root, control_root, manifest_path):
         current_manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
         if current_manifest != manifest:
             raise SyncwheelError('GitHub PR merge selected manifest changed during observation; preview again')
-        github_pr_merge_primary_index(repo_root, manifest_path, args.stack, execution_policy_report(repo_root))
+        github_pr_merge_primary_index(repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True)
         current_authority = resolve_repository_authority(repo_root, current_manifest, manifest_path)
         if current_authority != (plan['authority'], plan['authorityProvenance']):
             raise SyncwheelError('GitHub PR merge authority changed during observation; preview again')
@@ -21034,7 +21043,7 @@ def primary_checkout_preflight(args):
     manifest, _ = _manifest_storage.load_manifest(primary_root, manifest_path)
     if args.func == command_stack_merge_pr:
         args._isolated_pr_merge = github_pr_merge_primary_index(
-            repo_root, selected_path, args.stack, execution_policy_report(repo_root),
+            repo_root, selected_path, args.stack, execution_policy_report(repo_root), applying=args.apply,
         ) is not None
         return
     metadata_scope = False

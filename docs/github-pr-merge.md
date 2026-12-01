@@ -178,7 +178,9 @@ explicitly when invoking from the lane, for example
 The command reads control state, updates only merge receipts and the bounded
 Git fetch state locally, and leaves both checkouts' files and indexes intact.
 It refuses pending control recovery, affected control or manifest changes,
-and an unverified reference-transaction or pre-push hook on this path. The
+and an unverified reference-transaction or pre-push hook on this path.
+A primary-checkout preview can still diagnose a non-conflicted working
+manifest. Apply rechecks the index and control files independently. The
 `strict` preset and `--pr-primary-index required` also block on unrelated
 primary index changes. The guard for shared `int rebuild` and other operations
 that depend on the primary checkout still applies.
