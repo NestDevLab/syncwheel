@@ -627,6 +627,8 @@ def build_parser(commands, version):
     worktree_release_p = worktree_sub.add_parser('release', parents=[common])
     worktree_release_p.add_argument('lane')
     worktree_release_p.add_argument('--reason', required=True, help='why this dead or abandoned lane is being released')
+    worktree_release_p.add_argument('--existing-private-branch', metavar='BRANCH',
+                                    help='reuse an exact tip already at this branch on the canonical private GitHub remote')
     worktree_release_p.add_argument('-a', '--apply', action='store_true', help='create any recovery ref and remove the released lane record')
     worktree_release_p.add_argument('-j', '--json', action='store_true')
     worktree_release_p.set_defaults(func=commands['command_worktree_release'])

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.53.14 - 2026-12-02
+
+- Isolate worktree test fixtures from machine-wide Git filter settings. Continue testing explicit filter refusals in the fixture itself.
+
+## 0.53.13 - 2026-12-02
+
+- Preserve local files beneath uninitialized submodules when releasing a worktree using an existing private branch. Refuse submodule paths with local contents, symlinks, or mount boundaries.
+
+## 0.53.12 - 2026-12-02
+
+- Release a clean governed worktree using an existing branch at the exact lane tip on the canonical private GitHub remote. Verify custody and local worktree state before removal and during retries.
+
 ## 0.53.11 - 2026-12-02
 
 - Authorize GitHub merge exceptions only when the authenticated destination branch grants them and the local profile selects them. Default to no exceptions and stop a PR from using an exception to change the shared policy. Refuse administrative merges because GitHub cannot atomically verify the destination base.

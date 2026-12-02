@@ -34,6 +34,38 @@ YELLOW = '\033[33m'
 
 RESET = '\033[0m'
 
+def descriptor_mount_id(fd):
+    # st_dev cannot distinguish a bind mount of the same filesystem.
+    info = Path(f'/proc/self/fdinfo/{fd}').read_text(encoding='ascii')
+    for line in info.splitlines():
+        if line.startswith('mnt_id:'):
+            return int(line.split(':', 1)[1])
+    raise ValueError('mount identity is unavailable')
+
+
+def prove_empty_gitlink(root, name):
+    parts = name.split('/')
+    if any(not part or part in {'.', '..'} or part.casefold() == '.git' for part in parts):
+        raise ValueError('invalid gitlink path')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        mount = descriptor_mount_id(fd)
+        for part in parts:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                return
+            os.close(fd)
+            fd = child
+            if descriptor_mount_id(fd) != mount:
+                raise ValueError('gitlink crosses a mount boundary')
+        if os.listdir(fd):
+            raise ValueError('gitlink directory contains local files')
+    finally:
+        os.close(fd)
+
+
 GOVERNED_WORKTREE_REGISTRY_VERSION = 1
 
 GOVERNED_WORKTREE_LOCK_TIMEOUT_SECONDS = 5
@@ -234,6 +266,8 @@ def governed_worktree_reaped_payload(lane, reason='expired'):
         'operation_token': lane.get('cleanup_operation_token'),
         'cleanup_tip': lane.get('cleanup_tip'),
         'path': lane.get('path'),
+        **({'existing_private_custody': lane['existing_private_custody']}
+           if 'existing_private_custody' in lane else {}),
     }
 
 
@@ -263,6 +297,7 @@ class WorktreeRepository(Protocol):
 
     def git(self, repo_root, *args, check=True, input_text=None, env=None): ...
     def run(self, cmd, cwd=None, check=True, input_text=None, env=None, authorize=True): ...
+    def output_bytes(self, repo_root, *args, ok_codes=(0,)): ...
     def git_common_dir(self, repo_root): ...
     def get_worktrees(self, repo_root): ...
     def find_worktree_record_for_branch(self, repo_root, branch): ...
@@ -968,7 +1003,7 @@ class GovernedWorktrees:
         if worktree and worktree.get('locked') == lock['lock_reason']:
             self.repository.git(repo_root, 'worktree', 'unlock', str(lock['path']), check=False)
 
-    def governed_worktree_final_probe(self, path, anchored_tip, missing_at_classification):
+    def governed_worktree_final_probe(self, path, anchored_tip, missing_at_classification, *, include_ignored=False):
         path = Path(path).resolve(strict=False)
         if missing_at_classification and path.exists():
             return {
@@ -977,24 +1012,110 @@ class GovernedWorktrees:
             }
         if not path.exists():
             return None
-        untracked = self.repository.run(
-            ['git', '-C', str(path), 'ls-files', '--others', '--exclude-standard', '-z'],
-            check=False,
+        read_only = {'GIT_OPTIONAL_LOCKS': '0'}
+        if include_ignored:
+            read_only['GIT_NO_REPLACE_OBJECTS'] = '1'
+        if include_ignored:
+            try:
+                untracked = self.repository.output_bytes(
+                    path, '--no-replace-objects', 'ls-files', '--others', '-z',
+                )
+            except (OSError, SyncwheelError):
+                return {'code': 'unavailable', 'remedy': 'could not read local worktree files'}
+        else:
+            untracked_result = self.repository.run(
+                ['git', '-C', str(path), 'ls-files', '--others', '--exclude-standard', '-z'],
+                check=False, env=read_only,
+            )
+            if untracked_result.returncode:
+                return {
+                    'code': 'unavailable',
+                    'remedy': 'restore the worktree before retrying cleanup',
+                }
+            untracked = untracked_result.stdout
+        if include_ignored:
+            admin = self.governed_worktree_admin_dir_for_path(path)
+            if admin is None:
+                return {'code': 'unavailable', 'remedy': 'could not verify the linked worktree administration'}
+            for marker in ('HEAD.lock', 'index.lock', 'MERGE_HEAD', 'MERGE_MSG', 'CHERRY_PICK_HEAD',
+                           'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_LOG', 'AUTO_MERGE'):
+                if os.path.lexists(Path(admin) / marker):
+                    return {
+                        'code': 'git_operation_in_progress',
+                        'remedy': f'preserve the interrupted Git operation ({marker}) before release',
+                    }
+            filters = self.repository.run(
+                ['git', '-C', str(path), 'config', '--get-regexp', r'^filter\.'],
+                check=False, env={'GIT_OPTIONAL_LOCKS': '0'},
+            )
+            if filters.returncode != 1 or filters.stdout:
+                return {
+                    'code': 'git_filters_unverified',
+                    'remedy': 'preserve worktree bytes separately when custom Git filters are configured',
+                }
+            try:
+                submodules = self.repository.output_bytes(
+                    path, '--no-replace-objects', 'submodule', 'status', '--recursive',
+                )
+                linked = self.repository.output_bytes(
+                    path, '--no-replace-objects', 'ls-tree', '-r', '-z', anchored_tip,
+                )
+            except (OSError, SyncwheelError):
+                return {'code': 'unavailable', 'remedy': 'could not read anchored submodule paths'}
+            if submodules and not submodules.endswith(b'\n'):
+                return {'code': 'unavailable', 'remedy': 'could not read anchored submodule status'}
+            if any(line and not line.startswith(b'-') for line in submodules.split(b'\n')):
+                return {
+                    'code': 'submodule_recovery_required',
+                    'remedy': 'preserve initialized submodules separately before retiring this worktree',
+                }
+            if linked and not linked.endswith(b'\0'):
+                return {'code': 'unavailable', 'remedy': 'could not enumerate anchored submodule paths'}
+            for entry in linked.split(b'\0')[:-1]:
+                if not entry.startswith(b'160000 '):
+                    continue
+                _, separator, raw_name = entry.partition(b'\t')
+                if not separator:
+                    return {'code': 'unavailable', 'remedy': 'could not read an anchored submodule path'}
+                name = os.fsdecode(raw_name)
+                try:
+                    prove_empty_gitlink(path, name)
+                except (AttributeError, OSError, ValueError):
+                    return {
+                        'code': 'submodule_recovery_required',
+                        'remedy': f'preserve local data or resolve the unsafe submodule path {name!r} before release',
+                    }
+        git_prefix = ['git', '-C', str(path)]
+        diff = ['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
+        staged = self.repository.run(
+            [*git_prefix, *diff, '--cached', anchored_tip, '--'], check=False, env=read_only,
         )
-        if untracked.returncode != 0:
-            return {
-                'code': 'unavailable',
-                'remedy': 'restore the worktree before retrying cleanup',
-            }
-        # A clean index built from the anchored tree has no cached stat data.
-        # Porcelain diff verifies the bytes without refreshing the real index.
-        diff = ['git', '-C', str(path), 'diff', '--quiet', '--no-ext-diff', '--no-textconv',
-                '--ignore-submodules=none']
-        staged = self.repository.run([*diff, '--cached', anchored_tip, '--'],
-                                     check=False, env={'GIT_OPTIONAL_LOCKS': '0'})
-        tracked = self.repository.run([*diff, anchored_tip, '--'],
-                                      check=False, env={'GIT_OPTIONAL_LOCKS': '0'})
-        if untracked.stdout or staged.returncode != 0 or tracked.returncode != 0:
+        if include_ignored:
+            # Read the anchored tree into a new index with no cached stat or
+            # sparse flags. The live index can hide modified working bytes.
+            fresh_git = [
+                *git_prefix, '-c', 'core.fsmonitor=false', '-c', 'core.filemode=true',
+                '-c', 'core.ignoreStat=false', '-c', 'core.splitIndex=false',
+            ]
+            with tempfile.TemporaryDirectory(prefix='syncwheel-cleanup-index-') as index_dir:
+                index_env = {**read_only, 'GIT_INDEX_FILE': str(Path(index_dir) / 'index')}
+                setup = self.repository.run(
+                    [*fresh_git, 'read-tree', '--no-sparse-checkout', anchored_tip],
+                    check=False, env=index_env,
+                )
+                if setup.returncode:
+                    return {
+                        'code': 'unavailable',
+                        'remedy': 'could not prepare an independent worktree comparison index',
+                    }
+                tracked = self.repository.run(
+                    [*fresh_git, *diff, anchored_tip, '--'], check=False, env=index_env,
+                )
+        else:
+            tracked = self.repository.run(
+                [*git_prefix, *diff, anchored_tip, '--'], check=False, env=read_only,
+            )
+        if untracked or staged.returncode != 0 or tracked.returncode != 0:
             return {
                 'code': 'dirty',
                 'remedy': 'the worktree became dirty before removal; retain or commit its changes, then retry release',
@@ -1076,6 +1197,8 @@ class GovernedWorktrees:
         manifest_path=None,
         event_type='governed_worktree_reaped',
         event_reason='expired',
+        *,
+        existing_private_custody=None,
     ):
         repo_root = self.repository.root
         if lane['state'] == 'reaped' and lane.get('pending_reason') == 'ledger_pending':
@@ -1148,6 +1271,28 @@ class GovernedWorktrees:
                 'current_directory',
                 'leave the lane directory, then run a Syncwheel mutation again',
             )
+
+        recorded_custody = lane.get('existing_private_custody')
+        selected_custody = existing_private_custody or recorded_custody
+        if selected_custody is not None:
+            if not isinstance(selected_custody, dict) or not selected_custody.get('tip'):
+                return fail_before_ref_change('archive_push_failed', 'invalid recorded private branch custody')
+            if (self.governed_worktree_cleanup_tip(lane) != selected_custody['tip']
+                    or current_tip not in {None, selected_custody['tip']}):
+                return fail_before_ref_change(
+                    'branch_advanced', 'private branch custody does not match the lane recovery tip',
+                )
+            if path_exists:
+                custody_probe = self.governed_worktree_final_probe(
+                    path, selected_custody['tip'], False, include_ignored=True,
+                )
+                if custody_probe:
+                    return fail_before_ref_change(custody_probe['code'], custody_probe['remedy'])
+        if existing_private_custody and not recorded_custody:
+            lane['existing_private_custody'] = existing_private_custody
+            if lane.get('cleanup_idempotency_key'):
+                lane['cleanup_supersedes_key'] = lane.pop('cleanup_idempotency_key')
+                lane.pop('cleanup_operation_token', None)
 
         branch_advanced_pending = lane.get('pending_reason') == 'branch_advanced'
         retrying_advanced = bool(
@@ -1282,7 +1427,9 @@ class GovernedWorktrees:
                 'remedy': 'the locked Git worktree registration changed; inspect it before retrying release',
             }
 
-        final_probe = self.governed_worktree_final_probe(path, anchored_tip, not path_exists)
+        final_probe = self.governed_worktree_final_probe(
+            path, anchored_tip, not path_exists, include_ignored=selected_custody is not None,
+        )
         if final_probe:
             lane['pending_reason'] = 'worktree_remove_failed'
             lane['cleanup_failure'] = final_probe['code']
@@ -1292,6 +1439,28 @@ class GovernedWorktrees:
 
         if lock and not lock.get('registration_removed'):
             self.observer.governed_worktree_cleanup_checkpoint('before_worktree_remove')
+            if selected_custody is not None:
+                # The earlier proof guarded local ref deletion. This read
+                # independently guards the last destructive worktree action.
+                custody_failure = self.repository.archive_governed_worktree_tip(
+                    repo_root, manifest, lane, anchored_tip,
+                )
+                if not custody_failure:
+                    custody_failure = self.governed_worktree_final_probe(
+                        path, anchored_tip, not path_exists, include_ignored=True,
+                    )
+                if not custody_failure and not self.governed_worktree_registration_matches(
+                        lane, path, lock['admin_dir'], lock['lock_reason']):
+                    custody_failure = {
+                        'code': 'registration_mismatch',
+                        'remedy': 'the locked Git worktree registration changed during custody verification',
+                    }
+                if custody_failure:
+                    lane['pending_reason'] = 'worktree_remove_failed'
+                    lane['cleanup_failure'] = custody_failure['code']
+                    if persist:
+                        persist()
+                    return False, {**status, **custody_failure}
             try:
                 removal = self.repository.run(
                     ['git', 'worktree', 'remove', '--force', '--force', str(path)],
