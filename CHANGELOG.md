@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.11 - 2026-12-02
+
+- Authorize GitHub merge exceptions only when the authenticated destination branch grants them and the local profile selects them. Default to no exceptions and stop a PR from using an exception to change the shared policy. Refuse administrative merges because GitHub cannot atomically verify the destination base.
+
 ## 0.53.10 - 2026-12-01
 
 - Let GitHub govern PR base alignment by default and retain explicit and strict alignment checks.

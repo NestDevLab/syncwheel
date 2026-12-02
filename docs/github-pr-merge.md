@@ -16,34 +16,34 @@ record an independent technical verdict at the exact head. A truthful same-accou
 GitHub `COMMENT` records that result; it does not satisfy a distinct-identity
 approval rule. Never invent an identity or change governance implicitly.
 
-A private `allowed_bypasses: [required_reviews]` policy is usable only after explicit
-authorization for the repository, permitted bases, merge actor and source provenance.
-Inspect authority and `repo pr-merge-policy status --json` before selecting it;
-configuration is not itself authorization. The operator must verify independent technical READY and green CI externally
-at the exact SHA; a legacy policy may allow `checks: "none"`, so planner readiness
-alone does not prove those conditions. The plan must have no other blockers and
-select only the proven formal-review path. The planner does not ingest or
-authenticate a subagent's verdict. Changes requested, unresolved threads, conflicts, stale bases,
-merge queues and unknown observations still block. Explicit human-gated governance
-remains binding. Operational execution preferences currently clear these legacy
-bypasses: `disabled` or `minimal` does not enable this exception.
+A merge exception requires an explicit grant in
+`.syncwheel/pr-merge-policy.json` on the live GitHub target branch. Syncwheel
+authenticates the target repository and checks the exact base SHA and tree.
+A missing file means no exceptions. An unreadable, invalid or unverifiable
+policy blocks the plan. For example, a repository owner may publish:
 
-The fixed adapter emits the equivalent of this command only for the reviewed,
-preauthorized admin-review path (shown with a squash policy):
-
-```sh
-gh pr merge "$PR" --repo "$REPO" --squash --admin --match-head-commit "$REVIEWED_SHA"
+```json
+{"version": 1, "allowed_bypasses": ["private_free_rules"]}
 ```
 
-`--admin` is a broad GitHub permission, not a review-only capability; it can bypass
-other branch requirements server-side. It is non-default, grants no permissions
-and is safe here only within the proven, authorized planner scope. For managed
-work, use the digest-bound `stack merge-pr` plan/apply below rather than copying
-this command after a refusal. The adapter never adds `--delete-branch`.
-For already authorized native maintenance, the same explicit scope and evidence
-are required before choosing this command; the maintenance exception alone does
-not authorize it. Preserve audit, exact-head merge readback and ordinary
-reconciliation without a second merge after an uncertain response.
+The local `github_pr_merge.allowed_bypasses` list selects a subset of the
+shared grant. An empty list selects none. A legacy local entry outside the
+shared grant blocks the plan and must be removed from the local configuration
+before retrying. A PR that changes the shared policy must use the ordinary
+merge path, so it cannot use an exception to change its own authority.
+The plan records `sharedMergePolicy` (path, base SHA, blob SHA and grants) and
+the effective exceptions in `policy.allowed_bypasses`. Apply rechecks the
+policy before the merge. `repo pr-merge-policy status --json` inspects local
+configuration; use `stack merge-pr --help` and the merge preview to inspect
+the effective grant.
+
+GitHub supports matching the candidate head at merge time but does not support
+an atomic predicate on the destination base for this transport. Syncwheel
+therefore blocks a requested `required_reviews` exception even if both policies
+declare it. The adapter rejects administrative merge requests. Use the normal
+required review process. Changes requested, unresolved threads, conflicts,
+stale bases, merge queues and unknown observations remain blocking. Operational
+execution preferences continue to clear legacy local exception selections.
 
 ## Configure the private policy
 
@@ -61,10 +61,9 @@ syncwheel repo pr-merge-policy set github \
   --checks all
 ```
 
-The example authorizes no bypasses. Add `--allow-bypass required_reviews` only
-when an administrator review bypass is explicitly authorized; an unmet review
-otherwise blocks the merge. `--allow-bypass private_free_rules` is independent
-and must also be explicitly configured.
+The example selects no exceptions. Select `--allow-bypass private_free_rules`
+only when the authenticated shared policy grants it. This fallback retains
+GitHub server-side enforcement.
 
 Review the JSON preview, then repeat with `--apply`. Inspect or remove the
 policy with:
@@ -167,8 +166,7 @@ honors observed branch protection and ruleset requirements for an up-to-date
 head, including when a separate status observation has yet to reflect them.
 Conflicts, required checks and other forge gates remain in force. The
 `strict` execution preset and `--pr-base-alignment required` also require
-the PR head to contain the live delivery base. A legacy admin review bypass
-requires alignment as well.
+the PR head to contain the live delivery base.
 
 For `stack merge-pr` from the clean governed lane for that stack, unrelated
 staged changes and conflicts in the primary index produce an
@@ -209,8 +207,8 @@ syncwheel stack merge-pr STACK \
 ```
 
 The fixed adapter invokes only `gh pr merge`, pins the operation with
-`--match-head-commit`, and never deletes the remote branch. `--admin` is added
-only when GitHub proves that required reviews are the sole remaining blocker.
+`--match-head-commit`, refuses administrative merges, and never deletes the
+remote branch.
 CI failures, conflicts, stale bases, changes requested, unresolved threads,
 merge queues, unknown rules, and unrecognized states always stop the plan.
 Unavailable rule APIs stop the plan unless complete alternative observation

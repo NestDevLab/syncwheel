@@ -822,10 +822,9 @@ def merge(request, cwd):
     head_sha = request.get("headSha")
     if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise AdapterError("headSha must be a full commit SHA")
-    admin = request.get("admin") is True
+    if request.get("admin") is True:
+        raise AdapterError("admin merge requires atomic destination base verification, which GitHub does not provide")
     argv = ["pr", "merge", str(number), "--repo", repository, f"--{method}"]
-    if admin:
-        argv.append("--admin")
     argv.extend(["--match-head-commit", head_sha])
     try:
         result = subprocess.run(

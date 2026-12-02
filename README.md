@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.10`
+Current version: `0.53.11`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -844,9 +844,8 @@ Practical meaning:
 
 For repositories that explicitly use `ai-managed` source delivery, the
 optional digest-bound GitHub PR merge path is documented in
-[`docs/github-pr-merge.md`](docs/github-pr-merge.md). Its private policy stays
-clone-local and its admin bypass is limited to required reviews. Its allowed
-bases are exact names or `PREFIX/*` patterns such as `save/*` for release
+[`docs/github-pr-merge.md`](docs/github-pr-merge.md). The versioned target
+branch policy bounds which exceptions a clone may select. Allowed bases are exact names or `PREFIX/*` patterns such as `save/*` for release
 branches. CI is required
 by default; repositories without CI can explicitly select clone-local
 `checks: "none"`, which remains visible as a merge-plan warning. Integration
