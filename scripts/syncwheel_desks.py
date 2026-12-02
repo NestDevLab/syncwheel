@@ -14,6 +14,7 @@ from typing import Protocol
 
 from syncwheel_errors import SyncwheelError
 from syncwheel_manifest import canonical_json_digest, manifest_digest, safe_ref_segment
+from syncwheel_worktrees import prove_empty_gitlink
 
 
 class DeskRepository(Protocol):
@@ -215,17 +216,19 @@ class DeskLifecycle:
                 'staged': staged, 'working': working,
                 'receipt': write_blob(json.dumps(snapshot, sort_keys=True).encode())}
 
-    def clean_snapshot(self, path, tip, registry, stopped, *, record=None, device=None):
+    def clean_snapshot(self, path, tip, registry, stopped, *, stack=None, record=None, device=None):
         stopped(path)
-        stack = {'id': record['stack'], 'branch': record['branch']} if record else None
+        legacy = stack is not None and record is None
         admin, observed_tip = self.identity(path, stack)
         self.require_no_lane(registry, stack, path, admin)
         common = Path(self.repo.git(self.repo.root, 'rev-parse', '--path-format=absolute',
                                     '--git-common-dir').stdout.strip())
         if (observed_tip != tip or admin.parent != common / 'worktrees' or admin.is_relative_to(path)
+                or (legacy and self.repo.git(path, 'rev-parse', '--path-format=absolute',
+                                             '--git-common-dir').stdout.strip() != str(common))
                 or path.resolve() != path or any(
                     row != record and (row['path'] == str(path) or row['admin'] == str(admin)
-                                       or (record and row['branch'] == record['branch']))
+                                       or (stack and row['branch'] == stack['branch']))
                     for row in registry.get('desks', []))):
             raise SyncwheelError('desk ownership or exact HEAD changed')
         if record:
@@ -240,30 +243,37 @@ class DeskLifecycle:
         reject_desk_mounts(path, admin)
         read_regular(path / '.git')
         tree = self.repo.binary_git(path, '--no-replace-objects', 'ls-tree', '-r', '-z', tip)
-        entries, data = self.scan_checkout(path)
-        anchored = {}
+        anchored, gitlinks = {}, {}
         for entry in tree.split(b'\0')[:-1]:
             fields, name = entry.split(b'\t', 1)
             mode, kind, oid = fields.decode().split()
-            if kind != 'blob':
+            name = os.fsdecode(name)
+            if legacy and (mode, kind) == ('160000', 'commit'):
+                try:
+                    prove_empty_gitlink(path, name)
+                except (OSError, ValueError) as error:
+                    raise SyncwheelError(f'desk gitlink is not an empty directory: {name!r}: {error}') from error
+                gitlinks[name] = (mode, oid)
+            elif kind != 'blob':
                 raise SyncwheelError('integration desk release refuses Git submodules')
-            anchored[os.fsdecode(name)] = (mode, oid)
+            else:
+                anchored[name] = (mode, oid)
         # Compare actual bytes with the pinned tree independently of index flags or filters.
+        entries, data = self.scan_checkout(path)
         compared = {}
         algorithm = 'sha256' if len(tip) == 64 else 'sha1'
         for name, payload in data.items():
             oid = hashlib.new(algorithm, f'blob {len(payload)}\0'.encode() + payload).hexdigest()
             compared[name] = (desk_tree_mode(entries[name]), oid)
-        directories = {str(parent) for name in anchored for parent in Path(name).parents if str(parent) != '.'}
-        if (compared != anchored or set(entries) != set(anchored) | directories
+        expected = set(anchored) | set(gitlinks) | desk_parent_paths({**anchored, **gitlinks})
+        if (compared != anchored or set(entries) != expected
                 or path.lstat().st_mode & 0o7000 or any(entry['mode'] & 0o7000 for entry in entries.values())
                 or self.repo.binary_git(path, 'ls-files', '-u', '--resolve-undo', '-z')
-                or self.repo.git(path, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv',
-                                 tip, '--', check=False, env={'GIT_NO_REPLACE_OBJECTS': '1'}).returncode
-                or self.repo.git(path, 'rev-parse', '--shared-index-path').stdout.strip()):
+                or self.repo.git(path, 'rev-parse', '--shared-index-path').stdout.strip()
+                or not self.clean_index_matches(path, tip, {**anchored, **gitlinks}, legacy)):
             raise SyncwheelError('integration desk has local data or unsupported index state')
         tree_oid = self.repo.binary_git(path, '--no-replace-objects', 'rev-parse', f'{tip}^{{tree}}').strip()
-        files = self.clean_admin_files(admin, tip, tree_oid, allow_auto_merge=record is None)
+        files = self.clean_admin_files(admin, tip, tree_oid, allow_auto_merge=stack is None)
         if self.identity(path, stack) != (admin, tip):
             raise SyncwheelError('desk registration or exact HEAD changed during snapshot')
         checkout_identity = list(file_identity(path))
@@ -272,6 +282,22 @@ class DeskLifecycle:
             raise SyncwheelError('registered desk device or inode changed during snapshot')
         return {'admin': str(admin), 'adminIdentity': admin_identity, 'checkoutIdentity': checkout_identity,
                 'snapshot': canonical_json_digest([entries, encoded_files(files)])}, files
+
+    def clean_index_matches(self, path, tip, anchored, legacy):
+        if not legacy:
+            return not self.repo.git(
+                path, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv',
+                tip, '--', check=False, env={'GIT_NO_REPLACE_OBJECTS': '1'},
+            ).returncode
+        index = self.repo.binary_git(path, 'ls-files', '--stage', '-z')
+        entries = {}
+        for entry in index.split(b'\0')[:-1]:
+            fields, name = entry.split(b'\t', 1)
+            mode, oid, stage = fields.decode().split()
+            if stage != '0':
+                return False
+            entries[os.fsdecode(name)] = (mode, oid)
+        return entries == anchored
 
     def clean_admin_files(self, admin, tip, tree_oid, *, allow_auto_merge):
         allowed = {'HEAD', 'gitdir', 'commondir', 'index', 'ORIG_HEAD',
@@ -463,23 +489,67 @@ class DeskLifecycle:
             raise SyncwheelError('desk removal incomplete or original path occupied')
         return proof
 
-    def release_registered(self, args, manifest, manifest_path, verify_custody, stopped):
-        devices = re.fullmatch(r'([1-9][0-9]*):([1-9][0-9]*)', args.attest_device or '')
-        if not devices or devices[1] == devices[2] or args.legacy_worktree is not None:
-            raise SyncwheelError('private desk release requires --attest-device OLD:CURRENT and a registered desk')
-        device = [int(value) for value in devices.groups()]
+    def require_no_legacy_desk_overlap(self, path, admin, receipts, current_intent):
+        def same_path(value, expected):
+            return isinstance(value, str) and Path(value).is_absolute() and Path(value).resolve() == expected
+
+        def read_directory(directory):
+            if os.path.lexists(directory) and not stat.S_ISDIR(directory.lstat().st_mode):
+                raise SyncwheelError('desk receipt directory is redirected')
+            return sorted(directory.glob('*.json'))
+
+        for receipt in read_directory(receipts):
+            record = json.loads(read_regular(receipt)[0])
+            if same_path(record.get('worktree'), path):
+                raise SyncwheelError('legacy desk overlaps an integration replay receipt')
+
+        intents = self.intent_directory()
+        for directory in (intents, *(intents / kind for kind in ('integration', 'registered', 'legacy'))):
+            for entry in read_directory(directory):
+                if entry == current_intent:
+                    continue
+                intent = read_intent(entry) if directory == intents else json.loads(read_regular(entry)[0])
+                if intent.get('released'):
+                    continue
+                plan = intent['plan']
+                bound_admin = plan.get('admin') or (plan.get('snapshot', {}).get('admin')
+                                                     if directory == intents else None)
+                if same_path(plan.get('path'), path) or same_path(bound_admin, admin):
+                    raise SyncwheelError('legacy desk overlaps another pending desk release')
+
+    def release_private_attached(self, args, manifest, manifest_path, declared, verify_custody, stopped,
+                                 *, canonical_digest=None, receipts=None):
+        legacy = args.legacy_worktree is not None
+        device = None
+        if legacy:
+            if args.attest_device is not None:
+                raise SyncwheelError('--attest-device requires a registered desk')
+            legacy_path = Path(args.legacy_worktree).expanduser().absolute()
+            if legacy_path.resolve() != legacy_path:
+                raise SyncwheelError('desk path must name the exact checkout without symbolic aliases')
+            if self.repo.root.is_relative_to(legacy_path) or manifest_path.is_relative_to(legacy_path):
+                raise SyncwheelError('legacy desk release requires a governing checkout and manifest outside the target')
+        else:
+            devices = re.fullmatch(r'([1-9][0-9]*):([1-9][0-9]*)', args.attest_device or '')
+            if not devices or devices[1] == devices[2]:
+                raise SyncwheelError('private desk release requires --attest-device OLD:CURRENT and a registered desk')
+            device = [int(value) for value in devices.groups()]
         digest = args.plan_digest
         if not args.reason.strip() or (args.apply and (
                 not args.confirm_writers_stopped or not re.fullmatch('[a-f0-9]{64}', digest or ''))):
             raise SyncwheelError('private desk release requires a nonempty reason and a confirmed review digest on apply')
-        intent_dir = self.intent_directory() / 'registered'
+        kind = 'legacy' if legacy else 'registered'
+        intent_dir = self.intent_directory() / kind
         if os.path.lexists(intent_dir) and (intent_dir.is_symlink() or not intent_dir.is_dir()):
-            raise SyncwheelError('registered desk release intent directory is redirected')
+            raise SyncwheelError('private desk release intent directory is redirected')
         binding = {
             'manifest': str(manifest_path), 'manifestDigest': manifest_digest(manifest),
             'stack': args.stack, 'deviceAttestation': device, 'reason': args.reason,
             'privateBranch': args.existing_private_branch,
         }
+
+        if legacy:
+            binding.update(legacyWorktree=str(legacy_path), canonicalManifestDigest=canonical_digest)
 
         def operate(registry):
             matches = [record for record in registry.get('desks', [])
@@ -491,25 +561,31 @@ class DeskLifecycle:
                 if canonical_json_digest(plan) != digest or plan['binding'] != binding:
                     raise SyncwheelError('registered desk release retry must match the reviewed request')
                 record = plan['desk']
+            elif legacy:
+                _, record = self.select(registry, manifest_path, declared, args.legacy_worktree)
+                plan = None
             else:
                 if len(matches) != 1:
                     raise SyncwheelError('private desk release requires one replay desk registered to the canonical manifest')
                 record = matches[0]
                 plan = None
 
-            path = Path(record['path'])
-            stack = {'id': record['stack'], 'branch': record['branch']}
+            path = legacy_path if legacy else Path(record['path'])
+            stack = declared if legacy else {'id': record['stack'], 'branch': record['branch']}
             if any((row['id'] == stack['id']) != (row['branch'] == stack['branch'])
                    for row in manifest.get('stacks', [])):
                 raise SyncwheelError('registered desk branch conflicts with a declared stack')
             if self.pending_release(manifest_path, stack):
                 raise SyncwheelError('a regular desk release is pending; retry its original plan')
-            source_ref = f"refs/heads/{record['branch']}"
+            source_ref = f"refs/heads/{stack['branch']}"
+            expected_matches = [] if legacy else [record]
 
             def check_record():
                 current, _ = self.worktrees.load_governed_worktree_registry()
-                if matches != [record] or current != registry:
+                if matches != expected_matches or current != registry:
                     raise SyncwheelError('registered desk changed after preview; kept its checkout')
+                if legacy:
+                    self.require_no_legacy_desk_overlap(path, Path(plan['admin']), receipts, intent_path)
 
             def custody(tip):
                 if self.repo.ref_tip(self.repo.root, source_ref) != tip:
@@ -521,13 +597,15 @@ class DeskLifecycle:
 
             def snapshot_checkout(current):
                 return self.clean_snapshot(current, plan['tip'] if plan else tip, registry, stopped,
-                                           record=record, device=device)
+                                           stack=stack, record=record, device=device)
 
             def capsule(files):
                 return json.dumps(encoded_files(files), sort_keys=True).encode()
 
             if plan is None:
-                _, tip = self.identity(path, stack)
+                admin, tip = self.identity(path, stack)
+                if legacy:
+                    self.require_no_legacy_desk_overlap(path, admin, receipts, intent_path)
                 observed = custody(tip)
                 snapshot, files = snapshot_checkout(path)
                 oid = self.repo.binary_git(path, 'hash-object', '--stdin',
@@ -542,17 +620,19 @@ class DeskLifecycle:
                 intent = {'plan': plan}
                 self.repo.write_desk_intent(intent_path, intent)
 
-            if matches not in ([], [record]) or any(
-                other != record and any(other[key] == record[key] for key in ('path', 'admin', 'branch'))
+            if matches not in ([], expected_matches) or any(
+                other != record and (other['path'] == plan['path'] or other['admin'] == plan['admin']
+                                     or other['branch'] == stack['branch'])
                 for other in registry.get('desks', [])
             ):
                 raise SyncwheelError('registered desk record was replaced or overlaps another desk')
-            persist = self.worktrees.governed_worktree_registry_cas_persister(registry)
+            if record:
+                persist = self.worktrees.governed_worktree_registry_cas_persister(registry)
             proof = self.retire_clean_desk(
-                intent_path, intent, 'registered', custody, stopped, snapshot_checkout,
+                intent_path, intent, kind, custody, stopped, snapshot_checkout,
                 capsule, check_record,
             )
-            if record in registry.get('desks', []):
+            if record and record in registry.get('desks', []):
                 check_record()
                 registry['desks'].remove(record)
                 persist()
@@ -798,6 +878,10 @@ def reject_desk_mounts(*roots):
         target = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
         if any(target == root or target.startswith(root + b'/') for root in encoded):
             raise SyncwheelError('integration desk release refuses mounted paths')
+
+
+def desk_parent_paths(names):
+    return {str(parent) for name in names for parent in Path(name).parents if str(parent) != '.'}
 
 
 def desk_tree_mode(entry):

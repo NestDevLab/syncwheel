@@ -314,6 +314,147 @@ class DeskReleaseTest(unittest.TestCase):
         self.assertEqual(len(list(self.desk.parent.glob('.syncwheel-registered-release-*'))), 1)
         self.assertEqual(self.git('rev-parse', self.branch).decode().strip(), advanced)
 
+    def prepare_legacy_private_desk(self):
+        self.git('worktree', 'add', self.desk, self.branch)
+        original = self.desk_git('rev-parse', 'HEAD').decode().strip()
+        empty = self.desk / 'deps/empty'
+        empty.mkdir(parents=True)
+        for link in ('deps/empty', 'other/deps/component'):
+            (self.desk / link).mkdir(parents=True, exist_ok=True)
+            self.desk_git('update-index', '--add', '--cacheinfo', f'160000,{original},{link}')
+        self.desk_git('commit', '-m', 'Track inactive gitlinks')
+        tip = self.desk_git('rev-parse', 'HEAD').decode().strip()
+        manifest = json.loads(self.manifest.read_bytes())
+        personal = self.module.personal_manifest_path(self.repo, 'fixture')
+        personal.parent.mkdir(parents=True, exist_ok=True)
+        manifest['stacks'][0]['commits'] = [tip]
+        personal.write_text(json.dumps(manifest))
+        manifest['stacks'] = []
+        manifest['integration']['stacks'] = []
+        self.manifest.write_text(json.dumps(manifest))
+        self.private_options = ('--personal', 'fixture', '--legacy-worktree', str(self.desk),
+                                '--existing-private-branch', 'recovery/legacy-desk')
+        self.private_custody = dict(branch='recovery/legacy-desk', tip=tip)
+        return personal, tip, empty
+
+    def test_private_legacy_release_accepts_empty_gitlinks(self):
+        personal, tip, _ = self.prepare_legacy_private_desk()
+        raw_index = self.index_path(self.desk).read_bytes()
+        manifest = personal.read_bytes()
+        before = self.snapshot()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+            self.assertEqual(self.snapshot(), before)
+            apply = self.integration_apply_args(plan)
+            result = self.release_registered(*apply)
+            self.assertEqual(result['status'], 'released')
+            self.assertEqual(self.release_registered(*apply), result)
+        self.verify_removed(tip)
+        self.assertEqual(personal.read_bytes(), manifest)
+        self.assertEqual(self.git('rev-parse', result['recoveryRefs']['tip']).decode().strip(), tip)
+        capsule = json.loads(self.git('cat-file', 'blob', result['recoveryRefs']['admin']))
+        self.assertEqual(base64.b64decode(capsule['index']), raw_index)
+
+    def test_private_legacy_refuses_populated_or_redirected_gitlinks_and_staged_gitlink_changes(self):
+        _, tip, empty = self.prepare_legacy_private_desk()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            payload = empty / 'local'
+            payload.write_text('keep unsaved data')
+            self.assertIn('gitlink is not an empty directory', self.release_registered(status=2))
+            self.assertEqual(payload.read_text(), 'keep unsaved data')
+            payload.unlink()
+            empty.rmdir()
+            empty.symlink_to(self.repo)
+            self.assertIn('gitlink is not an empty directory', self.release_registered(status=2))
+            empty.unlink()
+            self.assertIn('local data', self.release_registered(status=2))
+            empty.mkdir()
+            modules = self.index_path(self.desk).parent / 'modules'
+            modules.mkdir()
+            self.assertIn('unfinished or unknown Git administration: modules', self.release_registered(status=2))
+            modules.rmdir()
+            self.desk_git('config', 'diff.ignoreSubmodules', 'all')
+            self.desk_git('update-index', '--cacheinfo', f'160000,{tip},deps/empty')
+            self.assertIn('unsupported index state', self.release_registered(status=2))
+        self.assertTrue(self.desk.is_dir())
+
+    def test_private_legacy_requires_selected_declared_stack_without_registry_overlap(self):
+        personal, _, _ = self.prepare_legacy_private_desk()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            self.assertIn('manifest not found', self.release_registered(
+                status=2, options=('--personal', 'missing', *self.private_options[2:])))
+            self.assertIn('unknown stack', self.release_registered(
+                status=2, options=self.private_options[2:]))
+            self.assertIn('requires a registered desk', self.release_registered('--attest-device', '123:456', status=2))
+            stack = json.loads(personal.read_bytes())['stacks'][0]
+            self.module._desk_lifecycle(self.repo).register_created(personal, stack, self.desk)
+            self.assertIn('registered desk exists', self.release_registered(status=2))
+        self.assertTrue(self.desk.is_dir())
+
+    def test_private_legacy_rechecks_gitlinks_after_last_remote_read(self):
+        self.prepare_legacy_private_desk()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+        quarantine = self.desk.with_name(f".syncwheel-legacy-release-{plan['planDigest'][:16]}")
+        payload = quarantine / 'deps/empty/late'
+
+        def write_from_last_remote_read():
+            yield self.private_custody
+            yield self.private_custody
+            payload.write_text('keep late data')
+            yield self.private_custody
+
+        apply = self.integration_apply_args(plan)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               side_effect=write_from_last_remote_read()):
+            self.assertIn('gitlink is not an empty directory', self.release_registered(*apply, status=2))
+        self.assertEqual(payload.read_text(), 'keep late data')
+        self.assertFalse(self.desk.exists())
+
+    def test_private_legacy_requires_stable_canonical_manifest(self):
+        personal, _, _ = self.prepare_legacy_private_desk()
+        original = self.manifest.read_bytes()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            self.manifest.unlink()
+            self.assertIn('existing canonical manifest', self.release_registered(status=2))
+            self.manifest.write_bytes(original)
+            nested = personal.parent / 'alias' / personal.name
+            nested.parent.mkdir()
+            nested.write_bytes(personal.read_bytes())
+            self.assertIn('canonical manifest or a legacy desk personal manifest', self.release_registered(
+                status=2, options=('--manifest', str(nested), *self.private_options[2:])))
+            self.assertIn('outside the target', self.release_registered('--repo', str(self.desk), status=2,
+                options=('--manifest', str(personal), *self.private_options[2:])))
+            plan = self.release_registered()
+            canonical = json.loads(original)
+            canonical.setdefault('defaults', {})['canonical_remote'] = 'another'
+            self.manifest.write_text(json.dumps(canonical))
+            self.assertIn('plan changed', self.release_registered(*self.integration_apply_args(plan), status=2))
+        self.assertTrue(self.desk.is_dir())
+
+    def test_private_legacy_refuses_overlapping_integration_receipt_or_admin_intent(self):
+        personal, _, _ = self.prepare_legacy_private_desk()
+        receipt = self.module.integration_desk_receipt_path(self.repo, self.manifest)
+        receipt.parent.mkdir(parents=True)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            receipt.write_text(json.dumps({'worktree': str(self.desk)}))
+            self.assertIn('overlaps an integration replay receipt', self.release_registered(status=2))
+            receipt.write_text(json.dumps({'worktree': str(self.desk.with_name('unrelated'))}))
+            plan = self.release_registered()
+            directory = self.module._desk_lifecycle(self.repo).intent_directory() / 'integration'
+            directory.mkdir(parents=True)
+            pending = directory / ('0' * 64 + '.json')
+            pending.write_text(json.dumps({'plan': {'path': str(self.desk.with_name('relocated')),
+                                                     'admin': plan['admin']}}))
+            self.assertIn('overlaps another pending desk release', self.release_registered(status=2))
+        self.assertTrue(self.desk.is_dir())
+
     def test_detached_release_preserves_exact_receipt_index_and_reflog(self):
         receipt, tip = self.build_integration_desk()
         raw_receipt = receipt.read_bytes()

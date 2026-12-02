@@ -7356,8 +7356,11 @@ def remote_ref_tip(repo_root, remote, ref):
     return True, None
 
 
-def observe_governed_private_branch(repo_root, manifest, branch, tip, *, via_forge=False):
+def observe_governed_private_branch(repo_root, manifest, branch, tip, *, via_forge=False,
+                                    shared_digest=None):
     shared = read_primary_authority_manifest(primary_authority_manifest_path(repo_root))
+    if shared_digest is not None and (not shared or manifest_digest(shared) != shared_digest):
+        raise SyncwheelError('canonical manifest changed during private branch verification')
     defaults = ((shared or manifest) or {}).get('defaults') or {}
     remote = defaults.get('canonical_remote', 'origin')
     ref = f'refs/heads/{branch}'
@@ -16482,17 +16485,34 @@ def command_stack_release_desk(args):
         raise SyncwheelError(f'manifest not found: {manifest_path}')
     require_delivery_manifest(manifest)
     private = args.existing_private_branch is not None
-    if private and manifest_path != primary_authority_manifest_path(repo_root):
-        raise SyncwheelError('private desk release requires the canonical manifest')
+    legacy = private and args.legacy_worktree is not None
+    primary_manifest = primary_authority_manifest_path(repo_root)
+    canonical_digest = None
+    if private and manifest_path != primary_manifest:
+        personal = (legacy and manifest_path.resolve() == manifest_path
+                    and manifest_path.name.endswith('.local.json')
+                    and manifest_path.parent == primary_manifest.parent / 'manifests')
+        if not personal:
+            raise SyncwheelError('private desk release requires the canonical manifest or a legacy desk personal manifest')
+    if legacy:
+        canonical = read_primary_authority_manifest(primary_manifest)
+        if not canonical:
+            raise SyncwheelError('legacy desk release requires an existing canonical manifest')
+        require_delivery_manifest(canonical)
+        canonical_digest = manifest_digest(canonical)
     if not private and args.attest_device is not None:
         raise SyncwheelError('--attest-device requires --existing-private-branch')
-    stack = require_stack(manifest, args.stack) if not private else None
+    stack = require_stack(manifest, args.stack) if not private or legacy else None
 
     def require_no_writer():
         current, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
         if not current or manifest_digest(current) != manifest_digest(manifest):
             raise SyncwheelError('selected manifest changed during desk release')
-        roots = {repo_root, primary_authority_manifest_path(repo_root).parent.parent}
+        if legacy:
+            canonical = read_primary_authority_manifest(primary_manifest)
+            if not canonical or manifest_digest(canonical) != canonical_digest:
+                raise SyncwheelError('canonical manifest changed during legacy desk release')
+        roots = {repo_root, primary_manifest.parent.parent}
         for root in roots:
             _, coordination = coordination_profile(root)
             if args.stack in (coordination.get('locks') or {}) or local_lease_is_active(coordination):
@@ -16503,6 +16523,13 @@ def command_stack_release_desk(args):
         lifecycle = _desk_lifecycle(repo_root)
         if private:
             def verify_custody(tip):
+                if legacy:
+                    observed = observe_governed_private_branch(
+                        repo_root, manifest, args.existing_private_branch, tip,
+                        via_forge=True, shared_digest=canonical_digest,
+                    )
+                    require_no_writer()
+                    return observed
                 return observe_governed_private_branch(
                     repo_root, manifest, args.existing_private_branch, tip, via_forge=True,
                 )
@@ -16511,7 +16538,11 @@ def command_stack_release_desk(args):
                 require_no_writer()
                 require_no_visible_lane_users(path)
 
-            result = lifecycle.release_registered(args, manifest, manifest_path, verify_custody, stopped)
+            result = lifecycle.release_private_attached(
+                args, manifest, manifest_path, stack, verify_custody, stopped,
+                canonical_digest=canonical_digest,
+                receipts=integration_desk_receipt_path(repo_root, manifest_path).parent if legacy else None,
+            )
         else:
             result = lifecycle.release(args, manifest, manifest_path, stack, require_no_writer)
     except (OSError, KeyError, ValueError, TypeError) as error:

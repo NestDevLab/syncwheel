@@ -1157,7 +1157,7 @@ def build_parser(commands, version):
     stack_release_desk_p.add_argument('stack')
     stack_release_desk_p.add_argument('--legacy-worktree')
     stack_release_desk_p.add_argument('--existing-private-branch', metavar='BRANCH',
-                                      help='verify exact private custody of a clean registered desk')
+                                      help='verify exact private custody of a clean registered or legacy desk')
     stack_release_desk_p.add_argument('--attest-device', metavar='OLD:CURRENT',
                                       help='attest an unchanged registered desk after its device ID changed')
     stack_release_desk_p.add_argument('--reason', required=True)

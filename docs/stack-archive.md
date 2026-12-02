@@ -86,6 +86,25 @@ plan; a replacement checkout at the same path is not the original desk.
 
 After a successful release, retry the original `stack archive` preview.
 
+### Release a clean legacy replay desk with private Git custody
+
+Use the primary or personal manifest that declares the desk's branch. An existing
+branch on the canonical private remote must point to the exact desk tip:
+
+```bash
+syncwheel stack release-desk feature --personal NAME --legacy-worktree PATH \
+  --existing-private-branch BRANCH --reason "Retire completed review checkout"
+syncwheel stack release-desk feature --personal NAME --legacy-worktree PATH \
+  --existing-private-branch BRANCH --reason "Retire completed review checkout" \
+  --plan-digest DIGEST --confirm-writers-stopped --apply
+```
+
+This path requires a clean index and checkout. Tracked gitlinks must be present
+as empty directories. Missing, populated or redirected gitlinks and submodule
+administration in the linked worktree prevent release. Apply preserves the exact tip and Git
+administration in local recovery refs, then removes the checkout without force.
+Use the same arguments and digest to retry an interrupted release.
+
 ### Release a clean registered replay desk after a device ID change
 
 For a desk registered to the canonical manifest, verify that its checkout and
