@@ -215,6 +215,38 @@ class DeskReleaseTest(unittest.TestCase):
             self.assertIn('local data', self.release_registered(status=2))
         self.assertTrue(self.desk.is_dir())
 
+    def test_registered_release_refuses_disappearing_or_replaced_checkout(self):
+        self.register_renumbered_desk()
+        parked = self.desk.with_name('parked')
+        lifecycle_type = type(self.module._desk_lifecycle(self.repo))
+        check_identity = lifecycle_type.check_identity
+        read_admin = lifecycle_type.clean_admin_files
+
+        def disappear(lifecycle, path, *args, **kwargs):
+            if path != self.desk:
+                return check_identity(lifecycle, path, *args, **kwargs)
+            self.desk.rename(parked)
+            try:
+                return check_identity(lifecycle, path, *args, **kwargs)
+            finally:
+                parked.rename(self.desk)
+
+        def replace_checkout(lifecycle, *args, **kwargs):
+            files = read_admin(lifecycle, *args, **kwargs)
+            self.desk.rename(parked)
+            shutil.copytree(parked, self.desk, symlinks=True)
+            return files
+
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            with mock.patch.object(lifecycle_type, 'check_identity', disappear):
+                self.assertIn('does not match the attestation', self.release_registered(status=2))
+            with mock.patch.object(lifecycle_type, 'clean_admin_files', replace_checkout):
+                self.assertIn('inode changed during snapshot', self.release_registered(status=2))
+        self.assertTrue(self.desk.is_dir())
+        self.assertTrue(parked.is_dir())
+        self.assertEqual(len(self.module._desk_lifecycle(self.repo).desks()), 1)
+
     def test_registered_release_retries_quarantine_after_custody_changed(self):
         tip = self.register_renumbered_desk()
         with mock.patch.object(self.module, 'observe_governed_private_branch',

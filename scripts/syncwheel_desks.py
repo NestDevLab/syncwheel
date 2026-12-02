@@ -231,11 +231,12 @@ class DeskLifecycle:
         if record:
             if str(admin) != record['admin']:
                 raise SyncwheelError('registered desk Git administration changed')
-            for current, key in ((path, 'checkoutIdentity'), (admin, 'identity')):
-                old, inode = record[key]
-                if old != device[0]:
-                    raise SyncwheelError('registered desk device or inode does not match the attestation')
-                self.check_identity(current, [device[1], inode], directory=True)
+            checkout_expected = [device[1], record['checkoutIdentity'][1]]
+            admin_expected = [device[1], record['identity'][1]]
+            if (record['checkoutIdentity'][0] != device[0] or record['identity'][0] != device[0]
+                    or not self.check_identity(path, checkout_expected, directory=True)
+                    or not self.check_identity(admin, admin_expected, directory=True)):
+                raise SyncwheelError('registered desk device or inode does not match the attestation')
         reject_desk_mounts(path, admin)
         read_regular(path / '.git')
         tree = self.repo.binary_git(path, '--no-replace-objects', 'ls-tree', '-r', '-z', tip)
@@ -265,8 +266,11 @@ class DeskLifecycle:
         files = self.clean_admin_files(admin, tip, tree_oid, allow_auto_merge=record is None)
         if self.identity(path, stack) != (admin, tip):
             raise SyncwheelError('desk registration or exact HEAD changed during snapshot')
-        return {'admin': str(admin), 'adminIdentity': list(file_identity(admin)),
-                'checkoutIdentity': list(file_identity(path)),
+        checkout_identity = list(file_identity(path))
+        admin_identity = list(file_identity(admin))
+        if record and (checkout_identity != checkout_expected or admin_identity != admin_expected):
+            raise SyncwheelError('registered desk device or inode changed during snapshot')
+        return {'admin': str(admin), 'adminIdentity': admin_identity, 'checkoutIdentity': checkout_identity,
                 'snapshot': canonical_json_digest([entries, encoded_files(files)])}, files
 
     def clean_admin_files(self, admin, tip, tree_oid, *, allow_auto_merge):
