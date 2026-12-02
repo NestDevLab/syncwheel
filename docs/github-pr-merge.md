@@ -16,10 +16,28 @@ record an independent technical verdict at the exact head. A truthful same-accou
 GitHub `COMMENT` records that result; it does not satisfy a distinct-identity
 approval rule. Never invent an identity or change governance implicitly.
 
-A private `allowed_bypasses: [required_reviews]` policy is usable only after explicit
-authorization for the repository, permitted bases, merge actor and source provenance.
-Inspect authority and `repo pr-merge-policy status --json` before selecting it;
-configuration is not itself authorization. The operator must verify independent technical READY and green CI externally
+A merge exception requires an explicit grant in
+`.syncwheel/pr-merge-policy.json` on the live GitHub target branch. Syncwheel
+authenticates the target repository and checks the exact base SHA and tree.
+A missing file means no exceptions. An unreadable, invalid or unverifiable
+policy blocks the plan. For example, a repository owner may publish:
+
+```json
+{"version": 1, "allowed_bypasses": ["required_reviews"]}
+```
+
+The local `github_pr_merge.allowed_bypasses` list selects a subset of the
+shared grant. An empty list selects none. A legacy local entry outside the
+shared grant blocks the plan and must be removed from the local configuration
+before retrying. A PR that changes the shared policy must use the ordinary
+merge path, so it cannot use an exception to change its own authority.
+The plan records `sharedMergePolicy` (path, base SHA, blob SHA and grants) and
+the effective exceptions in `policy.allowed_bypasses`. Apply rechecks the
+policy before the merge. `repo pr-merge-policy status --json` inspects local
+configuration; use `stack merge-pr --help` and the merge preview to inspect
+the effective grant.
+
+The operator must verify independent technical READY and green CI externally
 at the exact SHA; a legacy policy may allow `checks: "none"`, so planner readiness
 alone does not prove those conditions. The plan must have no other blockers and
 select only the proven formal-review path. The planner does not ingest or
@@ -62,9 +80,9 @@ syncwheel repo pr-merge-policy set github \
 ```
 
 The example authorizes no bypasses. Add `--allow-bypass required_reviews` only
-when an administrator review bypass is explicitly authorized; an unmet review
+when the shared policy grants it; an unmet review
 otherwise blocks the merge. `--allow-bypass private_free_rules` is independent
-and must also be explicitly configured.
+and requires both the shared grant and local selection.
 
 Review the JSON preview, then repeat with `--apply`. Inspect or remove the
 policy with:

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.9 - 2026-12-02
+
+- Authorize GitHub merge exceptions only when the authenticated destination branch grants them and the local profile selects them. Default to no exceptions and stop a PR from using an exception to change the shared policy.
+
 ## 0.53.8 - 2026-11-29
 
 - Run independent GitHub merge preflight reads concurrently while preserving the existing evidence checks and deadline.

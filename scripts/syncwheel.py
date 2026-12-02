@@ -547,6 +547,7 @@ STACK_LAND_PLAN_SCHEMA_VERSION = 1
 GITHUB_PR_MERGE_PLAN_SCHEMA_VERSION = 1
 GITHUB_PR_MERGE_POLICY_KEY = 'github_pr_merge'
 GITHUB_PR_MERGE_BYPASSES = {'private_free_rules', 'required_reviews'}
+GITHUB_PR_MERGE_SHARED_POLICY_PATH = '.syncwheel/pr-merge-policy.json'
 GITHUB_PR_MERGE_ADAPTER_TIMEOUT_SECONDS = 60
 GITHUB_PR_MERGE_ADAPTER_MAX_OUTPUT = 1_048_576
 GOVERNED_WORKTREE_DEFAULT_LEASE_SECONDS = 120 * 60
@@ -664,7 +665,7 @@ def git_command_is_read_only(cmd):
         option = cmd[index]
         if option in GIT_GLOBAL_OPTIONS_WITH_VALUE:
             index += 2
-        elif option.startswith(('--git-dir=', '--work-tree=')) or option == '--no-pager':
+        elif option.startswith(('--git-dir=', '--work-tree=')) or option in {'--no-pager', '--no-replace-objects'}:
             index += 1
         else:
             return False
@@ -5564,6 +5565,7 @@ def github_pr_merge_policy_status(repo_root):
     tracked = git_path_is_tracked(repo_root, path)
     return {
         'path': str(path),
+        'sharedPolicyPath': GITHUB_PR_MERGE_SHARED_POLICY_PATH,
         'configured': policy is not None and error is None,
         'enabled': bool(policy and policy.get('enabled')),
         'policy': policy,
@@ -6013,6 +6015,38 @@ def github_stack_git_preflight(repo_root, manifest, stack, blockers, warnings, i
     return source_revision, declared
 
 
+def shared_github_pr_merge_policy(repo_root, authority):
+    """Read the repository exception ceiling from the authenticated destination tree."""
+    base_sha = authority['base_sha']
+    tree = git(repo_root, '--no-replace-objects', 'rev-parse', base_sha + '^{tree}').stdout.strip()
+    if tree != authority['root_tree_sha']:
+        raise SyncwheelError('shared PR merge policy tree differs from the authenticated destination')
+    entry = git(repo_root, '--no-replace-objects', 'ls-tree', tree, '--',
+                GITHUB_PR_MERGE_SHARED_POLICY_PATH).stdout.strip()
+    result = {'path': GITHUB_PR_MERGE_SHARED_POLICY_PATH, 'baseSha': base_sha,
+              'blobSha': None, 'allowedBypasses': []}
+    if not entry:
+        return result
+    metadata, _, path = entry.partition('\t')
+    fields = metadata.split()
+    if path != GITHUB_PR_MERGE_SHARED_POLICY_PATH or len(fields) != 3 or fields[:2] != ['100644', 'blob']:
+        raise SyncwheelError('shared PR merge policy must be a regular JSON file')
+    blob = fields[2]
+    try:
+        value = json.loads(git(repo_root, '--no-replace-objects', 'cat-file', 'blob', blob).stdout)
+    except ValueError as exc:
+        raise SyncwheelError('invalid shared PR merge policy JSON') from exc
+    if (not isinstance(value, dict) or set(value) != {'version', 'allowed_bypasses'}
+            or type(value['version']) is not int or value['version'] != 1):
+        raise SyncwheelError('shared PR merge policy requires version 1 and allowed_bypasses')
+    allowed = value['allowed_bypasses']
+    if (not isinstance(allowed, list)
+            or any(not isinstance(item, str) or item not in GITHUB_PR_MERGE_BYPASSES for item in allowed)
+            or len(allowed) != len(set(allowed))):
+        raise SyncwheelError('invalid allowed_bypasses in shared PR merge policy')
+    return {**result, 'blobSha': blob, 'allowedBypasses': sorted(allowed)}
+
+
 def github_pr_merge_plan_digest(plan):
     unsigned = copy.deepcopy(plan)
     unsigned.pop('planDigest', None)
@@ -6291,27 +6325,11 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
                         'required_check_failed_or_pending',
                         f'required check did not conclude SUCCESS/SKIPPED: {required_check}',
                     )
-        if decision == 'REVIEW_REQUIRED' and 'required_reviews' not in policy['allowed_bypasses']:
-            github_blocker(blockers, 'required_reviews_not_authorized', 'review bypass is not allowed by the merge policy')
-            path = 'normal'
-        elif decision == 'REVIEW_REQUIRED':
-            path = 'admin-review-bypass'
-        else:
-            path = 'normal'
         if pr.get('mergeStateStatus') == 'BLOCKED' and decision != 'REVIEW_REQUIRED':
             github_blocker(blockers, 'blocked_for_unknown_reason', 'GitHub reports BLOCKED for a reason other than proven required review')
-    else:
-        path = 'normal'
     allow_methods = repository_info.get('allowMergeMethods') if isinstance(repository_info, dict) else {}
     if isinstance(allow_methods, dict) and allow_methods.get(policy['merge_method']) is not True:
         github_blocker(blockers, 'merge_method_disabled', f"merge method is disabled: {policy['merge_method']}")
-    rules_fallback = github_rules_blockers(
-        rules,
-        blockers,
-        repository_info=repository_info,
-        allowed_bypasses=policy['allowed_bypasses'],
-        warnings=warnings,
-    )
     fetched_base_sha = None
     try:
         target_base_sha = remote_ref_tips(
@@ -6404,6 +6422,39 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
                 github_blocker(blockers, 'acceptance_merge_repository_mismatch', 'merge policy differs from authoritative acceptance repository')
             for blocker in acceptance_evidence['blockers']:
                 github_blocker(blockers, blocker['code'], 'authoritative scenario acceptance is not applicable', evidence=blocker)
+    shared_merge_policy = None
+    if acceptance_authority is not None:
+        try:
+            shared_merge_policy = shared_github_pr_merge_policy(repo_root, acceptance_authority)
+        except SyncwheelError as exc:
+            github_blocker(blockers, 'shared_merge_policy_invalid', str(exc))
+    requested_bypasses = policy['allowed_bypasses']
+    shared_bypasses = set(shared_merge_policy['allowedBypasses'] if shared_merge_policy else ())
+    excess_bypasses = sorted(set(requested_bypasses) - shared_bypasses)
+    policy['allowed_bypasses'] = sorted(set(requested_bypasses) & shared_bypasses)
+    if excess_bypasses:
+        github_blocker(blockers, 'merge_bypass_not_authorized_by_repository',
+                       f'local exceptions exceed {GITHUB_PR_MERGE_SHARED_POLICY_PATH} on the delivery base',
+                       bypasses=excess_bypasses)
+    path = 'normal'
+    if isinstance(pr, dict) and (pr.get('review') or {}).get('decision') == 'REVIEW_REQUIRED':
+        if 'required_reviews' in policy['allowed_bypasses']:
+            path = 'admin-review-bypass'
+        else:
+            github_blocker(blockers, 'required_reviews_not_authorized', 'review bypass is not allowed by the merge policy')
+    rules_fallback = github_rules_blockers(
+        rules, blockers, repository_info=repository_info,
+        allowed_bypasses=policy['allowed_bypasses'], warnings=warnings,
+    )
+    if path == 'admin-review-bypass' and rules_fallback:
+        github_blocker(blockers, 'review_bypass_requires_observed_rules',
+                       'an admin review bypass requires a complete observation of GitHub rules')
+    if (path == 'admin-review-bypass' or rules_fallback) and source_revision:
+        changed = git(repo_root, '--no-replace-objects', 'diff', '--no-ext-diff', '--name-only', target_base_sha,
+                      source_revision, '--', GITHUB_PR_MERGE_SHARED_POLICY_PATH).stdout
+        if changed:
+            github_blocker(blockers, 'shared_merge_policy_changed_by_candidate',
+                           'a candidate changing the shared PR merge policy cannot use merge exceptions')
     if not isinstance(pr, dict):
         pr = {}
     number = pr.get('number') or (int(pr_number) if pr_number is not None else None)
@@ -6449,6 +6500,8 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
         'command': command,
         'adapterRequest': request,
         'policy': policy,
+        'sharedMergePolicy': shared_merge_policy,
+        'requestedMergeBypasses': requested_bypasses,
         'executionPolicy': execution_report,
         'operationalPreferencesActive': operational_preferences,
         'candidateEvidence': candidate_evidence,
@@ -6638,6 +6691,15 @@ def command_stack_merge_pr(args):
         if (current_acceptance != plan.get('acceptanceEvidence')
                 or current_acceptance_authority != plan.get('acceptanceAuthority')):
             raise SyncwheelError('scenario acceptance changed before merge; preview again')
+        if shared_github_pr_merge_policy(repo_root, current_acceptance_authority) != plan['sharedMergePolicy']:
+            raise SyncwheelError('shared PR merge policy changed before merge; preview again')
+        current_policy = github_pr_merge_policy_from_profile(load_repo_profile(repo_root))
+        if current_policy is None or not current_policy['enabled']:
+            raise SyncwheelError('local PR merge policy changed before merge; preview again')
+        current_preferences = _execution_policy.operational_selected(execution_policy_report(repo_root))
+        current_policy = _execution_policy.optional_merge_policy(current_policy, operational=current_preferences)
+        if current_policy['allowed_bypasses'] != plan['requestedMergeBypasses']:
+            raise SyncwheelError('local PR merge exceptions changed before merge; preview again')
         _actor_recovery.reserve_merge(
             repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
             reference=getattr(args, 'actor_publication', None), review=getattr(args, 'actor_review', None))
