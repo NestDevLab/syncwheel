@@ -221,9 +221,9 @@ def merge_preferences(report, profile):
 
 
 def operational_selected(report):
-    from syncwheel_policy import WORKTREE_FIELDS
+    from syncwheel_policy import PR_GUARD_DEFAULTS, WORKTREE_FIELDS
     return any(detail.get('kind') in {'preset', 'override'}
-               for field, detail in report['provenance'].items() if field not in WORKTREE_FIELDS)
+               for field, detail in report['provenance'].items() if field not in WORKTREE_FIELDS and field not in PR_GUARD_DEFAULTS)
 
 
 def optional_merge_policy(policy, *, operational):

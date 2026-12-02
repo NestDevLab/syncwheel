@@ -159,6 +159,36 @@ observations through ordinary delivery before retrying. No local projection ref
 is created. Global `validate`, `check` and composition retain strict primary-layout
 requirements. Declared membership, published source identity,
 real dependencies, authority and forge-required checks still block in both modes.
+### GitHub requirements and local PR guards
+
+GitHub decides whether a mergeable PR that is `BEHIND` must be updated. Syncwheel
+honors observed branch protection and ruleset requirements for an up-to-date
+head, including when a separate status observation has yet to reflect them.
+Conflicts, required checks and other forge gates remain in force. The
+`strict` execution preset and `--pr-base-alignment required` also require
+the PR head to contain the live delivery base.
+
+For `stack merge-pr` from the clean governed lane for that stack, unrelated
+staged changes and conflicts in the primary index produce an
+`unrelated_primary_index` warning in the plan. Select the intended manifest
+explicitly when invoking from the lane, for example
+`syncwheel stack merge-pr STACK --manifest /path/to/primary/.syncwheel/manifest.json --json`.
+The command reads control state, updates only merge receipts and the bounded
+Git fetch state locally, and leaves both checkouts' files and indexes intact.
+It refuses pending control recovery, affected control or manifest changes,
+and an unverified reference-transaction or pre-push hook on this path.
+Before starting the merge, the command verifies all ledger segments needed
+for the started, prepared and terminal events, including rotation. The ledger
+lock keeps that capacity available through outcome recording. Reconciliation
+checks its receipt destination under the same lock.
+A primary-checkout preview can still diagnose a non-conflicted working
+manifest. Apply rechecks the index and control files independently. The
+`strict` preset and `--pr-primary-index required` also block on unrelated
+primary index changes. The guard for shared `int rebuild` and other operations
+that depend on the primary checkout still applies.
+
+### Plan and apply commands
+
 CI must also pass unless the clone-local policy explicitly declares
 `checks: "none"`:
 
