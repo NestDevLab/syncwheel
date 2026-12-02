@@ -440,13 +440,9 @@ class GithubPrMergeTest(unittest.TestCase):
         self.git('add', 'later.txt')
         self.git('commit', '-qm', 'advance main')
         self.git('push', '-q', 'origin', 'main')
-        self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
-        self.manifest_path.write_text(json.dumps(self.manifest, indent=2) + '\n')
-        profile = json.loads((self.repo / '.syncwheel' / 'profile.local.json').read_text())
-        profile['github_pr_merge'] = self.policy()
-        (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
+        self.configure_merge_policy({'pr_base_alignment': 'required'})
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             plan = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )

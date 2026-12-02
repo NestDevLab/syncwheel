@@ -6249,11 +6249,16 @@ PR_MERGE_FETCH_OPTIONS = ('--quiet', '--refmap=', '--no-tags', '--no-recurse-sub
                           '--no-prune', '--no-prune-tags')
 
 
+def github_pr_merge_local_profile(repo_root):
+    profile = load_repo_profile(repo_root)
+    if 'github_pr_merge' not in profile:
+        return load_repo_profile(worktree_policy_root(repo_root))
+    return profile
+
+
 def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, args):
     require_delivery_manifest(manifest)
-    local_profile = load_repo_profile(repo_root)
-    if 'github_pr_merge' not in local_profile:
-        local_profile = load_repo_profile(worktree_policy_root(repo_root))
+    local_profile = github_pr_merge_local_profile(repo_root)
     policy = github_pr_merge_policy_from_profile(local_profile)
     execution_report = execution_policy_report(repo_root)
     operational_preferences = _execution_policy.operational_selected(execution_report)
@@ -6856,7 +6861,7 @@ def apply_github_pr_merge(args, repo_root, control_root, manifest_path):
                 raise SyncwheelError('scenario acceptance changed before merge; preview again')
             if shared_github_pr_merge_policy(repo_root, current_acceptance_authority) != plan['sharedMergePolicy']:
                 raise SyncwheelError('shared PR merge policy changed before merge; preview again')
-            current_policy = github_pr_merge_policy_from_profile(load_repo_profile(repo_root))
+            current_policy = github_pr_merge_policy_from_profile(github_pr_merge_local_profile(repo_root))
             if current_policy is None or not current_policy['enabled']:
                 raise SyncwheelError('local PR merge policy changed before merge; preview again')
             current_preferences = _execution_policy.operational_selected(execution_policy_report(repo_root))
