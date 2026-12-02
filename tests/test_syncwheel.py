@@ -2959,6 +2959,73 @@ with module.governed_worktree_registry_lock(Path(repo_path)):
             self.assertEqual(self.git('rev-parse', pending['recovery_ref']), tip)
             push.assert_not_called()
 
+    def test_release_existing_private_branch_rechecks_locally_after_network(self):
+        module = self.load_syncwheel_module()
+        lane = json.loads(self.run_cli('worktree', 'open', 'late-local-write', '--json').stdout)['lane']
+        path = Path(lane['path'])
+        tip = self.git('rev-parse', lane['branch'])
+        proof = {
+            'branch': 'published/review', 'ref': 'refs/heads/published/review',
+            'repository': 'owner/private', 'repository_id': 42, 'remote': 'origin', 'tip': tip,
+        }
+        args = SimpleNamespace(
+            repo=str(self.repo), manifest=None, personal=None, lane=lane['id'], reason='done',
+            existing_private_branch=proof['branch'], apply=True, json=True,
+        )
+        local_only = path / 'late-untracked.txt'
+
+        def observe(*_):
+            if remote.call_count == 3:
+                local_only.write_text('written during remote verification')
+            return proof
+
+        with mock.patch.object(module, 'observe_governed_private_branch', side_effect=observe) as remote, \
+                mock.patch.object(module, 'run_authorized_push') as push:
+            with self.assertRaisesRegex(module.SyncwheelError, 'dirty'):
+                module.command_worktree_release(args)
+            registry, _ = module.load_governed_worktree_registry(self.repo)
+            pending = registry['lanes'][0]
+            self.assertEqual(pending['pending_reason'], 'worktree_remove_failed')
+            self.assertEqual(pending['existing_private_custody'], proof)
+            self.assertEqual(local_only.read_text(), 'written during remote verification')
+            self.assertEqual(self.git('rev-parse', pending['recovery_ref']), tip)
+            self.assertEqual(remote.call_count, 3)
+
+            local_only.unlink()
+            args.existing_private_branch = None
+            with contextlib.redirect_stdout(io.StringIO()):
+                module.command_worktree_release(args)
+            self.assertFalse(path.exists())
+            self.assertEqual(self.git('rev-parse', pending['recovery_ref']), tip)
+            push.assert_not_called()
+
+    def test_release_existing_private_branch_refuses_unfinished_git_and_custom_filters(self):
+        module = self.load_syncwheel_module()
+        lane = json.loads(self.run_cli('worktree', 'open', 'interrupted-private-release', '--json').stdout)['lane']
+        path = Path(lane['path'])
+        tip = self.git('rev-parse', lane['branch'])
+        proof = {
+            'branch': 'published/review', 'ref': 'refs/heads/published/review',
+            'repository': 'owner/private', 'repository_id': 42, 'remote': 'origin', 'tip': tip,
+        }
+        args = SimpleNamespace(
+            repo=str(self.repo), manifest=None, personal=None, lane=lane['id'], reason='done',
+            existing_private_branch=proof['branch'], apply=True, json=True,
+        )
+        admin = Path(self.git('-C', str(path), 'rev-parse', '--absolute-git-dir'))
+        marker = admin / 'CHERRY_PICK_HEAD'
+        marker.write_text(tip + '\n')
+        with mock.patch.object(module, 'observe_governed_private_branch', return_value=proof):
+            with self.assertRaisesRegex(module.SyncwheelError, 'CHERRY_PICK_HEAD'):
+                module.command_worktree_release(args)
+            self.assertEqual(marker.read_text(), tip + '\n')
+            marker.unlink()
+            self.git('-C', str(path), 'config', 'filter.fixture.clean', 'cat')
+            with self.assertRaisesRegex(module.SyncwheelError, 'custom Git filters'):
+                module.command_worktree_release(args)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(self.git('rev-parse', lane['branch']), tip)
+
     def test_release_existing_private_branch_supersedes_failed_archive_intent(self):
         self.git('remote', 'add', 'fork', str(self.tmp / 'unreachable.git'))
         opened = json.loads(self.run_cli('worktree', 'open', 'replace-archive', '--json').stdout)['lane']

@@ -989,6 +989,25 @@ class GovernedWorktrees:
                 'remedy': 'restore the worktree before retrying cleanup',
             }
         if include_ignored:
+            admin = self.governed_worktree_admin_dir_for_path(path)
+            if admin is None:
+                return {'code': 'unavailable', 'remedy': 'could not verify the linked worktree administration'}
+            for marker in ('HEAD.lock', 'index.lock', 'MERGE_HEAD', 'MERGE_MSG', 'CHERRY_PICK_HEAD',
+                           'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_LOG', 'AUTO_MERGE'):
+                if os.path.lexists(Path(admin) / marker):
+                    return {
+                        'code': 'git_operation_in_progress',
+                        'remedy': f'preserve the interrupted Git operation ({marker}) before release',
+                    }
+            filters = self.repository.run(
+                ['git', '-C', str(path), 'config', '--get-regexp', r'^filter\.'],
+                check=False, env={'GIT_OPTIONAL_LOCKS': '0'},
+            )
+            if filters.returncode != 1 or filters.stdout:
+                return {
+                    'code': 'git_filters_unverified',
+                    'remedy': 'preserve worktree bytes separately when custom Git filters are configured',
+                }
             submodules = self.repository.run(
                 ['git', '-C', str(path), 'submodule', 'status', '--recursive'],
                 check=False, env={'GIT_OPTIONAL_LOCKS': '0'},
@@ -1359,6 +1378,16 @@ class GovernedWorktrees:
                 custody_failure = self.repository.archive_governed_worktree_tip(
                     repo_root, manifest, lane, anchored_tip,
                 )
+                if not custody_failure:
+                    custody_failure = self.governed_worktree_final_probe(
+                        path, anchored_tip, not path_exists, include_ignored=True,
+                    )
+                if not custody_failure and not self.governed_worktree_registration_matches(
+                        lane, path, lock['admin_dir'], lock['lock_reason']):
+                    custody_failure = {
+                        'code': 'registration_mismatch',
+                        'remedy': 'the locked Git worktree registration changed during custody verification',
+                    }
                 if custody_failure:
                     lane['pending_reason'] = 'worktree_remove_failed'
                     lane['cleanup_failure'] = custody_failure['code']
