@@ -105,6 +105,15 @@ administration in the linked worktree prevent release. Apply preserves the exact
 administration in local recovery refs, then removes the checkout without force.
 Use the same arguments and digest to retry an interrupted release.
 
+On Linux, this mode also retains POSIX access and default ACLs. Decode
+`linux-posix-acls.json` from the base64 members of the returned admin recovery
+blob. Its `checkout` and `admin` maps contain relative paths (`.` is each root),
+and base64-encoded bytes keyed by ACL xattr name. These are numeric-ID ACLs.
+Restore them on the corresponding recovered paths after recreating files and
+directories, without following symbolic links, and verify the resulting xattr
+bytes. Non-ACL extended attributes prevent release.
+
+
 ### Release a clean registered replay desk after a device ID change
 
 For a desk registered to the canonical manifest, verify that its checkout and

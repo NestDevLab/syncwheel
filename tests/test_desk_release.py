@@ -1,11 +1,13 @@
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import unittest
@@ -454,6 +456,101 @@ class DeskReleaseTest(unittest.TestCase):
                                                      'admin': plan['admin']}}))
             self.assertIn('overlaps another pending desk release', self.release_registered(status=2))
         self.assertTrue(self.desk.is_dir())
+
+    def set_linux_acl(self, path, attribute='system.posix_acl_access', named_access=4):
+        if not sys.platform.startswith('linux') or not hasattr(os, 'setxattr'):
+            self.skipTest('requires Linux POSIX ACL xattrs')
+        mode = stat.S_IMODE(path.stat().st_mode)
+        undefined = 0xffffffff
+        entries = (
+            (1, (mode >> 6) & 7, undefined), (2, named_access, os.geteuid() + 1),
+            (4, (mode >> 3) & 7, undefined), (16, (mode >> 3) & 7, undefined),
+            (32, mode & 7, undefined),
+        )
+        acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *entry) for entry in entries)
+        try:
+            os.setxattr(path, attribute, acl, follow_symlinks=False)
+        except OSError as error:
+            if error.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                self.skipTest('fixture filesystem does not support POSIX ACLs')
+            raise
+        return os.getxattr(path, attribute, follow_symlinks=False)
+
+    def test_private_legacy_archives_and_restores_linux_posix_acls(self):
+        _, tip, _ = self.prepare_legacy_private_desk()
+        admin = self.index_path(self.desk).parent
+        access, default = 'system.posix_acl_access', 'system.posix_acl_default'
+        expected = {
+            'checkout': {
+                '.': {access: self.set_linux_acl(self.desk)},
+                '.git': {access: self.set_linux_acl(self.desk / '.git')},
+                'alpha.txt': {access: self.set_linux_acl(self.desk / 'alpha.txt')},
+            },
+            'admin': {
+                '.': {default: self.set_linux_acl(admin, default)},
+                'index': {access: self.set_linux_acl(admin / 'index')},
+                'gitdir': {access: self.set_linux_acl(admin / 'gitdir')},
+            },
+        }
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+            result = self.release_registered(*self.integration_apply_args(plan))
+        self.verify_removed(tip)
+        capsule = json.loads(self.git('cat-file', 'blob', result['recoveryRefs']['admin']))
+        encoded = json.loads(base64.b64decode(capsule['linux-posix-acls.json']))
+        self.assertEqual({
+            root: {name: {attribute: base64.b64decode(raw) for attribute, raw in values.items()}
+                   for name, values in paths.items()}
+            for root, paths in encoded.items()
+        }, expected)
+        recovery = self.repo / 'recovery-acl-fixture'
+        for root, paths in encoded.items():
+            folder = recovery / root
+            folder.mkdir(parents=True)
+            for name in paths.keys() - {'.'}:
+                (folder / name).touch()
+            for name, values in paths.items():
+                target = folder / name
+                for attribute, raw in values.items():
+                    os.setxattr(target, attribute, base64.b64decode(raw), follow_symlinks=False)
+                    self.assertEqual(os.getxattr(target, attribute, follow_symlinks=False),
+                                     expected[root][name][attribute])
+
+    def test_private_legacy_keeps_quarantine_when_acl_changes_after_last_remote_read(self):
+        self.prepare_legacy_private_desk()
+        entry = self.desk / 'alpha.txt'
+        self.set_linux_acl(entry)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+        quarantine = self.desk.with_name(f".syncwheel-legacy-release-{plan['planDigest'][:16]}")
+        changed = quarantine / entry.name
+
+        def write_acl_from_last_remote_read():
+            yield self.private_custody
+            yield self.private_custody
+            self.set_linux_acl(changed, named_access=6)
+            yield self.private_custody
+
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               side_effect=write_acl_from_last_remote_read()):
+            self.assertIn('desk changed before removal', self.release_registered(
+                *self.integration_apply_args(plan), status=2))
+        self.assertTrue(changed.is_file())
+
+    def test_private_legacy_refuses_non_acl_xattrs(self):
+        self.prepare_legacy_private_desk()
+        self.set_linux_acl(self.desk)
+        os.setxattr(self.desk / '.git', 'user.fixture', b'unexpected', follow_symlinks=False)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            self.assertIn('extended attributes that cannot be preserved', self.release_registered(status=2))
+    def test_regular_legacy_release_still_refuses_posix_acls(self):
+        self.git('worktree', 'add', self.desk, self.branch)
+        self.set_linux_acl(self.desk)
+        self.assertIn('extended attributes that cannot be preserved', self.release_registered(
+            status=2, options=('--legacy-worktree', str(self.desk))))
 
     def test_detached_release_preserves_exact_receipt_index_and_reflog(self):
         receipt, tip = self.build_integration_desk()

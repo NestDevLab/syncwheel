@@ -151,10 +151,11 @@ class DeskLifecycle:
                 'rootMode': stat.S_IMODE(path.stat(follow_symlinks=False).st_mode), 'files': entries,
                 'untracked': sorted(untracked)}, raw_index, content
 
-    def scan_checkout(self, path):
+    def scan_checkout(self, path, *, check_metadata=None):
+        check_metadata = check_metadata or require_supported_metadata
         entries = {}
         content = {}
-        require_supported_metadata(path)
+        check_metadata(path)
         for directory, folders, names in os.walk(path, followlinks=False, onerror=raise_walk_error):
             base = Path(directory)
             for name in [*folders, *names]:
@@ -166,7 +167,7 @@ class DeskLifecycle:
                 if name.casefold() == '.git':
                     raise SyncwheelError('desk contains a nested Git checkout')
                 relative = item.relative_to(path).as_posix()
-                require_supported_metadata(item)
+                check_metadata(item)
                 observed = item.lstat()
                 mode = stat.S_IMODE(observed.st_mode)
                 if stat.S_ISDIR(observed.st_mode):
@@ -242,6 +243,11 @@ class DeskLifecycle:
                 raise SyncwheelError('registered desk device or inode does not match the attestation')
         reject_desk_mounts(path, admin)
         read_regular(path / '.git')
+        acls = {'checkout': {}, 'admin': {}}
+        checkout_metadata = acl_recorder(path, acls['checkout']) if legacy else None
+        admin_metadata = acl_recorder(admin, acls['admin']) if legacy else None
+        if checkout_metadata:
+            checkout_metadata(path / '.git')
         tree = self.repo.binary_git(path, '--no-replace-objects', 'ls-tree', '-r', '-z', tip)
         anchored, gitlinks = {}, {}
         for entry in tree.split(b'\0')[:-1]:
@@ -259,7 +265,7 @@ class DeskLifecycle:
             else:
                 anchored[name] = (mode, oid)
         # Compare actual bytes with the pinned tree independently of index flags or filters.
-        entries, data = self.scan_checkout(path)
+        entries, data = self.scan_checkout(path, check_metadata=checkout_metadata)
         compared = {}
         algorithm = 'sha256' if len(tip) == 64 else 'sha1'
         for name, payload in data.items():
@@ -273,7 +279,10 @@ class DeskLifecycle:
                 or not self.clean_index_matches(path, tip, {**anchored, **gitlinks}, legacy)):
             raise SyncwheelError('integration desk has local data or unsupported index state')
         tree_oid = self.repo.binary_git(path, '--no-replace-objects', 'rev-parse', f'{tip}^{{tree}}').strip()
-        files = self.clean_admin_files(admin, tip, tree_oid, allow_auto_merge=stack is None)
+        files = self.clean_admin_files(admin, tip, tree_oid, allow_auto_merge=stack is None,
+                                       check_metadata=admin_metadata)
+        if any(acls.values()):
+            files['linux-posix-acls.json'] = json.dumps(acls, sort_keys=True).encode()
         if self.identity(path, stack) != (admin, tip):
             raise SyncwheelError('desk registration or exact HEAD changed during snapshot')
         checkout_identity = list(file_identity(path))
@@ -299,16 +308,17 @@ class DeskLifecycle:
             entries[os.fsdecode(name)] = (mode, oid)
         return entries == anchored
 
-    def clean_admin_files(self, admin, tip, tree_oid, *, allow_auto_merge):
+    def clean_admin_files(self, admin, tip, tree_oid, *, allow_auto_merge, check_metadata=None):
+        check_metadata = check_metadata or require_supported_metadata
         allowed = {'HEAD', 'gitdir', 'commondir', 'index', 'ORIG_HEAD',
                    'logs', 'logs/HEAD', 'COMMIT_EDITMSG'}
         if allow_auto_merge:
             allowed.add('AUTO_MERGE')
-        require_supported_metadata(admin)
+        check_metadata(admin)
         files = {}
         for item in sorted(admin.rglob('*')):
             name = item.relative_to(admin).as_posix()
-            require_supported_metadata(item)
+            check_metadata(item)
             if name == 'refs':
                 # Newer Git creates an empty files-ref store in linked worktrees.
                 if not stat.S_ISDIR(item.lstat().st_mode) or any(item.iterdir()):
@@ -909,6 +919,22 @@ def read_intent(path):
         return intent
     except (OSError, KeyError, ValueError, TypeError) as error:
         raise SyncwheelError(f'invalid desk release intent at {path}: {error}') from error
+
+
+def acl_recorder(root, entries):
+    allowed = {'system.posix_acl_access', 'system.posix_acl_default'}
+
+    def record(path):
+        attrs = os.listxattr(path, follow_symlinks=False)
+        if set(attrs) - allowed:
+            raise SyncwheelError(f'desk contains extended attributes that cannot be preserved: {path}')
+        if attrs:
+            entries[path.relative_to(root).as_posix()] = {
+                name: base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode('ascii')
+                for name in attrs
+            }
+
+    return record if sys.platform.startswith('linux') else require_supported_metadata
 
 
 def require_supported_metadata(path):
