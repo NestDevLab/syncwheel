@@ -2813,6 +2813,36 @@ with module.governed_worktree_registry_lock(Path(repo_path)):
             with self.assertRaisesRegex(module.SyncwheelError, 'unambiguous GitHub'):
                 module.observe_governed_private_branch(self.repo, manifest, branch, tip)
 
+    def test_exact_private_custody_can_read_a_forge_pinned_ref_without_git_transport(self):
+        module = self.load_syncwheel_module()
+        tip = self.git('rev-parse', 'HEAD')
+        branch = 'published/review'
+        manifest = self.read_manifest()
+        self.git('remote', 'add', manifest['defaults']['canonical_remote'], 'git@github.com:Owner/Private.git')
+        payloads = {
+            'repos/Owner/Private': {'private': True, 'visibility': 'private',
+                                    'full_name': 'Owner/Private', 'id': 42},
+            'repos/Owner/Private/git/ref/heads/published/review': {
+                'ref': 'refs/heads/published/review', 'object': {'type': 'commit', 'sha': tip},
+            },
+        }
+        native_run = subprocess.run
+
+        def observe(argv, **kwargs):
+            if argv[0] == 'gh':
+                self.assertEqual(argv[:4], ['gh', 'api', '--hostname', 'github.com'])
+                return subprocess.CompletedProcess(argv, 0, json.dumps(payloads[argv[4]]), '')
+            return native_run(argv, **kwargs)
+
+        with mock.patch.object(module.subprocess, 'run', side_effect=observe), \
+                mock.patch.object(module, 'remote_ref_tip') as transport:
+            result = module.observe_governed_private_branch(self.repo, manifest, branch, tip, via_forge=True)
+            self.assertEqual(result['tip'], tip)
+            payloads['repos/Owner/Private/git/ref/heads/published/review']['ref'] += '-other'
+            with self.assertRaises(module.SyncwheelError):
+                module.observe_governed_private_branch(self.repo, manifest, branch, tip, via_forge=True)
+        transport.assert_not_called()
+
     def test_release_existing_private_branch_retries_without_hidden_push(self):
         opened = json.loads(self.run_cli('worktree', 'open', 'private-custody', '--json').stdout)['lane']
         module = self.load_syncwheel_module()

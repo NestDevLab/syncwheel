@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import io
 import json
@@ -120,6 +121,161 @@ class DeskReleaseTest(unittest.TestCase):
         self.assertFalse(self.desk.exists())
         self.assertNotIn(os.fsencode(self.desk), self.git('worktree', 'list', '--porcelain', '-z'))
         self.assertEqual(self.git('rev-parse', self.branch).decode().strip(), tip)
+
+    def build_integration_desk(self):
+        self.cli('int', 'rebuild', '--replay-mode', 'desk', '--worktree', str(self.desk))
+        return (self.module.integration_desk_receipt_path(self.repo, self.manifest),
+                self.desk_git('rev-parse', 'HEAD').decode().strip())
+
+    def release_integration(self, *args, status=0):
+        argv = ['syncwheel', 'int', 'release-desk', '--worktree', str(self.desk),
+                '--existing-private-branch', 'recovery/detached-desk', '--reason', self.reason, *args]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.chdir(self.repo), mock.patch.object(sys, 'argv', argv), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.module.main(), status, stdout.getvalue() + stderr.getvalue())
+        return json.loads(stdout.getvalue()) if status == 0 else stderr.getvalue()
+
+    def integration_apply_args(self, plan):
+        return ('--confirm-writers-stopped', '--plan-digest', plan['planDigest'], '--apply')
+
+    def test_detached_release_preserves_exact_receipt_index_and_reflog(self):
+        receipt, tip = self.build_integration_desk()
+        raw_receipt = receipt.read_bytes()
+        admin = self.index_path(self.desk).parent
+        raw_index = (admin / 'index').read_bytes()
+        raw_log = (admin / 'logs' / 'HEAD').read_bytes()
+        (admin / 'AUTO_MERGE').write_bytes(self.desk_git('rev-parse', 'HEAD^{tree}'))
+        custody = dict(branch='recovery/detached-desk', tip=tip)
+        # Restarted operators may intentionally clean up a completed old replay.
+        manifest = json.loads(self.manifest.read_bytes())
+        manifest['stacks'][0]['title'] = 'Changed after replay'
+        self.assertNotEqual(self.module.manifest_digest(manifest), json.loads(raw_receipt)['inputs']['manifest'])
+        self.manifest.write_text(json.dumps(manifest))
+        before = self.snapshot()
+        with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
+            plan = self.release_integration()
+            self.assertEqual(self.snapshot(), before)
+            apply = self.integration_apply_args(plan)
+            result = self.release_integration(*apply)
+            self.assertEqual(result['status'], 'released')
+            self.assertEqual(self.release_integration(*apply), result)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value={**custody, 'tip': 'changed'}):
+            self.assertIn('custody changed', self.release_integration(*apply, status=2))
+        self.assertFalse(self.desk.exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.git('rev-parse', result['recoveryRefs']['tip']).decode().strip(), tip)
+        capsule = json.loads(self.git('cat-file', 'blob', result['recoveryRefs']['admin']))
+        self.assertEqual(base64.b64decode(capsule['integration-receipt.json']), raw_receipt)
+        self.assertEqual(base64.b64decode(capsule['index']), raw_index)
+        self.assertEqual(base64.b64decode(capsule['logs/HEAD']), raw_log)
+
+    def test_detached_release_refuses_unfinished_dirty_and_wrong_custody(self):
+        receipt, tip = self.build_integration_desk()
+        original = receipt.read_bytes()
+        unfinished = json.loads(original)
+        unfinished['steps'].append({'stack_id': 'unfinished'})
+        receipt.write_text(json.dumps(unfinished))
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=dict(branch='recovery/detached-desk', tip=tip)):
+            self.assertIn('completed replay receipt', self.release_integration(status=2))
+            receipt.write_bytes(original)
+            (self.desk / 'beta.txt').chmod(0o4644)
+            self.assertIn('local data', self.release_integration(status=2))
+            (self.desk / 'beta.txt').chmod(0o644)
+            (self.desk / 'beta.txt').write_bytes(b'uncommitted work\n')
+            self.assertIn('local data', self.release_integration(status=2))
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               side_effect=self.module.SyncwheelError('private branch differs')):
+            self.assertIn('private branch differs', self.release_integration(status=2))
+        self.assertEqual((self.desk / 'beta.txt').read_bytes(), b'uncommitted work\n')
+
+    def test_detached_release_retries_quarantine_after_custody_changed(self):
+        receipt, tip = self.build_integration_desk()
+        # Newer Git creates this empty per-worktree files ref store.
+        (self.index_path(self.desk).parent / 'refs').mkdir(exist_ok=True)
+        custody = dict(branch='recovery/detached-desk', tip=tip)
+        with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
+            plan = self.release_integration()
+        args = self.integration_apply_args(plan)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               side_effect=[custody, {**custody, 'tip': 'changed'}]):
+            self.assertIn('custody changed', self.release_integration(*args, status=2))
+        self.assertFalse(self.desk.exists())
+        self.assertTrue(receipt.is_file())
+        replacement = self.desk.with_name('not-a-desk')
+        self.desk.symlink_to(replacement)
+        with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
+            self.assertIn('an exact path', self.release_integration(*args, status=2))
+            self.desk.unlink()
+            self.assertEqual(self.release_integration(*args)['status'], 'released')
+            self.desk.mkdir()
+            self.assertIn('original path occupied', self.release_integration(*args, status=2))
+
+    def test_detached_release_refuses_populated_or_redirected_refs(self):
+        receipt, tip = self.build_integration_desk()
+        admin = self.index_path(self.desk).parent
+        refs = admin / 'refs'
+        refs.mkdir(exist_ok=True)
+        namespace = refs / 'bisect'
+        namespace.mkdir()
+        private_ref = namespace / 'good'
+        private_ref.write_text(tip + '\n')
+        custody = dict(branch='recovery/detached-desk', tip=tip)
+        with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
+            self.assertIn('nonempty or redirected worktree refs', self.release_integration(status=2))
+            self.assertEqual(private_ref.read_text(), tip + '\n')
+            self.assertTrue(receipt.is_file())
+            private_ref.unlink()
+            namespace.rmdir()
+            refs.rmdir()
+            refs.symlink_to(admin / 'logs', target_is_directory=True)
+            self.assertIn('nonempty or redirected worktree refs', self.release_integration(status=2))
+            self.assertTrue(refs.is_symlink())
+            self.assertTrue(self.desk.is_dir())
+
+    def test_detached_release_plan_cannot_cross_control_binding_changes(self):
+        receipt, tip = self.build_integration_desk()
+        custody = dict(branch='recovery/detached-desk', tip=tip)
+        with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
+            plan = self.release_integration()
+            manifest = json.loads(self.manifest.read_bytes())
+            manifest['integration']['branch'] = 'another-integration'
+            self.manifest.write_text(json.dumps(manifest))
+            error = self.release_integration(*self.integration_apply_args(plan), status=2)
+            self.assertIn('plan changed', error)
+        self.assertTrue(receipt.is_file())
+        self.assertTrue(self.desk.is_dir())
+
+    def test_rebuild_does_not_restore_receipt_removed_or_replaced_after_replay(self):
+        receipt, _ = self.build_integration_desk()
+        self.assertTrue(receipt.is_file())
+        manifest, manifest_path = self.module.load_manifest(self.repo)
+        args = self.module.argparse.Namespace(worktree=str(self.desk), repo=str(self.repo),
+                                               manifest=str(manifest_path), personal=None)
+        original = receipt.read_bytes()
+
+        def delete_receipt(_):
+            receipt.unlink()
+            return 0
+
+        with mock.patch.object(self.module, 'command_int_rebuild', side_effect=delete_receipt):
+            self.module.rebuild_integration_desk(self.repo, manifest, manifest_path, args)
+        self.assertFalse(receipt.exists())
+        receipt.write_bytes(original)
+
+        def replace_receipt(_):
+            candidate = receipt.with_suffix('.next')
+            candidate.write_bytes(original)
+            candidate.replace(receipt)
+            return 0
+
+        with mock.patch.object(self.module, 'command_int_rebuild', side_effect=replace_receipt), \
+                mock.patch.object(self.module, 'integration_desk_inputs', wraps=self.module.integration_desk_inputs) as inputs:
+            self.module.rebuild_integration_desk(self.repo, manifest, manifest_path, args)
+        self.assertEqual(inputs.call_count, 1)
+        self.assertEqual(receipt.read_bytes(), original)
 
     def test_registered_desk_preview_preserves_everything(self):
         tip = self.rebuild_desk()

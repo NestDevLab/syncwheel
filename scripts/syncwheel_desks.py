@@ -1,9 +1,11 @@
 """Ownership and recoverable removal of persistent stack replay desks."""
 
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -34,14 +36,16 @@ class DeskLifecycle:
         registry, _ = self.worktrees.load_governed_worktree_registry()
         return registry.get('desks', [])
 
-    def identity(self, path, stack):
+    def identity(self, path, stack=None):
         root = self.repo.root
         records = self.repo.get_worktrees(root)
-        matches = [record for record in records
-                   if record.get('branch') == stack['branch']]
+        matches = [record for record in records if (
+            record.get('branch') == stack['branch'] if stack else
+            record.get('detached') and record.get('path') == str(path)
+        )]
         if (not records or not records[0].get('path') or Path(records[0]['path']).resolve() == path
                 or len(matches) != 1 or Path(matches[0]['path']).resolve() != path):
-            raise SyncwheelError('desk requires the exact linked checkout of the selected stack branch')
+            raise SyncwheelError('desk requires the exact linked checkout, separate from the primary')
         if matches[0].get('locked') or matches[0].get('prunable'):
             raise SyncwheelError('desk checkout is locked or has a stale Git registration')
         if Path.cwd().resolve().is_relative_to(path):
@@ -51,12 +55,13 @@ class DeskLifecycle:
         if (not admin or admin != actual or (path / '.git').is_symlink()
                 or not (path / '.git').is_file()):
             raise SyncwheelError('desk Git administration identity could not be verified')
-        source_ref = f"refs/heads/{stack['branch']}"
-        tip = self.repo.ref_tip(root, source_ref)
+        source_ref = f"refs/heads/{stack['branch']}" if stack else 'HEAD'
+        ref_path = root if stack else path
+        tip = self.repo.ref_tip(ref_path, source_ref)
         if matches[0].get('HEAD') != tip or not tip:
             raise SyncwheelError('desk source tip changed while reading its registration')
-        if self.repo.git(root, 'symbolic-ref', '--quiet', source_ref, check=False).returncode == 0:
-            raise SyncwheelError('desk requires a direct stack branch')
+        if self.repo.git(ref_path, 'symbolic-ref', '--quiet', source_ref, check=False).returncode != 1:
+            raise SyncwheelError('desk requires a direct ref')
         return admin, tip
 
     def require_no_lane(self, registry, stack, path, admin=None):
@@ -65,8 +70,8 @@ class DeskLifecycle:
         for lane in active:
             registered_path = Path(lane['path']).resolve()
             recorded_admin = lane.get('cleanup_admin_dir') or lane.get('admin_dir')
-            if (registered_path == path or lane.get('branch') == stack['branch']
-                    or lane.get('target') == stack['id']
+            if (registered_path == path
+                    or (stack and (lane.get('branch') == stack['branch'] or lane.get('target') == stack['id']))
                     or (admin and recorded_admin and Path(recorded_admin).resolve() == admin)):
                 raise SyncwheelError(
                     f"governed worktree lane {lane['id']} overlaps the desk; resolve it through worktree list/release"
@@ -209,6 +214,205 @@ class DeskLifecycle:
         return {'tip': snapshot['sourceTip'], 'index': write_blob(index),
                 'staged': staged, 'working': working,
                 'receipt': write_blob(json.dumps(snapshot, sort_keys=True).encode())}
+
+    def detached_snapshot(self, path, tip, registry, stopped):
+        stopped(path)
+        admin, observed_tip = self.identity(path)
+        self.require_no_lane(registry, None, path, admin)
+        common = Path(self.repo.git(self.repo.root, 'rev-parse', '--path-format=absolute',
+                                    '--git-common-dir').stdout.strip())
+        if (observed_tip != tip or admin.parent != common / 'worktrees' or admin.is_relative_to(path)
+                or path.resolve() != path or any(row['path'] == str(path) or row['admin'] == str(admin)
+                       for row in registry.get('desks', []))):
+            raise SyncwheelError('integration desk ownership or exact HEAD changed')
+        reject_desk_mounts(path, admin)
+        read_regular(path / '.git')
+        tree = self.repo.binary_git(path, '--no-replace-objects', 'ls-tree', '-r', '-z', tip)
+        entries, data = self.scan_checkout(path)
+        anchored = {}
+        for record in tree.split(b'\0')[:-1]:
+            fields, name = record.split(b'\t', 1)
+            mode, kind, oid = fields.decode().split()
+            if kind != 'blob':
+                raise SyncwheelError('integration desk release refuses Git submodules')
+            anchored[os.fsdecode(name)] = (mode, oid)
+        # Compare actual bytes with the pinned tree independently of index flags or filters.
+        compared = {}
+        algorithm = 'sha256' if len(tip) == 64 else 'sha1'
+        for name, payload in data.items():
+            oid = hashlib.new(algorithm, f'blob {len(payload)}\0'.encode() + payload).hexdigest()
+            compared[name] = (desk_tree_mode(entries[name]), oid)
+        directories = {str(parent) for name in anchored for parent in Path(name).parents if str(parent) != '.'}
+        if (compared != anchored or set(entries) != set(anchored) | directories
+                or path.lstat().st_mode & 0o7000 or any(entry['mode'] & 0o7000 for entry in entries.values())
+                or self.repo.binary_git(path, 'ls-files', '-u', '--resolve-undo', '-z')
+                or self.repo.git(path, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv',
+                                 tip, '--', check=False, env={'GIT_NO_REPLACE_OBJECTS': '1'}).returncode
+                or self.repo.git(path, 'rev-parse', '--shared-index-path').stdout.strip()):
+            raise SyncwheelError('integration desk has local data or unsupported index state')
+        tree_oid = self.repo.binary_git(path, '--no-replace-objects', 'rev-parse', f'{tip}^{{tree}}').strip()
+        files = self.detached_admin_files(admin, tip, tree_oid)
+        return {'admin': str(admin), 'adminIdentity': list(file_identity(admin)),
+                'checkoutIdentity': list(file_identity(path)),
+                'snapshot': canonical_json_digest([entries, encoded_files(files)])}, files
+
+    def detached_admin_files(self, admin, tip, tree_oid):
+        allowed = {'HEAD', 'gitdir', 'commondir', 'index', 'ORIG_HEAD', 'AUTO_MERGE',
+                   'logs', 'logs/HEAD', 'COMMIT_EDITMSG'}
+        require_supported_metadata(admin)
+        files = {}
+        for item in sorted(admin.rglob('*')):
+            name = item.relative_to(admin).as_posix()
+            require_supported_metadata(item)
+            if name == 'refs':
+                # Newer Git creates an empty files-ref store in linked worktrees.
+                if not stat.S_ISDIR(item.lstat().st_mode) or any(item.iterdir()):
+                    raise SyncwheelError('integration desk contains a nonempty or redirected worktree refs directory')
+                continue
+            if name not in allowed:
+                raise SyncwheelError(f'integration desk has unfinished or unknown Git administration: {name}')
+            if name == 'logs' and not item.is_symlink() and item.is_dir():
+                continue
+            files[name] = read_regular(item)[0]
+        if files.get('AUTO_MERGE', tree_oid + b'\n') != tree_oid + b'\n':
+            raise SyncwheelError('integration desk AUTO_MERGE differs from its pinned tree')
+        history = set(self.repo.binary_git(admin, '--no-replace-objects', 'rev-list', tip).splitlines())
+        history.add(b'0' * len(tip))
+        for record in files.get('logs/HEAD', b'').splitlines():
+            fields = record.split(b' ', 2)
+            if len(fields) != 3 or not set(fields[:2]).issubset(history):
+                raise SyncwheelError('integration desk HEAD reflog contains history outside the retained tip')
+        if 'ORIG_HEAD' in files and files['ORIG_HEAD'].strip() not in history:
+            raise SyncwheelError('integration desk ORIG_HEAD is outside the retained tip')
+        # Git rewrites this backlink during a worktree move. Its binding is verified separately.
+        del files['gitdir']
+        return files
+
+    def release_detached(self, args, receipt_path, binding, verify_custody, stopped):
+        path = Path(args.worktree).expanduser().absolute()
+        if path.resolve() != path or not args.reason.strip():
+            raise SyncwheelError('integration desk release requires an exact path and nonempty reason')
+        intent_dir = self.intent_directory() / 'integration'
+        if os.path.lexists(intent_dir) and (intent_dir.is_symlink() or not intent_dir.is_dir()):
+            raise SyncwheelError('integration desk release intent directory is redirected')
+        digest = args.plan_digest
+        if args.apply and (not args.confirm_writers_stopped or not re.fullmatch('[a-f0-9]{64}', digest or '')):
+            raise SyncwheelError('integration desk release requires --confirm-writers-stopped and the reviewed --plan-digest')
+
+        def operate(registry):
+            intent_path = intent_dir / f'{digest}.json'
+            if args.apply and os.path.lexists(intent_path):
+                intent = json.loads(read_regular(intent_path)[0])
+                plan = intent['plan']
+                if (canonical_json_digest(plan) != digest or plan['path'] != str(path)
+                        or plan['reason'] != args.reason or plan['receipt'] != str(receipt_path)
+                        or plan['binding'] != binding
+                        or plan['custody']['branch'] != args.existing_private_branch):
+                    raise SyncwheelError('integration desk release retry must match the reviewed request')
+            else:
+                raw, _, receipt_identity = read_regular(receipt_path)
+                receipt = json.loads(raw)
+                if (receipt.get('worktree') != str(path) or receipt.get('status') != 'ready'
+                        or not isinstance(receipt.get('steps'), list) or type(receipt.get('next')) is not int
+                        or receipt['next'] != len(receipt['steps']) or not isinstance(receipt.get('inputs'), dict)
+                        or not receipt['inputs']
+                        or any(name in receipt for name in ('operation', 'capture'))):
+                    raise SyncwheelError('integration desk must match its completed replay receipt')
+                tip = receipt['head']
+                custody = verify_custody(tip)
+                snapshot, files = self.detached_snapshot(path, tip, registry, stopped)
+                blob = detached_recovery_blob(files, raw)
+                oid = self.repo.binary_git(path, 'hash-object', '--stdin', input_data=blob).decode().strip()
+                plan = {'path': str(path), 'receipt': str(receipt_path), 'reason': args.reason,
+                        'binding': binding,
+                        'receiptDigest': hashlib.sha256(raw).hexdigest(),
+                        'receiptIdentity': list(receipt_identity), 'custody': custody, 'tip': tip,
+                        'adminObject': oid, **snapshot}
+                reviewed = canonical_json_digest(plan)
+                if not args.apply:
+                    return {**plan, 'planDigest': reviewed, 'status': 'planned'}
+                if reviewed != digest:
+                    raise SyncwheelError('integration desk release plan changed; preview again')
+                intent = {'plan': plan}
+                self.repo.write_desk_intent(intent_path, intent)
+
+            prefix = f'refs/syncwheel/desk-recovery/integration/{digest}'
+            objects = {'tip': plan['tip'], 'admin': plan['adminObject']}
+            proof = {'recoveryRefs': {key: f'{prefix}/{key}' for key in objects}}
+            quarantine = path.with_name(f'.syncwheel-integration-release-{digest[:16]}')
+            admin = Path(plan['admin'])
+
+            def verify_proof():
+                self.verify_refs(proof, objects)
+                recovered = self.repo.binary_git(self.repo.root, '--no-replace-objects', 'cat-file',
+                                                 'blob', objects['admin'])
+                actual = self.repo.binary_git(self.repo.root, 'hash-object', '--stdin',
+                                              input_data=recovered).decode().strip()
+                archived = base64.b64decode(json.loads(recovered)['integration-receipt.json'], validate=True)
+                if (actual != objects['admin']
+                        or hashlib.sha256(archived).hexdigest() != plan['receiptDigest']):
+                    raise SyncwheelError('integration desk administration recovery failed verification')
+
+            def check_receipt():
+                raw, _, identity = read_regular(receipt_path)
+                if (hashlib.sha256(raw).hexdigest() != plan['receiptDigest']
+                        or list(identity) != plan['receiptIdentity']):
+                    raise SyncwheelError('integration desk receipt changed')
+                return raw
+
+            if not intent.get('removing') or os.path.lexists(quarantine):
+                raw = check_receipt()
+                current = quarantine if os.path.lexists(quarantine) else path
+                snapshot, files = self.detached_snapshot(current, plan['tip'], registry, stopped)
+                if any(snapshot[key] != plan[key] for key in snapshot):
+                    raise SyncwheelError('integration desk changed after preview')
+                if current == path:
+                    blob = detached_recovery_blob(files, raw)
+                    oid = self.repo.binary_git(path, 'hash-object', '-w', '--stdin',
+                                               input_data=blob).decode().strip()
+                    if oid != objects['admin']:
+                        raise SyncwheelError('integration desk administration snapshot changed')
+                    commands = []
+                    for key, ref in proof['recoveryRefs'].items():
+                        exists = self.repo.git(self.repo.root, 'show-ref', '--verify', '--hash', ref, check=False)
+                        action = 'verify' if exists.returncode == 0 else 'create'
+                        commands.append(f'{action} {ref} {objects[key]}')
+                    self.repo.publish_desk_recovery_refs(commands)
+                    verify_proof()
+                    stopped(path)
+                    self.repo.git(self.repo.root, 'worktree', 'move', str(path), str(quarantine))
+                if verify_custody(plan['tip']) != plan['custody']:
+                    raise SyncwheelError('integration desk exact private custody changed')
+                self.repo.write_desk_intent(intent_path, {**intent, 'removing': True})
+                snapshot, _ = self.detached_snapshot(quarantine, plan['tip'], registry, stopped)
+                if os.path.lexists(path) or any(snapshot[key] != plan[key] for key in snapshot):
+                    raise SyncwheelError('integration desk changed before removal')
+                check_receipt()
+                verify_proof()
+                self.repo.git(self.repo.root, 'worktree', 'remove', str(quarantine))
+
+            if verify_custody(plan['tip']) != plan['custody']:
+                raise SyncwheelError('integration desk exact private custody changed')
+            stopped(path)
+            verify_proof()
+            if (any(os.path.lexists(p) for p in (path, quarantine, admin))
+                    or self.worktrees.governed_worktree_record_for_path(quarantine)):
+                raise SyncwheelError('integration desk removal incomplete or original path occupied')
+            if os.path.lexists(receipt_path):
+                check_receipt()
+                receipt_path.unlink()
+                directory = os.open(receipt_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            self.repo.write_desk_intent(intent_path, {**intent, 'removing': True, 'released': True})
+            return {**plan, **proof, 'planDigest': digest, 'status': 'released'}
+
+        if args.apply:
+            with self.worktrees.governed_worktree_registry_lock():
+                return operate(self.worktrees.load_governed_worktree_registry()[0])
+        return operate(self.worktrees.load_governed_worktree_registry()[0])
 
     def release(self, args, manifest, manifest_path, stack, require_no_writer):
         if not args.reason.strip():
@@ -428,6 +632,22 @@ class DeskLifecycle:
                     for name, entry in snapshot['files'].items() if entry['type'] != 'directory'}
         if entries != expected or not set(snapshot['untracked']).issubset(entries):
             raise SyncwheelError('desk working tree does not reproduce the reviewed snapshot')
+
+
+def encoded_files(files):
+    return {name: base64.b64encode(payload).decode('ascii') for name, payload in files.items()}
+
+
+def detached_recovery_blob(files, receipt):
+    return json.dumps(encoded_files({**files, 'integration-receipt.json': receipt}), sort_keys=True).encode()
+
+
+def reject_desk_mounts(*roots):
+    encoded = tuple(os.fsencode(root) for root in roots)
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        target = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split()[4])
+        if any(target == root or target.startswith(root + b'/') for root in encoded):
+            raise SyncwheelError('integration desk release refuses mounted paths')
 
 
 def desk_tree_mode(entry):

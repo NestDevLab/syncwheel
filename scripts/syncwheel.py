@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -51,7 +52,7 @@ from syncwheel_projection import (
 
 import syncwheel_manifest_store as _manifest_storage
 import syncwheel_update_policy as _update_policy
-from syncwheel_desks import DeskLifecycle
+from syncwheel_desks import DeskLifecycle, read_regular
 from syncwheel_stack_recovery import COMMIT_ID as RECOVERY_COMMIT_ID
 from syncwheel_stack_recovery import MANIFEST as STACK_RECOVERY_MANIFEST
 from syncwheel_stack_recovery import StackRecovery
@@ -7355,7 +7356,7 @@ def remote_ref_tip(repo_root, remote, ref):
     return True, None
 
 
-def observe_governed_private_branch(repo_root, manifest, branch, tip):
+def observe_governed_private_branch(repo_root, manifest, branch, tip, *, via_forge=False):
     shared = read_primary_authority_manifest(primary_authority_manifest_path(repo_root))
     defaults = ((shared or manifest) or {}).get('defaults') or {}
     remote = defaults.get('canonical_remote', 'origin')
@@ -7368,20 +7369,30 @@ def observe_governed_private_branch(repo_root, manifest, branch, tip):
     repository = _acceptance.repository_from_remote(effective[0]) if len(effective) == 1 else None
     if not repository:
         raise SyncwheelError('could not verify the canonical remote as an unambiguous GitHub repository')
-    try:
-        result = subprocess.run(
-            ['gh', 'api', '--hostname', 'github.com', f'repos/{repository}'],
-            cwd=repo_root, capture_output=True, text=True, timeout=20, check=False,
-        )
-        info = json.loads(result.stdout) if result.returncode == 0 else None
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        raise SyncwheelError('could not verify canonical GitHub repository privacy') from exc
+    def read_github(endpoint):
+        try:
+            result = subprocess.run(
+                ['gh', 'api', '--hostname', 'github.com', endpoint],
+                cwd=repo_root, capture_output=True, text=True, timeout=20, check=False,
+            )
+            return json.loads(result.stdout) if result.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise SyncwheelError('could not verify canonical GitHub custody or repository privacy') from exc
+
+    info = read_github(f'repos/{repository}')
     if (not isinstance(info, dict) or info.get('private') is not True
             or info.get('visibility') != 'private'
             or str(info.get('full_name', '')).casefold() != repository.casefold()
             or type(info.get('id')) is not int or info['id'] <= 0):
         raise SyncwheelError('the canonical GitHub repository is not verified private')
-    readable, observed_tip = remote_ref_tip(repo_root, remote, ref)
+    if via_forge:
+        name = urllib.parse.quote(ref.removeprefix('refs/'), safe='/')
+        observed = read_github(f'repos/{repository}/git/ref/{name}')
+        target = observed.get('object') if isinstance(observed, dict) and observed.get('ref') == ref else None
+        readable = isinstance(target, dict) and target.get('type') == 'commit'
+        observed_tip = target.get('sha') if readable else None
+    else:
+        readable, observed_tip = remote_ref_tip(repo_root, remote, ref)
     if not readable:
         raise SyncwheelError('could not read the existing branch on the canonical private remote')
     if not tip or observed_tip != tip:
@@ -18237,6 +18248,53 @@ def integration_desk_receipt_path(repo_root, manifest_path):
     return git_common_dir(repo_root) / 'syncwheel' / 'integration-desks' / (key + '.json')
 
 
+def integration_desk_receipt_lock(repo_root, receipt_path):
+    # The receipt is owned by a manifest path even if its integration branch changes.
+    return control_manifest_branch_lock(repo_root, '\0integration-desk:' + receipt_path.stem)
+
+
+def command_int_release_desk(args):
+    repo_root, manifest_path = resolve_command_manifest_selection(args)
+    manifest_path = Path(os.path.abspath(manifest_path))
+    require_stack_sync_metadata_paths(repo_root, manifest_path)
+    manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+    if not manifest:
+        raise SyncwheelError(f'manifest not found: {manifest_path}')
+    require_delivery_manifest(manifest)
+    common = git_common_dir(repo_root)
+    receipt = integration_desk_receipt_path(repo_root, manifest_path)
+    require_private_tracking_path(common, receipt)
+    control_branch = manifest['integration']['branch']
+    binding = {'branch': control_branch, 'manifestDigest': manifest_digest(manifest)}
+
+    def verify_custody(tip):
+        return observe_governed_private_branch(
+            repo_root, manifest, args.existing_private_branch, tip, via_forge=True,
+        )
+
+    def stopped(path):
+        current, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+        if current != manifest:
+            raise SyncwheelError('selected manifest changed during integration desk release')
+        for root in {repo_root, primary_authority_manifest_path(repo_root).parent.parent}:
+            _, coordination = coordination_profile(root)
+            if coordination.get('locks') or local_lease_is_active(coordination):
+                raise SyncwheelError('integration desk release refuses active coordination')
+        require_no_visible_lane_users(path)
+
+    try:
+        if args.apply:
+            with (control_manifest_branch_lock(repo_root, control_branch),
+                  integration_desk_receipt_lock(repo_root, receipt)):
+                result = _desk_lifecycle(repo_root).release_detached(args, receipt, binding, verify_custody, stopped)
+        else:
+            result = _desk_lifecycle(repo_root).release_detached(args, receipt, binding, verify_custody, stopped)
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        raise SyncwheelError(f'integration desk release could not complete: {error}') from error
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def integration_desk_inputs(repo_root, manifest, manifest_path):
     inputs = {
         'manifest': manifest_digest(manifest),
@@ -18340,7 +18398,9 @@ def finish_integration_desk_capture(repo_root, manifest, manifest_path, receipt_
 def capture_integration_desk(repo_root, manifest, manifest_path, stack, args):
     if args.specs or args.empty:
         raise SyncwheelError('--worktree cannot be combined with commit specs or --empty')
-    with control_manifest_branch_lock(repo_root, manifest['integration']['branch']):
+    receipt_path = integration_desk_receipt_path(repo_root, manifest_path)
+    with (control_manifest_branch_lock(repo_root, manifest['integration']['branch']),
+          integration_desk_receipt_lock(repo_root, receipt_path)):
         receipt_path, receipt, desk = read_integration_desk(
             repo_root, manifest, manifest_path, args.worktree,
         )
@@ -18464,8 +18524,10 @@ def rebuild_integration_desk(repo_root, manifest, manifest_path, args):
     and the final integration update after the reviewed resolutions are recorded.
     """
     receipt_path = integration_desk_receipt_path(repo_root, manifest_path)
+    control_branch = manifest['integration']['branch']
     git(repo_root, 'fetch', '--all', '--prune')
-    with control_manifest_branch_lock(repo_root, manifest['integration']['branch']):
+    with (control_manifest_branch_lock(repo_root, control_branch),
+          integration_desk_receipt_lock(repo_root, receipt_path)):
         saved = json.loads(receipt_path.read_text()) if receipt_path.exists() else None
         reuse = saved is not None and (not args.worktree or str(Path(args.worktree).resolve()) == saved['worktree'])
         if reuse:
@@ -18557,13 +18619,19 @@ def rebuild_integration_desk(repo_root, manifest, manifest_path, args):
             receipt.update(head=ref_tip(desk, 'HEAD'), next=receipt['next'] + 1)
             atomic_write_private_json(receipt_path, receipt, indent=2)
         # Release the branch lock before the normal guarded ancestry transaction.
+        before_rebuild = read_regular(receipt_path)
     normal = copy.copy(args)
     normal.replay_mode, normal.worktree, normal.in_place = 'ephemeral', None, False
     result = command_int_rebuild(normal)
     # Keep the desk and its receipt for audit/retry. Never delete operator files.
-    manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
-    receipt['inputs'] = integration_desk_inputs(repo_root, manifest, manifest_path)
-    atomic_write_private_json(receipt_path, receipt, indent=2)
+    with (control_manifest_branch_lock(repo_root, control_branch),
+          integration_desk_receipt_lock(repo_root, receipt_path)):
+        manifest, selected = require_manifest(repo_root, args.repo, args.manifest, args.personal)
+        if (manifest['integration']['branch'] == control_branch
+                and integration_desk_receipt_path(repo_root, selected) == receipt_path
+                and receipt_path.is_file() and read_regular(receipt_path) == before_rebuild):
+            receipt['inputs'] = integration_desk_inputs(repo_root, manifest, selected)
+            atomic_write_private_json(receipt_path, receipt, indent=2)
     return result
 
 
@@ -21914,7 +21982,7 @@ def main():
         command_hooks_ref_guard,
     }
     global SYNCWHEEL_OWNS_REF_MOVES, SYNCWHEEL_REF_AUTH_REPO
-    desk_release = args.func == command_stack_release_desk
+    desk_release = args.func in {command_stack_release_desk, command_int_release_desk}
     retire_copy = args.func == command_worktree_retire_copy
     recover_stack = args.func == command_manifest_recover_stack
     adopted_metadata = False
@@ -22184,6 +22252,7 @@ def command_handlers():
         'command_stack_add': command_stack_add,
         'command_stack_archive': command_stack_archive,
         'command_stack_release_desk': command_stack_release_desk,
+        'command_int_release_desk': command_int_release_desk,
         'command_stack_capture_integration': command_stack_capture_integration,
         'command_stack_classify_integration': command_stack_classify_integration,
         'command_stack_close': command_stack_close,

@@ -85,3 +85,26 @@ removal is interrupted, follow the printed recovery instruction for that exact
 plan; a replacement checkout at the same path is not the original desk.
 
 After a successful release, retry the original `stack archive` preview.
+
+
+### Release a completed detached integration replay desk
+
+Stop all processes using the exact checkout. Select its manifest and pass an
+existing branch at the exact replay commit on the canonical private remote:
+
+```bash
+syncwheel int release-desk --worktree PATH --existing-private-branch BRANCH \
+  --reason "Retire completed replay checkout"
+syncwheel int release-desk --worktree PATH --existing-private-branch BRANCH \
+  --reason "Retire completed replay checkout" --plan-digest DIGEST \
+  --confirm-writers-stopped --apply
+```
+
+The command requires the selected completed replay receipt and a clean detached
+checkout without submodules, extra filesystem metadata or unresolved Git state.
+A completed historical receipt remains eligible after its input manifest changes.
+Apply retains the exact commit and a local Git blob with the original receipt
+and worktree Git records, removes the linked checkout without force, then clears
+the active receipt. It leaves the private branch intact. After an interruption,
+retry the same reviewed command. Retained paths after a partial removal require
+inspection. The recovery refs are included in the release output.

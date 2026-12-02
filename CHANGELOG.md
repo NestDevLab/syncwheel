@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.15 - 2026-12-02
+
+- Release an explicitly selected completed detached integration desk held at its exact tip on the canonical private GitHub repository. Preserve its receipt and worktree Git records locally before removal.
+
 ## 0.53.14 - 2026-12-02
 
 - Isolate worktree test fixtures from machine-wide Git filter settings. Continue testing explicit filter refusals in the fixture itself.
