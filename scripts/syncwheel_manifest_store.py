@@ -653,20 +653,32 @@ def write_ledger_checkpoint(repo_root, state, manifest_path=None):
         _write_ledger_checkpoint_unlocked(repo_root, authoritative, manifest_path)
 
 
-def next_ledger_segment_path(repo_root, manifest_path=None, *, create_directory=True):
-    directory = ledger_events_dir(repo_root, manifest_path)
-    if create_directory:
-        ensure_directory_durable(directory)
+def _ledger_append_position(directory):
     segments = sorted(directory.glob('*.jsonl'))
     if not segments:
-        return directory / '000001.jsonl'
+        return directory / '000001.jsonl', LEDGER_SEGMENT_MAX_EVENTS
     current = segments[-1]
     with current.open() as handle:
         line_count = sum(1 for _ in handle)
     if line_count < LEDGER_SEGMENT_MAX_EVENTS:
-        return current
-    next_index = int(current.stem) + 1
-    return directory / f'{next_index:06d}.jsonl'
+        return current, LEDGER_SEGMENT_MAX_EVENTS - line_count
+    return current.with_name(f'{int(current.stem) + 1:06d}.jsonl'), LEDGER_SEGMENT_MAX_EVENTS
+
+
+def next_ledger_segment_path(repo_root, manifest_path=None, *, create_directory=True):
+    directory = ledger_events_dir(repo_root, manifest_path)
+    if create_directory:
+        ensure_directory_durable(directory)
+    return _ledger_append_position(directory)[0]
+
+
+def ledger_segments_for_appends(repo_root, manifest_path, count):
+    """Return all destinations for a batch while the caller holds the ledger lock."""
+    first, remaining = _ledger_append_position(ledger_events_dir(repo_root, manifest_path))
+    capacity = LEDGER_SEGMENT_MAX_EVENTS
+    additional = (max(0, count - remaining) + capacity - 1) // capacity
+    return [first, *(first.with_name(f'{int(first.stem) + offset:06d}.jsonl')
+                     for offset in range(1, additional + 1))]
 
 
 def refuse_duplicate_terminal_publication_event(state, event_type, payload):
