@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.16 - 2026-12-02
+
+- Allow explicit retirement of a clean registered replay desk after a storage device identity change, with exact private branch custody and an unchanged Git registration.
+
 ## 0.53.15 - 2026-12-02
 
 - Release an explicitly selected completed detached integration desk held at its exact tip on the canonical private GitHub repository. Preserve its receipt and worktree Git records locally before removal.

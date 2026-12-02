@@ -86,6 +86,29 @@ plan; a replacement checkout at the same path is not the original desk.
 
 After a successful release, retry the original `stack archive` preview.
 
+### Release a clean registered replay desk after a device ID change
+
+For a desk registered to the canonical manifest, verify that its checkout and
+Git administration kept their original inode numbers and that only their device
+ID changed. Identify an existing branch at the exact desk tip on the canonical
+private remote, then preview and apply the same request:
+
+```bash
+syncwheel stack release-desk feature --existing-private-branch BRANCH \
+  --attest-device OLD:CURRENT --reason "Retire completed review checkout"
+syncwheel stack release-desk feature --existing-private-branch BRANCH \
+  --attest-device OLD:CURRENT --reason "Retire completed review checkout" \
+  --plan-digest DIGEST --confirm-writers-stopped --apply
+```
+
+A closed stack remains eligible when its unique desk registration still matches
+the canonical manifest and exact branch. This mode requires a clean checkout
+and index, including ignored paths, and refuses submodules and interrupted Git
+state. It verifies private custody and retains local Git recovery refs for the
+tip and worktree administration, then removes only the checkout and its desk
+registration. If interrupted, retry with the same digest and arguments.
+
+
 
 ### Release a completed detached integration replay desk
 

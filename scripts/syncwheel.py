@@ -16481,7 +16481,12 @@ def command_stack_release_desk(args):
     if not manifest:
         raise SyncwheelError(f'manifest not found: {manifest_path}')
     require_delivery_manifest(manifest)
-    stack = require_stack(manifest, args.stack)
+    private = args.existing_private_branch is not None
+    if private and manifest_path != primary_authority_manifest_path(repo_root):
+        raise SyncwheelError('private desk release requires the canonical manifest')
+    if not private and args.attest_device is not None:
+        raise SyncwheelError('--attest-device requires --existing-private-branch')
+    stack = require_stack(manifest, args.stack) if not private else None
 
     def require_no_writer():
         current, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
@@ -16490,13 +16495,26 @@ def command_stack_release_desk(args):
         roots = {repo_root, primary_authority_manifest_path(repo_root).parent.parent}
         for root in roots:
             _, coordination = coordination_profile(root)
-            if stack['id'] in (coordination.get('locks') or {}) or local_lease_is_active(coordination):
+            if args.stack in (coordination.get('locks') or {}) or local_lease_is_active(coordination):
                 raise SyncwheelError('desk release refuses an active worktree lock or coordination lease')
 
     require_no_writer()
     try:
-        result = _desk_lifecycle(repo_root).release(args, manifest, manifest_path, stack, require_no_writer)
-    except OSError as error:
+        lifecycle = _desk_lifecycle(repo_root)
+        if private:
+            def verify_custody(tip):
+                return observe_governed_private_branch(
+                    repo_root, manifest, args.existing_private_branch, tip, via_forge=True,
+                )
+
+            def stopped(path):
+                require_no_writer()
+                require_no_visible_lane_users(path)
+
+            result = lifecycle.release_registered(args, manifest, manifest_path, verify_custody, stopped)
+        else:
+            result = lifecycle.release(args, manifest, manifest_path, stack, require_no_writer)
+    except (OSError, KeyError, ValueError, TypeError) as error:
         raise SyncwheelError(f'desk release could not complete: {error}') from error
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
@@ -23031,9 +23049,11 @@ class _StackRepository:
         fsync_directory_path(path.parent)
         fsync_directory_path(path.parent.parent)
 
-    def publish_desk_recovery_refs(self, operations):
+    def publish_desk_recovery_refs(self, operations, *, fsync_refs=False):
         with ref_move_authorization(self.root) as nonce:
-            self.capture_ref_transaction(operations, {MANAGED_REF_MOVE_AUTH_ENV: nonce})
+            self.capture_ref_transaction(
+                operations, {MANAGED_REF_MOVE_AUTH_ENV: nonce}, fsync_refs=fsync_refs,
+            )
 
     def capture_ref_transaction(self, operations, authorization=None, *, checked_out_ref=None,
                                 check_prepared=None, fsync_refs=False):
@@ -23049,7 +23069,7 @@ class _StackRepository:
             commands.extend(('option no-deref', operation))
         # Old-OID checks on some Git versions accept symbolic references to
         # that same OID. Inspect ref kinds after Git has acquired its locks.
-        options = ['-c', 'core.fsync=reference'] if fsync_refs else []
+        options = ['-c', 'core.fsync=reference', '-c', 'core.fsyncMethod=fsync'] if fsync_refs else []
         with tempfile.TemporaryFile(mode='w+t') as errors, subprocess.Popen(
             ['git', *options, 'update-ref', '--stdin'],
             cwd=self.root, env=managed_process_env(authorization),

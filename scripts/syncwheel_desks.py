@@ -22,7 +22,7 @@ class DeskRepository(Protocol):
     def git(self, *args, **kwargs): ...
     def get_worktrees(self, *args, **kwargs): ...
     def ref_tip(self, *args, **kwargs): ...
-    def publish_desk_recovery_refs(self, operations): ...
+    def publish_desk_recovery_refs(self, operations, *, fsync_refs=False): ...
     def binary_git(self, path, *args, **kwargs): ...
     def write_desk_intent(self, path, payload): ...
 
@@ -215,23 +215,35 @@ class DeskLifecycle:
                 'staged': staged, 'working': working,
                 'receipt': write_blob(json.dumps(snapshot, sort_keys=True).encode())}
 
-    def detached_snapshot(self, path, tip, registry, stopped):
+    def clean_snapshot(self, path, tip, registry, stopped, *, record=None, device=None):
         stopped(path)
-        admin, observed_tip = self.identity(path)
-        self.require_no_lane(registry, None, path, admin)
+        stack = {'id': record['stack'], 'branch': record['branch']} if record else None
+        admin, observed_tip = self.identity(path, stack)
+        self.require_no_lane(registry, stack, path, admin)
         common = Path(self.repo.git(self.repo.root, 'rev-parse', '--path-format=absolute',
                                     '--git-common-dir').stdout.strip())
         if (observed_tip != tip or admin.parent != common / 'worktrees' or admin.is_relative_to(path)
-                or path.resolve() != path or any(row['path'] == str(path) or row['admin'] == str(admin)
-                       for row in registry.get('desks', []))):
-            raise SyncwheelError('integration desk ownership or exact HEAD changed')
+                or path.resolve() != path or any(
+                    row != record and (row['path'] == str(path) or row['admin'] == str(admin)
+                                       or (record and row['branch'] == record['branch']))
+                    for row in registry.get('desks', []))):
+            raise SyncwheelError('desk ownership or exact HEAD changed')
+        if record:
+            if str(admin) != record['admin']:
+                raise SyncwheelError('registered desk Git administration changed')
+            checkout_expected = [device[1], record['checkoutIdentity'][1]]
+            admin_expected = [device[1], record['identity'][1]]
+            if (record['checkoutIdentity'][0] != device[0] or record['identity'][0] != device[0]
+                    or not self.check_identity(path, checkout_expected, directory=True)
+                    or not self.check_identity(admin, admin_expected, directory=True)):
+                raise SyncwheelError('registered desk device or inode does not match the attestation')
         reject_desk_mounts(path, admin)
         read_regular(path / '.git')
         tree = self.repo.binary_git(path, '--no-replace-objects', 'ls-tree', '-r', '-z', tip)
         entries, data = self.scan_checkout(path)
         anchored = {}
-        for record in tree.split(b'\0')[:-1]:
-            fields, name = record.split(b'\t', 1)
+        for entry in tree.split(b'\0')[:-1]:
+            fields, name = entry.split(b'\t', 1)
             mode, kind, oid = fields.decode().split()
             if kind != 'blob':
                 raise SyncwheelError('integration desk release refuses Git submodules')
@@ -251,14 +263,21 @@ class DeskLifecycle:
                 or self.repo.git(path, 'rev-parse', '--shared-index-path').stdout.strip()):
             raise SyncwheelError('integration desk has local data or unsupported index state')
         tree_oid = self.repo.binary_git(path, '--no-replace-objects', 'rev-parse', f'{tip}^{{tree}}').strip()
-        files = self.detached_admin_files(admin, tip, tree_oid)
-        return {'admin': str(admin), 'adminIdentity': list(file_identity(admin)),
-                'checkoutIdentity': list(file_identity(path)),
+        files = self.clean_admin_files(admin, tip, tree_oid, allow_auto_merge=record is None)
+        if self.identity(path, stack) != (admin, tip):
+            raise SyncwheelError('desk registration or exact HEAD changed during snapshot')
+        checkout_identity = list(file_identity(path))
+        admin_identity = list(file_identity(admin))
+        if record and (checkout_identity != checkout_expected or admin_identity != admin_expected):
+            raise SyncwheelError('registered desk device or inode changed during snapshot')
+        return {'admin': str(admin), 'adminIdentity': admin_identity, 'checkoutIdentity': checkout_identity,
                 'snapshot': canonical_json_digest([entries, encoded_files(files)])}, files
 
-    def detached_admin_files(self, admin, tip, tree_oid):
-        allowed = {'HEAD', 'gitdir', 'commondir', 'index', 'ORIG_HEAD', 'AUTO_MERGE',
+    def clean_admin_files(self, admin, tip, tree_oid, *, allow_auto_merge):
+        allowed = {'HEAD', 'gitdir', 'commondir', 'index', 'ORIG_HEAD',
                    'logs', 'logs/HEAD', 'COMMIT_EDITMSG'}
+        if allow_auto_merge:
+            allowed.add('AUTO_MERGE')
         require_supported_metadata(admin)
         files = {}
         for item in sorted(admin.rglob('*')):
@@ -320,7 +339,7 @@ class DeskLifecycle:
                     raise SyncwheelError('integration desk must match its completed replay receipt')
                 tip = receipt['head']
                 custody = verify_custody(tip)
-                snapshot, files = self.detached_snapshot(path, tip, registry, stopped)
+                snapshot, files = self.clean_snapshot(path, tip, registry, stopped)
                 blob = detached_recovery_blob(files, raw)
                 oid = self.repo.binary_git(path, 'hash-object', '--stdin', input_data=blob).decode().strip()
                 plan = {'path': str(path), 'receipt': str(receipt_path), 'reason': args.reason,
@@ -336,23 +355,6 @@ class DeskLifecycle:
                 intent = {'plan': plan}
                 self.repo.write_desk_intent(intent_path, intent)
 
-            prefix = f'refs/syncwheel/desk-recovery/integration/{digest}'
-            objects = {'tip': plan['tip'], 'admin': plan['adminObject']}
-            proof = {'recoveryRefs': {key: f'{prefix}/{key}' for key in objects}}
-            quarantine = path.with_name(f'.syncwheel-integration-release-{digest[:16]}')
-            admin = Path(plan['admin'])
-
-            def verify_proof():
-                self.verify_refs(proof, objects)
-                recovered = self.repo.binary_git(self.repo.root, '--no-replace-objects', 'cat-file',
-                                                 'blob', objects['admin'])
-                actual = self.repo.binary_git(self.repo.root, 'hash-object', '--stdin',
-                                              input_data=recovered).decode().strip()
-                archived = base64.b64decode(json.loads(recovered)['integration-receipt.json'], validate=True)
-                if (actual != objects['admin']
-                        or hashlib.sha256(archived).hexdigest() != plan['receiptDigest']):
-                    raise SyncwheelError('integration desk administration recovery failed verification')
-
             def check_receipt():
                 raw, _, identity = read_regular(receipt_path)
                 if (hashlib.sha256(raw).hexdigest() != plan['receiptDigest']
@@ -360,44 +362,17 @@ class DeskLifecycle:
                     raise SyncwheelError('integration desk receipt changed')
                 return raw
 
-            if not intent.get('removing') or os.path.lexists(quarantine):
-                raw = check_receipt()
-                current = quarantine if os.path.lexists(quarantine) else path
-                snapshot, files = self.detached_snapshot(current, plan['tip'], registry, stopped)
-                if any(snapshot[key] != plan[key] for key in snapshot):
-                    raise SyncwheelError('integration desk changed after preview')
-                if current == path:
-                    blob = detached_recovery_blob(files, raw)
-                    oid = self.repo.binary_git(path, 'hash-object', '-w', '--stdin',
-                                               input_data=blob).decode().strip()
-                    if oid != objects['admin']:
-                        raise SyncwheelError('integration desk administration snapshot changed')
-                    commands = []
-                    for key, ref in proof['recoveryRefs'].items():
-                        exists = self.repo.git(self.repo.root, 'show-ref', '--verify', '--hash', ref, check=False)
-                        action = 'verify' if exists.returncode == 0 else 'create'
-                        commands.append(f'{action} {ref} {objects[key]}')
-                    self.repo.publish_desk_recovery_refs(commands)
-                    verify_proof()
-                    stopped(path)
-                    self.repo.git(self.repo.root, 'worktree', 'move', str(path), str(quarantine))
-                if verify_custody(plan['tip']) != plan['custody']:
-                    raise SyncwheelError('integration desk exact private custody changed')
-                self.repo.write_desk_intent(intent_path, {**intent, 'removing': True})
-                snapshot, _ = self.detached_snapshot(quarantine, plan['tip'], registry, stopped)
-                if os.path.lexists(path) or any(snapshot[key] != plan[key] for key in snapshot):
-                    raise SyncwheelError('integration desk changed before removal')
-                check_receipt()
-                verify_proof()
-                self.repo.git(self.repo.root, 'worktree', 'remove', str(quarantine))
+            def verify_receipt(recovered):
+                archived = base64.b64decode(json.loads(recovered)['integration-receipt.json'], validate=True)
+                if hashlib.sha256(archived).hexdigest() != plan['receiptDigest']:
+                    raise SyncwheelError('integration desk receipt recovery failed verification')
 
-            if verify_custody(plan['tip']) != plan['custody']:
-                raise SyncwheelError('integration desk exact private custody changed')
-            stopped(path)
-            verify_proof()
-            if (any(os.path.lexists(p) for p in (path, quarantine, admin))
-                    or self.worktrees.governed_worktree_record_for_path(quarantine)):
-                raise SyncwheelError('integration desk removal incomplete or original path occupied')
+            proof = self.retire_clean_desk(
+                intent_path, intent, 'integration', verify_custody, stopped,
+                lambda current: self.clean_snapshot(current, plan['tip'], registry, stopped),
+                lambda files: detached_recovery_blob(files, check_receipt()),
+                check_receipt, verify_receipt,
+            )
             if os.path.lexists(receipt_path):
                 check_receipt()
                 receipt_path.unlink()
@@ -406,6 +381,181 @@ class DeskLifecycle:
                     os.fsync(directory)
                 finally:
                     os.close(directory)
+            self.repo.write_desk_intent(intent_path, {**intent, 'removing': True, 'released': True})
+            return {**plan, **proof, 'planDigest': digest, 'status': 'released'}
+
+        if args.apply:
+            with self.worktrees.governed_worktree_registry_lock():
+                return operate(self.worktrees.load_governed_worktree_registry()[0])
+        return operate(self.worktrees.load_governed_worktree_registry()[0])
+
+    def retire_clean_desk(
+        self, intent_path, intent, kind, verify_custody, stopped, snapshot_checkout,
+        recovery_blob, check_binding, verify_recovery=None,
+    ):
+        plan = intent['plan']
+        digest = intent_path.stem
+        path, admin = Path(plan['path']), Path(plan['admin'])
+        quarantine = path.with_name(f'.syncwheel-{kind}-release-{digest[:16]}')
+        prefix = f'refs/syncwheel/desk-recovery/{kind}/{digest}'
+        objects = {'tip': plan['tip'], 'admin': plan['adminObject']}
+        proof = {'recoveryRefs': {key: f'{prefix}/{key}' for key in objects}}
+
+        def verify_proof():
+            self.verify_refs(proof, objects)
+            recovered = self.repo.binary_git(self.repo.root, '--no-replace-objects', 'cat-file',
+                                             'blob', objects['admin'])
+            actual = self.repo.binary_git(self.repo.root, 'hash-object', '--stdin',
+                                          input_data=recovered).decode().strip()
+            if actual != objects['admin']:
+                raise SyncwheelError('desk administration recovery failed verification')
+            if verify_recovery:
+                verify_recovery(recovered)
+
+        if not intent.get('removing') or os.path.lexists(quarantine):
+            check_binding()
+            current = quarantine if os.path.lexists(quarantine) else path
+            snapshot, files = snapshot_checkout(current)
+            if any(snapshot[key] != plan[key] for key in snapshot):
+                raise SyncwheelError('desk changed after preview')
+            if current == path:
+                blob = recovery_blob(files)
+                oid = self.repo.binary_git(
+                    path, '-c', 'core.fsync=loose-object', '-c', 'core.fsyncMethod=fsync',
+                    'hash-object', '-w', '--stdin', input_data=blob,
+                ).decode().strip()
+                if oid != objects['admin']:
+                    raise SyncwheelError('desk administration snapshot changed')
+                commands = []
+                if 'sourceRef' in plan:
+                    commands.append(f"verify {plan['sourceRef']} {plan['tip']}")
+                for key, ref in proof['recoveryRefs'].items():
+                    exists = self.repo.git(self.repo.root, 'show-ref', '--verify', '--hash', ref, check=False)
+                    action = 'verify' if exists.returncode == 0 else 'create'
+                    commands.append(f'{action} {ref} {objects[key]}')
+                self.repo.publish_desk_recovery_refs(commands, fsync_refs=True)
+                verify_proof()
+                stopped(path)
+                self.repo.git(self.repo.root, 'worktree', 'move', str(path), str(quarantine))
+            if verify_custody(plan['tip']) != plan['custody']:
+                raise SyncwheelError('desk exact private custody changed')
+            self.repo.write_desk_intent(intent_path, {**intent, 'removing': True})
+            check_binding()
+            verify_proof()
+            def check_quarantine():
+                snapshot, _ = snapshot_checkout(quarantine)
+                if os.path.lexists(path) or any(snapshot[key] != plan[key] for key in snapshot):
+                    raise SyncwheelError('desk changed before removal')
+
+            check_quarantine()
+            if verify_custody(plan['tip']) != plan['custody']:
+                raise SyncwheelError('desk exact private custody changed')
+            check_binding()
+            check_quarantine()
+            self.repo.git(self.repo.root, 'worktree', 'remove', str(quarantine))
+
+        if verify_custody(plan['tip']) != plan['custody']:
+            raise SyncwheelError('desk exact private custody changed')
+        stopped(path)
+        verify_proof()
+        if (any(os.path.lexists(p) for p in (path, quarantine, admin))
+                or any(self.worktrees.governed_worktree_record_for_path(p) for p in (path, quarantine))):
+            raise SyncwheelError('desk removal incomplete or original path occupied')
+        return proof
+
+    def release_registered(self, args, manifest, manifest_path, verify_custody, stopped):
+        devices = re.fullmatch(r'([1-9][0-9]*):([1-9][0-9]*)', args.attest_device or '')
+        if not devices or devices[1] == devices[2] or args.legacy_worktree is not None:
+            raise SyncwheelError('private desk release requires --attest-device OLD:CURRENT and a registered desk')
+        device = [int(value) for value in devices.groups()]
+        digest = args.plan_digest
+        if not args.reason.strip() or (args.apply and (
+                not args.confirm_writers_stopped or not re.fullmatch('[a-f0-9]{64}', digest or ''))):
+            raise SyncwheelError('private desk release requires a nonempty reason and a confirmed review digest on apply')
+        intent_dir = self.intent_directory() / 'registered'
+        if os.path.lexists(intent_dir) and (intent_dir.is_symlink() or not intent_dir.is_dir()):
+            raise SyncwheelError('registered desk release intent directory is redirected')
+        binding = {
+            'manifest': str(manifest_path), 'manifestDigest': manifest_digest(manifest),
+            'stack': args.stack, 'deviceAttestation': device, 'reason': args.reason,
+            'privateBranch': args.existing_private_branch,
+        }
+
+        def operate(registry):
+            matches = [record for record in registry.get('desks', [])
+                       if record['stack'] == args.stack and record['manifest'] == str(manifest_path)]
+            intent_path = intent_dir / f'{digest}.json'
+            if args.apply and os.path.lexists(intent_path):
+                intent = json.loads(read_regular(intent_path)[0])
+                plan = intent['plan']
+                if canonical_json_digest(plan) != digest or plan['binding'] != binding:
+                    raise SyncwheelError('registered desk release retry must match the reviewed request')
+                record = plan['desk']
+            else:
+                if len(matches) != 1:
+                    raise SyncwheelError('private desk release requires one replay desk registered to the canonical manifest')
+                record = matches[0]
+                plan = None
+
+            path = Path(record['path'])
+            stack = {'id': record['stack'], 'branch': record['branch']}
+            if any((row['id'] == stack['id']) != (row['branch'] == stack['branch'])
+                   for row in manifest.get('stacks', [])):
+                raise SyncwheelError('registered desk branch conflicts with a declared stack')
+            if self.pending_release(manifest_path, stack):
+                raise SyncwheelError('a regular desk release is pending; retry its original plan')
+            source_ref = f"refs/heads/{record['branch']}"
+
+            def check_record():
+                current, _ = self.worktrees.load_governed_worktree_registry()
+                if matches != [record] or current != registry:
+                    raise SyncwheelError('registered desk changed after preview; kept its checkout')
+
+            def custody(tip):
+                if self.repo.ref_tip(self.repo.root, source_ref) != tip:
+                    raise SyncwheelError('registered desk source branch changed')
+                observed = verify_custody(tip)
+                if self.repo.ref_tip(self.repo.root, source_ref) != tip:
+                    raise SyncwheelError('registered desk source branch changed during custody verification')
+                return observed
+
+            def snapshot_checkout(current):
+                return self.clean_snapshot(current, plan['tip'] if plan else tip, registry, stopped,
+                                           record=record, device=device)
+
+            def capsule(files):
+                return json.dumps(encoded_files(files), sort_keys=True).encode()
+
+            if plan is None:
+                _, tip = self.identity(path, stack)
+                observed = custody(tip)
+                snapshot, files = snapshot_checkout(path)
+                oid = self.repo.binary_git(path, 'hash-object', '--stdin',
+                                           input_data=capsule(files)).decode().strip()
+                plan = {'path': str(path), 'binding': binding, 'desk': record, 'sourceRef': source_ref,
+                        'tip': tip, 'custody': observed, 'adminObject': oid, **snapshot}
+                reviewed = canonical_json_digest(plan)
+                if not args.apply:
+                    return {**plan, 'planDigest': reviewed, 'status': 'planned'}
+                if reviewed != digest:
+                    raise SyncwheelError('registered desk release plan changed; preview again')
+                intent = {'plan': plan}
+                self.repo.write_desk_intent(intent_path, intent)
+
+            if matches not in ([], [record]) or any(
+                other != record and any(other[key] == record[key] for key in ('path', 'admin', 'branch'))
+                for other in registry.get('desks', [])
+            ):
+                raise SyncwheelError('registered desk record was replaced or overlaps another desk')
+            persist = self.worktrees.governed_worktree_registry_cas_persister(registry)
+            proof = self.retire_clean_desk(
+                intent_path, intent, 'registered', custody, stopped, snapshot_checkout,
+                capsule, check_record,
+            )
+            if record in registry.get('desks', []):
+                check_record()
+                registry['desks'].remove(record)
+                persist()
             self.repo.write_desk_intent(intent_path, {**intent, 'removing': True, 'released': True})
             return {**plan, **proof, 'planDigest': digest, 'status': 'released'}
 
