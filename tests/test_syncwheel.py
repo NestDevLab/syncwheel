@@ -2895,6 +2895,70 @@ with module.governed_worktree_registry_lock(Path(repo_path)):
         self.assertEqual(self.git('rev-parse', opened['branch']), tip)
         self.assertEqual((path / 'private.data').read_text(), 'only on this machine')
 
+    def test_release_existing_private_branch_detects_hidden_worktree_edits(self):
+        module = self.load_syncwheel_module()
+        for flag in ('assume-unchanged', 'skip-worktree'):
+            with self.subTest(flag=flag):
+                lane = json.loads(self.run_cli('worktree', 'open', flag, '--json').stdout)['lane']
+                path = Path(lane['path'])
+                tip = self.git('rev-parse', lane['branch'])
+                self.git('-C', str(path), 'update-index', '--' + flag, 'alpha.txt')
+                (path / 'alpha.txt').write_text('edits hidden from ordinary Git status\n')
+                self.assertEqual(self.git('-C', str(path), 'status', '--porcelain'), '')
+                proof = {
+                    'branch': 'published/review', 'ref': 'refs/heads/published/review',
+                    'repository': 'owner/private', 'repository_id': 42, 'remote': 'origin', 'tip': tip,
+                }
+                with mock.patch.object(module, 'observe_governed_private_branch', return_value=proof):
+                    with self.assertRaisesRegex(module.SyncwheelError, 'dirty'):
+                        module.command_worktree_release(SimpleNamespace(
+                            repo=str(self.repo), manifest=None, personal=None, lane=lane['id'], reason='done',
+                            existing_private_branch=proof['branch'], apply=True, json=True,
+                        ))
+                self.assertEqual(self.git('rev-parse', lane['branch']), tip)
+                self.assertEqual((path / 'alpha.txt').read_text(), 'edits hidden from ordinary Git status\n')
+
+    def test_release_existing_private_branch_rechecks_after_final_local_probe(self):
+        module = self.load_syncwheel_module()
+        lane = json.loads(self.run_cli('worktree', 'open', 'late-remote-drift', '--json').stdout)['lane']
+        path = Path(lane['path'])
+        tip = self.git('rev-parse', lane['branch'])
+        proof = {
+            'branch': 'published/review', 'ref': 'refs/heads/published/review',
+            'repository': 'owner/private', 'repository_id': 42, 'remote': 'origin', 'tip': tip,
+        }
+        args = SimpleNamespace(
+            repo=str(self.repo), manifest=None, personal=None, lane=lane['id'], reason='done',
+            existing_private_branch=proof['branch'], apply=True, json=True,
+        )
+        with mock.patch.object(module, 'observe_governed_private_branch', return_value=proof) as observe, \
+                mock.patch.object(module, 'governed_worktree_cleanup_checkpoint') as checkpoint, \
+                mock.patch.object(module, 'run_authorized_push') as push:
+            def drift(stage):
+                if stage == 'before_worktree_remove':
+                    observe.side_effect = module.SyncwheelError('private branch moved before removal')
+
+            checkpoint.side_effect = drift
+            with self.assertRaisesRegex(module.SyncwheelError, 'private branch moved before removal'):
+                module.command_worktree_release(args)
+            registry, _ = module.load_governed_worktree_registry(self.repo)
+            pending = registry['lanes'][0]
+            self.assertEqual(pending['pending_reason'], 'worktree_remove_failed')
+            self.assertEqual(pending['existing_private_custody'], proof)
+            self.assertEqual(observe.call_count, 3)
+            self.assertTrue(path.is_dir())
+            self.assertIsNone(module.ref_tip(self.repo, lane['branch']))
+            self.assertEqual(self.git('rev-parse', pending['recovery_ref']), tip)
+
+            checkpoint.side_effect = None
+            args.existing_private_branch = None
+            observe.side_effect = None
+            with contextlib.redirect_stdout(io.StringIO()):
+                module.command_worktree_release(args)
+            self.assertFalse(path.exists())
+            self.assertEqual(self.git('rev-parse', pending['recovery_ref']), tip)
+            push.assert_not_called()
+
     def test_release_existing_private_branch_supersedes_failed_archive_intent(self):
         self.git('remote', 'add', 'fork', str(self.tmp / 'unreachable.git'))
         opened = json.loads(self.run_cli('worktree', 'open', 'replace-archive', '--json').stdout)['lane']

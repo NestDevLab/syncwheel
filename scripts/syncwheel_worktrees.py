@@ -998,14 +998,37 @@ class GovernedWorktrees:
                     'code': 'submodule_recovery_required',
                     'remedy': 'preserve initialized submodules separately before retiring this worktree',
                 }
-        # A clean index built from the anchored tree has no cached stat data.
-        # Porcelain diff verifies the bytes without refreshing the real index.
-        diff = ['git', '-C', str(path), 'diff', '--quiet', '--no-ext-diff', '--no-textconv',
-                '--ignore-submodules=none']
-        staged = self.repository.run([*diff, '--cached', anchored_tip, '--'],
-                                     check=False, env={'GIT_OPTIONAL_LOCKS': '0'})
-        tracked = self.repository.run([*diff, anchored_tip, '--'],
-                                      check=False, env={'GIT_OPTIONAL_LOCKS': '0'})
+        git_prefix = ['git', '-C', str(path)]
+        diff = ['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
+        read_only = {'GIT_OPTIONAL_LOCKS': '0'}
+        staged = self.repository.run(
+            [*git_prefix, *diff, '--cached', anchored_tip, '--'], check=False, env=read_only,
+        )
+        if include_ignored:
+            # Read the anchored tree into a new index with no cached stat or
+            # sparse flags. The live index can hide modified working bytes.
+            fresh_git = [
+                *git_prefix, '-c', 'core.fsmonitor=false', '-c', 'core.filemode=true',
+                '-c', 'core.ignoreStat=false', '-c', 'core.splitIndex=false',
+            ]
+            with tempfile.TemporaryDirectory(prefix='syncwheel-cleanup-index-') as index_dir:
+                index_env = {**read_only, 'GIT_INDEX_FILE': str(Path(index_dir) / 'index')}
+                setup = self.repository.run(
+                    [*fresh_git, 'read-tree', '--no-sparse-checkout', anchored_tip],
+                    check=False, env=index_env,
+                )
+                if setup.returncode:
+                    return {
+                        'code': 'unavailable',
+                        'remedy': 'could not prepare an independent worktree comparison index',
+                    }
+                tracked = self.repository.run(
+                    [*fresh_git, *diff, anchored_tip, '--'], check=False, env=index_env,
+                )
+        else:
+            tracked = self.repository.run(
+                [*git_prefix, *diff, anchored_tip, '--'], check=False, env=read_only,
+            )
         if untracked.stdout or staged.returncode != 0 or tracked.returncode != 0:
             return {
                 'code': 'dirty',
@@ -1330,6 +1353,18 @@ class GovernedWorktrees:
 
         if lock and not lock.get('registration_removed'):
             self.observer.governed_worktree_cleanup_checkpoint('before_worktree_remove')
+            if selected_custody is not None:
+                # The earlier proof guarded local ref deletion. This read
+                # independently guards the last destructive worktree action.
+                custody_failure = self.repository.archive_governed_worktree_tip(
+                    repo_root, manifest, lane, anchored_tip,
+                )
+                if custody_failure:
+                    lane['pending_reason'] = 'worktree_remove_failed'
+                    lane['cleanup_failure'] = custody_failure['code']
+                    if persist:
+                        persist()
+                    return False, {**status, **custody_failure}
             try:
                 removal = self.repository.run(
                     ['git', 'worktree', 'remove', '--force', '--force', str(path)],
