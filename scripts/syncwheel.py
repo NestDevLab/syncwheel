@@ -6118,6 +6118,34 @@ def github_pr_merge_control_root(repo_root, manifest_path):
     return repo_root
 
 
+def require_github_pr_merge_ledger_paths(root, manifest_path, count):
+    events = _manifest_storage.ledger_events_dir(root, manifest_path)
+    require_private_tracking_path(root, events, directory=True)
+    paths = [*events.glob('*.jsonl'), _manifest_storage.ledger_root(root, manifest_path) / 'ledger.lock',
+             _manifest_storage.ledger_checkpoint_path(root, manifest_path)]
+    for path in paths:
+        require_private_tracking_path(root, path)
+    destinations = _manifest_storage.ledger_segments_for_appends(root, manifest_path, count)
+    for path in destinations:
+        require_private_tracking_path(root, path)
+    require_ignored_ledger_paths(root, list(dict.fromkeys([*paths, *destinations])))
+
+
+@contextlib.contextmanager
+def github_pr_merge_ledger_scope(root, manifest_path, *, isolated, count):
+    if not isolated:
+        yield
+        return
+    # Validate the lock path before opening it, then bind capacity for the
+    # entire effect. Other ledger writers cannot consume it before the receipt.
+    require_github_pr_merge_ledger_paths(root, manifest_path, count)
+    with _manifest_storage.ledger_write_lock(root, manifest_path):
+        require_github_pr_merge_ledger_paths(root, manifest_path, count)
+        transaction = _manifest_storage.active_manifest_write_transaction(manifest_path)
+        transaction['preserveGitignore'] = True
+        yield
+
+
 def github_pr_merge_primary_index(repo_root, manifest_path, stack_id, report, *, applying):
     """Allow only an isolated merge command to leave a busy primary index alone."""
     shared_path = primary_authority_manifest_path(repo_root)
@@ -6166,15 +6194,7 @@ def github_pr_merge_primary_index(repo_root, manifest_path, stack_id, report, *,
     for root in {repo_root, primary}:
         require_private_tracking_path(root, repo_profile_path(root))
     for root, path in dict.fromkeys(((control_root, selected), (primary, shared_path))):
-        events = _manifest_storage.ledger_events_dir(root, path)
-        require_private_tracking_path(root, events, directory=True)
-        ledger_paths = [*events.glob('*.jsonl'), _manifest_storage.ledger_root(root, path) / 'ledger.lock',
-                        _manifest_storage.ledger_checkpoint_path(root, path)]
-        for ledger_path in ledger_paths:
-            require_private_tracking_path(root, ledger_path)
-        next_segment = _manifest_storage.next_ledger_segment_path(root, path, create_directory=False)
-        require_private_tracking_path(root, next_segment)
-        require_ignored_ledger_paths(root, [*ledger_paths, next_segment])
+        require_github_pr_merge_ledger_paths(root, path, 1)
         if pending_control_manifest_intents(load_ledger_events(root, path)):
             raise SyncwheelError('control manifest recovery is pending; recover it before stack merge-pr')
 
@@ -6686,7 +6706,8 @@ def github_pr_merge_receipt(repo_root, manifest_path, plan, status, observation,
     return receipt
 
 
-def reconcile_github_pr_merge_operation(repo_root, control_root, manifest_path, operation_id, plan_digest):
+def reconcile_github_pr_merge_operation(repo_root, control_root, manifest_path, operation_id, plan_digest,
+                                        *, isolated):
     events = github_pr_merge_events(control_root, manifest_path, operation_id)
     if not events:
         return None
@@ -6699,12 +6720,18 @@ def reconcile_github_pr_merge_operation(repo_root, control_root, manifest_path, 
     if not prepared:
         raise SyncwheelError(f'GitHub PR merge operation {operation_id} is incomplete without prepared evidence')
     plan = prepared.get('plan') or {}
-    observation = github_adapter_request(repo_root, {**(plan.get('adapterRequest') or {}), 'pullRequestNumber': (plan.get('pullRequest') or {}).get('number')})
-    status = github_pr_merge_classify(plan, observation, False)
-    return github_pr_merge_receipt(
-        repo_root, manifest_path, plan, status, observation,
-        detail='reconciled without retrying gh pr merge', control_root=control_root,
-    )
+    isolated = isolated or any(warning.get('code') == 'unrelated_primary_index'
+                               for warning in plan.get('warnings', []))
+    with github_pr_merge_ledger_scope(control_root, manifest_path, isolated=isolated, count=1):
+        observation = github_adapter_request(
+            repo_root, {**(plan.get('adapterRequest') or {}),
+                        'pullRequestNumber': (plan.get('pullRequest') or {}).get('number')},
+        )
+        status = github_pr_merge_classify(plan, observation, False)
+        return github_pr_merge_receipt(
+            repo_root, manifest_path, plan, status, observation,
+            detail='reconciled without retrying gh pr merge', control_root=control_root,
+        )
 
 
 def command_stack_merge_pr(args):
@@ -6724,11 +6751,13 @@ def apply_github_pr_merge(args, repo_root, control_root, manifest_path):
     manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
     if manifest is None:
         raise SyncwheelError('GitHub PR merge selected manifest disappeared; preview again')
-    github_pr_merge_primary_index(repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True)
+    isolated = github_pr_merge_primary_index(
+        repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True,
+    ) is not None
     if not args.operation_id or not args.plan_digest:
         raise SyncwheelError('stack merge-pr --apply requires --operation-id and --plan-digest')
     existing = reconcile_github_pr_merge_operation(
-        repo_root, control_root, manifest_path, args.operation_id, args.plan_digest,
+        repo_root, control_root, manifest_path, args.operation_id, args.plan_digest, isolated=isolated,
     )
     if existing:
         profile = load_repo_profile(worktree_policy_root(repo_root))
@@ -6750,53 +6779,63 @@ def apply_github_pr_merge(args, repo_root, control_root, manifest_path):
     if plan['status'] != 'ready':
         raise SyncwheelError('GitHub PR merge STOP: plan is blocked; resolve blockers and preview again')
     shared_path = Path(plan['authorityProvenance']['shared_manifest_path'])
-    with channel_mutation_lock(shared_path.parent.parent, shared_path, 'github-pr-merge-authority'):
-        current_manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
-        if current_manifest != manifest:
-            raise SyncwheelError('GitHub PR merge selected manifest changed during observation; preview again')
-        github_pr_merge_primary_index(repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True)
-        current_authority = resolve_repository_authority(repo_root, current_manifest, manifest_path)
-        if current_authority != (plan['authority'], plan['authorityProvenance']):
-            raise SyncwheelError('GitHub PR merge authority changed during observation; preview again')
-        if ref_tip(repo_root, plan['branch']) != plan['source']['revision']:
-            raise SyncwheelError('local source candidate changed before merge; preview again')
-        live_authority = github_adapter_request(repo_root, {
-            'operation': 'observe_acceptance_authority', 'repository': plan['repository'],
-            'baseBranch': plan['baseBranch']})
-        current_acceptance_authority, current_acceptance = acceptance_merge_evidence(
-            repo_root, plan['source']['revision'], repository=plan['repository'], branch=plan['baseBranch'],
-            observation=live_authority, repository_id=plan['acceptanceAuthority']['repository']['id'],
-            base_sha=plan['baseSha'])
-        if (current_acceptance != plan.get('acceptanceEvidence')
-                or current_acceptance_authority != plan.get('acceptanceAuthority')):
-            raise SyncwheelError('scenario acceptance changed before merge; preview again')
-        _actor_recovery.reserve_merge(
-            repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
-            reference=getattr(args, 'actor_publication', None), review=getattr(args, 'actor_review', None))
-        record_github_pr_merge_event(control_root, manifest_path, 'github_pr_merge_started', plan, status='started')
-        record_github_pr_merge_event(control_root, manifest_path, 'github_pr_merge_prepared', plan, status='prepared')
-        _actor_recovery.start_merge(repo_root, plan, getattr(args, 'actor_publication', None))
-        merge_result = github_adapter_request(repo_root, {
-            'operation': 'merge',
-            'repository': plan['repository'],
+    with contextlib.ExitStack() as ledger_scope:
+        with channel_mutation_lock(shared_path.parent.parent, shared_path, 'github-pr-merge-authority'):
+            current_manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+            if current_manifest != manifest:
+                raise SyncwheelError('GitHub PR merge selected manifest changed during observation; preview again')
+            isolated = github_pr_merge_primary_index(
+                repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True,
+            ) is not None
+            isolated = isolated or any(warning.get('code') == 'unrelated_primary_index'
+                                       for warning in plan['warnings'])
+            current_authority = resolve_repository_authority(repo_root, current_manifest, manifest_path)
+            if current_authority != (plan['authority'], plan['authorityProvenance']):
+                raise SyncwheelError('GitHub PR merge authority changed during observation; preview again')
+            if ref_tip(repo_root, plan['branch']) != plan['source']['revision']:
+                raise SyncwheelError('local source candidate changed before merge; preview again')
+            live_authority = github_adapter_request(repo_root, {
+                'operation': 'observe_acceptance_authority', 'repository': plan['repository'],
+                'baseBranch': plan['baseBranch']})
+            current_acceptance_authority, current_acceptance = acceptance_merge_evidence(
+                repo_root, plan['source']['revision'], repository=plan['repository'], branch=plan['baseBranch'],
+                observation=live_authority, repository_id=plan['acceptanceAuthority']['repository']['id'],
+                base_sha=plan['baseSha'])
+            if (current_acceptance != plan.get('acceptanceEvidence')
+                    or current_acceptance_authority != plan.get('acceptanceAuthority')):
+                raise SyncwheelError('scenario acceptance changed before merge; preview again')
+            # Started, prepared and terminal receipt must all fit before the
+            # first external effect. Recheck each write through the ledger writer.
+            ledger_scope.enter_context(
+                github_pr_merge_ledger_scope(control_root, manifest_path, isolated=isolated, count=3),
+            )
+            _actor_recovery.reserve_merge(
+                repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
+                reference=getattr(args, 'actor_publication', None), review=getattr(args, 'actor_review', None))
+            record_github_pr_merge_event(control_root, manifest_path, 'github_pr_merge_started', plan, status='started')
+            record_github_pr_merge_event(control_root, manifest_path, 'github_pr_merge_prepared', plan, status='prepared')
+            _actor_recovery.start_merge(repo_root, plan, getattr(args, 'actor_publication', None))
+            merge_result = github_adapter_request(repo_root, {
+                'operation': 'merge',
+                'repository': plan['repository'],
+                'pullRequestNumber': plan['pullRequest']['number'],
+                'method': plan['mergeMethod'],
+                'admin': plan['path'] == 'admin-review-bypass',
+                'headSha': plan['headSha'],
+            })
+        observed = github_adapter_request(repo_root, {
+            **plan['adapterRequest'],
             'pullRequestNumber': plan['pullRequest']['number'],
-            'method': plan['mergeMethod'],
-            'admin': plan['path'] == 'admin-review-bypass',
-            'headSha': plan['headSha'],
         })
-    observed = github_adapter_request(repo_root, {
-        **plan['adapterRequest'],
-        'pullRequestNumber': plan['pullRequest']['number'],
-    })
-    status = github_pr_merge_classify(plan, observed, bool(merge_result.get('ok')))
-    _actor_recovery.reconcile_merge(
-        repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
-        reference=getattr(args, 'actor_publication', None), observation=observed)
-    receipt = github_pr_merge_receipt(
-        repo_root, manifest_path, plan, status, observed, merge_result,
-        detail=(merge_result.get('stderr') or merge_result.get('stdout')) if status in {'failed', 'unknown'} else None,
-        control_root=control_root,
-    )
+        status = github_pr_merge_classify(plan, observed, bool(merge_result.get('ok')))
+        _actor_recovery.reconcile_merge(
+            repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
+            reference=getattr(args, 'actor_publication', None), observation=observed)
+        receipt = github_pr_merge_receipt(
+            repo_root, manifest_path, plan, status, observed, merge_result,
+            detail=(merge_result.get('stderr') or merge_result.get('stdout')) if status in {'failed', 'unknown'} else None,
+            control_root=control_root,
+        )
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0 if status.startswith('succeeded') else 2
 

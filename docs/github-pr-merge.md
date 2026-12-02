@@ -179,6 +179,10 @@ The command reads control state, updates only merge receipts and the bounded
 Git fetch state locally, and leaves both checkouts' files and indexes intact.
 It refuses pending control recovery, affected control or manifest changes,
 and an unverified reference-transaction or pre-push hook on this path.
+Before starting the merge, the command verifies all ledger segments needed
+for the started, prepared and terminal events, including rotation. The ledger
+lock keeps that capacity available through outcome recording. Reconciliation
+checks its receipt destination under the same lock.
 A primary-checkout preview can still diagnose a non-conflicted working
 manifest. Apply rechecks the index and control files independently. The
 `strict` preset and `--pr-primary-index required` also block on unrelated

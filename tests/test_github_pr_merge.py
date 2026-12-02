@@ -436,7 +436,7 @@ class GithubPrMergeTest(unittest.TestCase):
         observed['pr']['mergeable'] = 'CONFLICTING'
         self.assertIn('not_mergeable', [item['code'] for item in plan({})['blockers']])
 
-    def test_merge_pr_from_clean_lane_preserves_primary_index_and_files(self):
+    def open_clean_merge_lane(self):
         self.configure_merge_policy({})
         self.git('add', '.syncwheel/manifest.json')
         self.git('commit', '-qm', 'Track canonical manifest')
@@ -450,6 +450,10 @@ class GithubPrMergeTest(unittest.TestCase):
             'created_at': '2025-01-01T00:00:00+00:00', 'lease_expires_at': '2099-01-01T00:00:00+00:00',
         })
         SYNCWHEEL.save_governed_worktree_registry(self.repo, registry)
+        return lane, registry_path
+
+    def test_merge_pr_from_clean_lane_preserves_primary_index_and_files(self):
+        lane, registry_path = self.open_clean_merge_lane()
         profile = self.repo / '.syncwheel' / 'profile.local.json'
         observed = self.observation(decision='APPROVED')
         observed['pr']['mergeStateStatus'] = 'CLEAN'
@@ -559,6 +563,87 @@ class GithubPrMergeTest(unittest.TestCase):
                 rc, error = cli()
                 self.assertEqual(rc, 2)
                 self.assertIn('control manifest is dirty', error)
+
+    def test_isolated_merge_requires_all_ledger_segments_before_dispatch_and_reconciliation(self):
+        lane, _ = self.open_clean_merge_lane()
+        (self.repo / '.gitignore').write_text(
+            '.syncwheel/profile.local.json\n.syncwheel/ledger/ledger.lock\n'
+            '.syncwheel/ledger/checkpoints/latest.json\n.syncwheel/ledger/events/000001.jsonl\n'
+        )
+        self.git('add', '.gitignore')
+        self.git('commit', '-qm', 'Allow only the first ledger segment')
+        product = self.repo / 'base.txt'
+        product.write_text('staged primary work\n')
+        self.git('add', 'base.txt')
+        primary_index = self.repo / '.git/index'
+        before = primary_index.read_bytes(), product.read_bytes()
+        ledger_dir = self.repo / '.syncwheel/ledger/events'
+        exclude = self.repo / '.git/info/exclude'
+        original_excludes = exclude.read_text()
+        allow_next_segment = '\n.syncwheel/ledger/events/000002.jsonl\n'
+        source = self.observation(decision='APPROVED')
+        source['pr']['mergeStateStatus'] = 'CLEAN'
+        merged = self.observation(state='MERGED', decision='APPROVED')
+        merged['pr']['mergeCommit'] = self.head
+
+        def cli(args):
+            args.repo, args.manifest = str(lane), str(self.manifest_path)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                result = SYNCWHEEL.command_stack_merge_pr(args)
+            return result, json.loads(output.getvalue())
+
+        merge_calls = []
+        def adapter(_root, request):
+            if request['operation'] == 'observe_acceptance_authority':
+                return source
+            if request['operation'] == 'merge':
+                merge_calls.append(request)
+                return {'ok': True}
+            if merge_calls and len(merge_calls) == 1 and not adapter.can_read_outcome:
+                raise SYNCWHEEL.SyncwheelError('simulated lost merge readback')
+            return merged if merge_calls else source
+
+        adapter.can_read_outcome = False
+        with mock.patch.object(SYNCWHEEL._manifest_storage, 'LEDGER_SEGMENT_MAX_EVENTS', 2), \
+                mock.patch.object(SYNCWHEEL, 'github_adapter_request', side_effect=adapter):
+            _, plan = cli(self.args())
+            self.assertEqual(plan['status'], 'ready', plan['blockers'])
+            args = self.args(apply=True, plan_digest=plan['planDigest'])
+            with self.assertRaisesRegex(SYNCWHEEL.SyncwheelError, 'already ignored ledger metadata'):
+                cli(args)
+            self.assertEqual(merge_calls, [])
+            self.assertEqual(list(ledger_dir.glob('*.jsonl')), [])
+            self.assertEqual((primary_index.read_bytes(), product.read_bytes()), before)
+
+            exclude.write_text(original_excludes + allow_next_segment)
+            with self.assertRaisesRegex(SYNCWHEEL.SyncwheelError, 'lost merge readback'):
+                cli(args)
+            self.assertEqual(len(merge_calls), 1)
+            first_segment = ledger_dir / '000001.jsonl'
+            history = first_segment.read_bytes()
+            self.assertEqual(len(history.splitlines()), 2)
+            self.assertEqual((primary_index.read_bytes(), product.read_bytes()), before)
+
+            # A later clean primary does not discard the receipt constraints of
+            # the already prepared operation.
+            self.git('restore', '--source=HEAD', '--staged', '--worktree', 'base.txt')
+            exclude.write_text(original_excludes)
+            with self.assertRaisesRegex(SYNCWHEEL.SyncwheelError, 'already ignored ledger metadata'):
+                cli(args)
+            self.assertEqual(len(merge_calls), 1)
+            self.assertEqual(first_segment.read_bytes(), history)
+            self.assertFalse((ledger_dir / '000002.jsonl').exists())
+
+            exclude.write_text(original_excludes + allow_next_segment)
+            adapter.can_read_outcome = True
+            result, receipt = cli(args)
+            self.assertEqual(result, 0)
+            self.assertEqual(receipt['status'], 'succeeded-equivalent')
+            self.assertEqual(len(merge_calls), 1)
+            self.assertEqual(first_segment.read_bytes(), history)
+            terminal = json.loads((ledger_dir / '000002.jsonl').read_text())
+            self.assertEqual(terminal['type'], 'github_pr_merge_receipt')
+            self.assertEqual(cli(args), (0, receipt))
 
     def test_failed_check_blocks_and_never_selects_bypass(self):
         self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
