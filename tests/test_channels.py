@@ -2092,6 +2092,91 @@ runpy.run_path(str(cli), run_name='__main__')
         )
         self.assertFalse(self.git('show-ref', '--verify', '--quiet', 'refs/heads/channel/dev', check=False))
 
+    def setup_unpublished_channel_with_pending_stack(self):
+        self.enable_active_coordination()
+        with (self.repo / '.git' / 'info' / 'exclude').open('a') as excludes:
+            excludes.write('\n/.syncwheel/ledger/\n')
+        self.git('add', '-f', '.syncwheel/manifest.json')
+        self.git('commit', '-qm', 'Enable coordination in the v2 control manifest')
+        module = self.load_module()
+        published_manifest, _ = module.load_manifest(self.repo)
+        state_ref = 'refs/heads/syncwheel/state/channel-test'
+        refs = ['refs/heads/main-integration', 'refs/heads/pr/a', 'refs/heads/pr/b']
+        state = module.build_coordination_state(
+            self.repo, published_manifest, module.coordination_config(published_manifest),
+            {'tip': None, 'state': None}, {}, {ref: self.git('rev-parse', ref) for ref in refs},
+            'fixture', 'partial', 'fixture',
+        )
+        state_tip = module.create_coordination_state_commit(self.repo, state)
+        self.git('push', '-q', 'origin', *refs, f'{state_tip}:{state_ref}')
+        remote_before = self.git('ls-remote', '--refs', 'origin')
+
+        self.create(stacks=('a',))
+        _, applied = self.apply_channel()
+        pending = self.git('commit-tree', f'{self.b}^{{tree}}', '-p', self.base, '-m', 'Pending')
+        self.git('branch', 'pr/pending', pending)
+        path = self.repo / '.syncwheel' / 'manifest.json'
+        manifest = self.manifest()
+        manifest['stacks'].append({
+            **manifest['stacks'][1], 'id': 'pending', 'branch': 'pr/pending',
+            'commits': [pending],
+        })
+        manifest['integration']['stacks'].append('pending')
+        path.write_text(json.dumps(manifest, indent=2) + '\n')
+        return state_ref, remote_before, applied['tip'], pending
+
+    def test_close_archives_unpublished_channel_without_publishing_pending_stack(self):
+        state_ref, remote_before, channel_tip, pending = (
+            self.setup_unpublished_channel_with_pending_stack()
+        )
+        arguments = ('channel', 'close', 'dev', '--delete-local', '--reason', 'expired')
+        preview = json.loads(self.cli(*arguments).stdout)
+        self.assertEqual(self.git('ls-remote', '--refs', 'origin'), remote_before)
+        self.assertEqual(
+            [action['id'] for action in preview['actions']],
+            ['archive-local-channel-ref', 'update-channel-manifest', 'delete-local-channel-ref'],
+        )
+        archive_ref = preview['actions'][0]['target']
+        self.assertTrue(archive_ref.startswith('refs/syncwheel/archive/channels/'))
+        closed = json.loads(self.cli(
+            *arguments, '--plan-digest', preview['planDigest'], '--apply',
+        ).stdout)
+        self.assertTrue(closed['localRefDeleted'])
+        self.assertEqual(closed['archiveRef'], archive_ref)
+        self.assertEqual(
+            set(self.git('ls-remote', '--refs', 'origin').splitlines()),
+            {*remote_before.splitlines(), f'{channel_tip}\t{archive_ref}'},
+        )
+        self.assertEqual(self.git('ls-remote', 'origin', state_ref),
+                         next(line for line in remote_before.splitlines() if line.endswith(state_ref)))
+        self.assertEqual(self.git('rev-parse', 'pr/pending'), pending)
+        self.assertEqual(self.manifest()['channels'], [])
+        self.assertEqual(self.manifest()['integration']['stacks'], ['a', 'b', 'pending'])
+        self.assertEqual(self.git('show-ref', 'refs/heads/channel/dev', check=False), '')
+
+    def test_close_preserves_unpublished_channel_when_remote_archive_fails(self):
+        _, remote_before, channel_tip, _ = self.setup_unpublished_channel_with_pending_stack()
+        manifest_before = self.manifest()
+        hook = self.remote / 'hooks' / 'pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o700)
+
+        arguments = ('channel', 'close', 'dev', '--delete-local', '--reason', 'expired')
+        preview = json.loads(self.cli(*arguments).stdout)
+        refused = self.cli(*arguments, '--plan-digest', preview['planDigest'], '--apply', expected=2)
+
+        self.assertIn('could not archive local channel tip', refused.stderr)
+        self.assertEqual(self.manifest(), manifest_before)
+        self.assertEqual(self.git('rev-parse', 'channel/dev'), channel_tip)
+        self.assertEqual(self.git('ls-remote', '--refs', 'origin'), remote_before)
+        reconcile = ('channel', 'operation', 'reconcile', preview['operationId'])
+        observation = json.loads(self.cli(*reconcile).stdout)
+        self.assertEqual(observation['proposedStatus'], 'failed')
+        observed = json.loads(self.cli(
+            *reconcile, '--plan-digest', observation['planDigest'], '--apply',
+        ).stdout)
+        self.assertEqual(observed['actionOutcomes'][0]['status'], 'failed')
+
     def test_close_reobserves_remote_under_lock_before_any_mutation(self):
         self.create(stacks=('a',))
         module = self.load_module()

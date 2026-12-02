@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.11 - 2026-12-02
+
+- Close local-only channels without publishing unrelated coordination changes. Verify a remote archive before removing a local channel branch.
+
 ## 0.53.8 - 2026-11-29
 
 - Run independent GitHub merge preflight reads concurrently while preserving the existing evidence checks and deadline.

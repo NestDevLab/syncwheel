@@ -13446,6 +13446,15 @@ def build_channel_mutation_plan(
     action_context = context or {}
     if operation == 'close':
         actions = []
+        archive_ref = action_context.get('archiveRef')
+        if archive_ref:
+            actions.append({
+                'id': 'archive-local-channel-ref',
+                'type': 'archive-local-channel-ref',
+                'target': archive_ref,
+                'before': observation['archiveRevision'],
+                'intendedAfter': observation['localRevision'],
+            })
         if action_context.get('coordinationActive'):
             actions.append({
                 'id': 'publish-coordination-state',
@@ -14540,6 +14549,19 @@ def command_channel_reconcile_outcome(args):
             ))
         else:
             status = reduce_observed_phases(local_phase)
+        if mutation.get('archiveRef'):
+            readable, archived = remote_ref_tip(
+                repo_root, mutation['archiveRemote'], mutation['archiveRef'],
+            )
+            observation['archiveRevision'] = archived if readable else None
+            action_outcomes.append(channel_action_outcome(
+                intent, 'archive-local-channel-ref',
+                ('unknown' if not readable else
+                 'succeeded' if archived == mutation['expectedRevision'] else
+                 'failed' if archived is None else 'unknown'),
+                {'archiveRevision': observation['archiveRevision'], 'remoteKnown': readable},
+                'remote archive observed without retry',
+            ))
         action_outcomes.append(channel_action_outcome(
             intent, 'update-channel-manifest', manifest_status,
             {'manifestDigest': current_manifest_digest, 'channelPresent': active is not None},
@@ -15097,6 +15119,7 @@ def command_channel_publish(args):
 def close_channel_action_outcomes(
     plan,
     *,
+    archive_status=None,
     coordination_status=None,
     manifest_status=None,
     local_delete_status=None,
@@ -15104,6 +15127,7 @@ def close_channel_action_outcomes(
     detail=None,
 ):
     statuses = {
+        'archive-local-channel-ref': archive_status,
         'publish-coordination-state': coordination_status,
         'update-channel-manifest': manifest_status,
         'delete-local-channel-ref': local_delete_status,
@@ -15119,6 +15143,39 @@ def close_channel_action_outcomes(
     return outcomes
 
 
+def channel_is_only_local(repo_root, config, state_tip, channel, ref):
+    """Prove absence from the exact published state, including any claim."""
+    state = coordination_state_from_commit(
+        repo_root, state_tip, config['id'], config.get('claims', 'advisory'),
+    )
+    verify_coordination_state_manifest_digest(repo_root, state)
+    if ref in state['managed_refs'] or any(
+        entry['id'] == channel['id'] or entry['branch'] == channel['branch']
+        for entry in state['manifest'].get('channels', [])
+    ):
+        return False
+    claim = coordination_claim_ref(ref)
+    return remote_ref_tips(repo_root, config['remote'], [claim])[claim] is None
+
+
+def archive_channel_tip(repo_root, manifest, remote, archive_ref, tip, archive_before):
+    if archive_before is None:
+        result = run_authorized_push(
+            repo_root, [
+                'git', 'push', '--porcelain', f'--force-with-lease={archive_ref}:',
+                remote, f'{tip}:{archive_ref}',
+            ], remote, [archive_ref], check=False, manifest=manifest,
+        )
+        if result.returncode != 0:
+            raise SyncwheelError(
+                'could not archive local channel tip: '
+                + (result.stderr.strip() or result.stdout.strip()),
+            )
+    readable, observed = remote_ref_tip(repo_root, remote, archive_ref)
+    if not readable or observed != tip:
+        raise SyncwheelError('remote did not confirm the exact channel archive tip')
+
+
 def command_channel_close(args):
     if return_existing_channel_operation(args):
         return 0
@@ -15132,27 +15189,31 @@ def command_channel_close(args):
         applied = latest_channel_event(repo_root, manifest_path, channel['id'], 'channel_applied')
         if not applied or applied.get('tip') != current:
             raise SyncwheelError('local channel branch is not backed by matching apply evidence')
-    manifest['channels'] = [item for item in manifest['channels'] if item['id'] != channel['id']]
-    close_coordination_active = coordination_is_active(manifest)
-    close_coordination_config = (
-        coordination_config(manifest) if close_coordination_active else None
-    )
-    close_coordination_target = (
-        coordination_state_ref(close_coordination_config)
-        if close_coordination_config else None
-    )
-    close_coordination_manifest_digest = (
-        coordination_manifest_digest(manifest, repo_root)
-        if close_coordination_active else None
-    )
+    close_config = coordination_config(manifest) if coordination_is_active(manifest) else None
+    state_ref = coordination_state_ref(close_config) if close_config else None
     remote_observation = channel_remote_observation(repo_root, channel)
     coordination_state_revision = None
-    if coordination_is_active(manifest):
-        close_config = coordination_config(manifest)
-        state_ref = coordination_state_ref(close_config)
+    if close_config:
         coordination_state_revision = remote_ref_tips(
             repo_root, close_config['remote'], [state_ref]
         )[state_ref]
+    local_only = bool(
+        coordination_state_revision and remote_observation['known']
+        and remote_observation['revision'] is None
+        and channel_is_only_local(repo_root, close_config, coordination_state_revision, channel, ref)
+    )
+    archive_ref = None
+    archive_before = None
+    if local_only and args.delete_local and current:
+        archive_ref = f"refs/syncwheel/archive/channels/{channel['id']}/{current}"
+        readable, archive_before = remote_ref_tip(repo_root, channel['remote'], archive_ref)
+        if not readable or archive_before not in {None, current}:
+            raise SyncwheelError('channel archive ref is unavailable or points to a different commit')
+    manifest['channels'] = [item for item in manifest['channels'] if item['id'] != channel['id']]
+    close_coordination_active = bool(close_config and not local_only)
+    close_coordination_manifest_digest = (
+        coordination_manifest_digest(manifest, repo_root) if close_coordination_active else None
+    )
     observation = {
         'localRevision': current,
         'remoteKnown': remote_observation['known'],
@@ -15160,6 +15221,7 @@ def command_channel_close(args):
         'deleteLocal': bool(args.delete_local),
         'reason': args.reason,
         'coordinationStateRevision': coordination_state_revision,
+        **({'archiveRevision': archive_before} if archive_ref else {}),
     }
     output = build_channel_mutation_plan(
         'close', manifest_path, observed_digest, manifest, None,
@@ -15170,10 +15232,11 @@ def command_channel_close(args):
             'localRef': ref,
             'coordinationActive': close_coordination_active,
             'coordinationTarget': (
-                f"{close_coordination_config['remote']}:{close_coordination_target}"
-                if close_coordination_config else None
+                f"{close_config['remote']}:{state_ref}"
+                if close_coordination_active else None
             ),
             'coordinationManifestDigest': close_coordination_manifest_digest,
+            **({'archiveRef': archive_ref, 'archiveRemote': channel['remote']} if archive_ref else {}),
         }, observation=observation, before_channel=before,
         operation_id=channel_operation_id_from_args(args),
     )
@@ -15183,8 +15246,8 @@ def command_channel_close(args):
         print(json.dumps(output, indent=2))
         return 0
     verify_channel_mutation_plan(args, output)
-    with manifest_write_transaction(repo_root, manifest_path, channel['id']):
-        _manifest_storage.require_locked_manifest_observation(repo_root, manifest_path, output)
+
+    def require_unchanged_close_context():
         if ref_tip(repo_root, branch) != current:
             raise SyncwheelError('channel close plan is stale under mutation lock')
         locked_remote_observation = channel_remote_observation(repo_root, channel)
@@ -15196,16 +15259,26 @@ def command_channel_close(args):
             raise SyncwheelError(
                 'channel close plan is stale: channel remote ref changed under mutation lock'
             )
-        if coordination_is_active(manifest):
-            locked_config = coordination_config(manifest)
-            locked_state_ref = coordination_state_ref(locked_config)
+        if close_config:
             locked_state_revision = remote_ref_tips(
-                repo_root, locked_config['remote'], [locked_state_ref]
-            )[locked_state_ref]
+                repo_root, close_config['remote'], [state_ref]
+            )[state_ref]
             if locked_state_revision != coordination_state_revision:
                 raise SyncwheelError(
                     'channel close plan is stale: coordination state changed under mutation lock'
                 )
+            if local_only:
+                claim = coordination_claim_ref(ref)
+                if remote_ref_tips(repo_root, close_config['remote'], [claim])[claim] is not None:
+                    raise SyncwheelError('channel close plan is stale: channel has a remote claim')
+
+    with manifest_write_transaction(repo_root, manifest_path, channel['id']):
+        _manifest_storage.require_locked_manifest_observation(repo_root, manifest_path, output)
+        require_unchanged_close_context()
+        if archive_ref:
+            readable, locked_archive = remote_ref_tip(repo_root, channel['remote'], archive_ref)
+            if not readable or locked_archive != archive_before:
+                raise SyncwheelError('channel close plan is stale: remote archive changed under mutation lock')
         output['coordinationOperationToken'] = channel_coordination_operation_token(
             repo_root, manifest_path, output
         )
@@ -15220,9 +15293,10 @@ def command_channel_close(args):
                 'expectedCoordinationStateRevision': coordination_state_revision,
                 'intendedCoordinationManifestDigest': close_coordination_manifest_digest,
                 'coordinationRemote': (
-                    close_coordination_config['remote'] if close_coordination_config else None
+                    close_config['remote'] if close_coordination_active else None
                 ),
-                'coordinationStateRef': close_coordination_target,
+                'coordinationStateRef': state_ref if close_coordination_active else None,
+                **({'archiveRef': archive_ref, 'archiveRemote': channel['remote']} if archive_ref else {}),
             },
         )
         try:
@@ -15242,11 +15316,17 @@ def command_channel_close(args):
         coordination_state = None
         manifest_saved = False
         local_deleted = False
+        archive_status = None
         coordination_attempted = False
         manifest_attempted = False
         local_delete_attempted = False
         try:
-            if coordination_is_active(manifest):
+            if archive_ref:
+                archive_status = 'unknown'
+                archive_channel_tip(repo_root, manifest, channel['remote'], archive_ref, current, archive_before)
+                archive_status = 'succeeded'
+                require_unchanged_close_context()
+            if close_coordination_active:
                 coordination_attempted = True
                 config = coordination_config(manifest)
                 remote_tip = remote_ref_tips(repo_root, config['remote'], [ref])[ref]
@@ -15271,6 +15351,8 @@ def command_channel_close(args):
                 ), manifest_path,
             )
             if args.delete_local and current:
+                if find_worktree_for_branch(repo_root, branch):
+                    raise SyncwheelError('channel branch became checked out; local ref retained')
                 local_delete_attempted = True
                 deleted = git(repo_root, 'update-ref', '-d', ref, current, check=False)
                 if deleted.returncode != 0:
@@ -15288,6 +15370,7 @@ def command_channel_close(args):
                 }
                 action_outcomes = close_channel_action_outcomes(
                     output,
+                    archive_status=archive_status,
                     coordination_status=(
                         'succeeded' if coordination_state else (
                             'unknown' if coordination_attempted else None
@@ -15330,6 +15413,7 @@ def command_channel_close(args):
             }
             action_outcomes = close_channel_action_outcomes(
                 output,
+                archive_status=archive_status,
                 coordination_status=(
                     'succeeded' if coordination_state else (
                         'unknown' if coordination_attempted else None
@@ -15375,6 +15459,7 @@ def command_channel_close(args):
             'remoteRefDeleted': False,
             'localRefDeleted': local_deleted,
             'coordinationState': coordination_state,
+            **({'archiveRef': archive_ref, 'archiveRevision': current} if archive_ref else {}),
             'deploymentAsserted': False,
             'recordedAt': iso_utc_now(),
         }
@@ -15386,6 +15471,7 @@ def command_channel_close(args):
                     'manifestDigest': manifest_digest(manifest),
                     'localRevision': ref_tip(repo_root, ref),
                     'coordinationState': coordination_state,
+                    **({'archiveRevision': current} if archive_ref else {}),
                 },
             )
         except (KeyboardInterrupt, SystemExit) as exc:
@@ -15398,6 +15484,7 @@ def command_channel_close(args):
                 }
                 completed_outcomes = close_channel_action_outcomes(
                     output,
+                    archive_status=archive_status,
                     coordination_status='succeeded' if close_coordination_active else None,
                     manifest_status='succeeded',
                     local_delete_status='succeeded' if args.delete_local else None,
@@ -15432,6 +15519,7 @@ def command_channel_close(args):
                 }
                 completed_outcomes = close_channel_action_outcomes(
                     output,
+                    archive_status=archive_status,
                     coordination_status='succeeded' if close_coordination_active else None,
                     manifest_status='succeeded',
                     local_delete_status='succeeded' if args.delete_local else None,
