@@ -21,7 +21,7 @@ This exception does not change application authority or server rules.
 
 ## Independent review and merge
 
-Follow the [agent instructions](https://github.com/NestDevLab/syncwheel/blob/main/docs/ai-agents.md#independent-review-and-merge) for authority preflight, independent reviewer assignment and exact-head delivery. The [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/main/docs/github-pr-merge.md#review-evidence-and-formal-review-gates) defines the narrowly authorized formal-review exception; it is not a default permission.
+Follow the [agent instructions](https://github.com/NestDevLab/syncwheel/blob/main/docs/ai-agents.md#independent-review-and-merge) for authority preflight, independent reviewer assignment and exact-head delivery. The [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/main/docs/github-pr-merge.md#review-evidence-and-formal-review-gates) describes the shared policy and its default of no exceptions.
 
 ## Optional execution preferences
 
@@ -851,7 +851,7 @@ path:
 ```bash
 syncwheel repo pr-merge-policy status --json
 syncwheel repo pr-merge-policy set github --repository OWNER/REPO --base main \
-  --method squash --allow-bypass required_reviews --merge-actor LOGIN \
+  --method squash --checks all --merge-actor LOGIN \
   --pr-author LOGIN --commit-author LOGIN --head-repository OWNER/REPO
 ```
 
@@ -871,9 +871,10 @@ The fixed `syncwheel-github` adapter is the only component that calls `gh`.
 It observes the exact PR, actor permissions, commit identities, repository
 rules, review threads, and checks. The core fails closed on drift, conflicts,
 CI states other than `SUCCESS`/`SKIPPED`, changes requested, unresolved
-threads, merge queues, unknown rules, or an unproven review-only block. It
-uses `--admin` only for a proven required-review bypass and always includes
-`--match-head-commit`; it never deletes the remote branch. An interrupted
+threads, merge queues, unknown rules, or missing required reviews. See
+`syncwheel stack merge-pr --help` and the merge preview for effective
+exceptions. The adapter pins the head with `--match-head-commit` and refuses
+administrative merges. An interrupted
 operation is reconciled by observation with the same operation id and digest,
 never by automatically retrying the merge.
 

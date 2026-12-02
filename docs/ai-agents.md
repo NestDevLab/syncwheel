@@ -499,9 +499,10 @@ repository admin permission, an allowlisted PR/commit/source repository, an
 exact stack head, green CI, no unresolved review work, and recognized GitHub
 rules. Repositories without CI may explicitly set clone-local `checks: "none"`;
 the plan reports that opt-out as a warning and still honors required GitHub
-checks. The
-admin bypass is limited to required reviews and always includes
-`--match-head-commit`; no branch deletion is performed.
+checks. Merge exceptions default to none and are bounded by the authenticated
+target branch policy. Use `syncwheel stack merge-pr --help` and the merge plan
+to inspect the effective policy. The merge pins the candidate head and required
+GitHub reviews remain enforced.
 
 ## Agentwheel installable skill
 
