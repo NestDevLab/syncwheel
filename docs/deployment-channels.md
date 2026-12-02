@@ -282,9 +282,16 @@ while its composition contains draft stacks; an `ephemeral` channel may publish
 draft stacks for temporary testing. With active-active coordination, the
 channel remote must equal the coordination remote.
 
-Close is also digest-bound. It never deletes the remote branch and records an
-active-active tombstone. `--delete-local` is allowed only with matching apply
-evidence and when the local ref is not checked out:
+Close is also digest-bound. It never deletes the remote branch. A coordinated
+channel normally records a tombstone in the shared state. When an existing
+shared state and the remote both show that a channel has no published
+declaration, branch, or claim, close removes the local declaration without
+publishing coordination state or any pending stacks.
+
+`--delete-local` requires matching apply evidence and a branch that is not
+checked out. For that local-only close, it first saves the exact tip in a
+remote archive outside `refs/heads` and verifies the archived SHA. If the
+archive fails, the local branch and declaration are kept:
 
 ```bash
 channel_apply_preview close-preview-184 close feature-184 \
