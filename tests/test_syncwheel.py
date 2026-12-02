@@ -406,6 +406,11 @@ class SyncwheelFixtureTest(unittest.TestCase):
         self.assertNotIn('feature-a', [stack['id'] for stack in manifest['stacks']])
 
     def setUp(self):
+        # A Git fixture defines its own config, including any filters it tests.
+        # Runner or developer Git LFS defaults must not change its semantics.
+        self.enterContext(mock.patch.dict(os.environ, {
+            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+        }))
         self.tmp = Path(tempfile.mkdtemp(prefix='syncwheel-test-'))
         self.repo = self.tmp / 'repo'
         self.registry = self.tmp / 'repos.json'

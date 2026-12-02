@@ -55,7 +55,12 @@ class GithubPrMergeTest(unittest.TestCase):
         self.git('remote', 'add', 'origin', str(self.remote))
         (self.repo / '.gitignore').write_text('.syncwheel/profile.local.json\n.syncwheel/ledger/\n')
         (self.repo / 'base.txt').write_text('base\n')
-        self.git('add', '.gitignore', 'base.txt')
+        shared_policy = self.repo / SYNCWHEEL.GITHUB_PR_MERGE_SHARED_POLICY_PATH
+        shared_policy.parent.mkdir()
+        shared_policy.write_text(json.dumps({
+            'version': 1, 'allowed_bypasses': ['required_reviews', 'private_free_rules'],
+        }))
+        self.git('add', '.gitignore', 'base.txt', SYNCWHEEL.GITHUB_PR_MERGE_SHARED_POLICY_PATH)
         self.git('commit', '-qm', 'base')
         self.git('push', '-qu', 'origin', 'main')
         self.base = self.git('rev-parse', 'HEAD')
@@ -147,7 +152,7 @@ class GithubPrMergeTest(unittest.TestCase):
                 'path': '.syncwheel/acceptance-policy.json', 'state': 'absent',
                 'blob_sha': None, 'content': None}
 
-    def observation(self, *, state='OPEN', decision='REVIEW_REQUIRED', checks=None, head=None):
+    def observation(self, *, state='OPEN', decision='APPROVED', checks=None, head=None):
         return {
             'schemaVersion': 1,
             'repository': 'NestDevLab/agent-core-toolkit-public',
@@ -169,7 +174,7 @@ class GithubPrMergeTest(unittest.TestCase):
                     'decision': decision, 'changesRequested': False,
                     'threads': [], 'unresolvedThreads': [],
                 },
-                'mergeable': 'MERGEABLE', 'mergeStateStatus': 'BLOCKED',
+                'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN' if decision == 'APPROVED' else 'BLOCKED',
                 'checks': checks if checks is not None else [
                     {'name': 'ci', 'status': 'SUCCESS', 'conclusion': 'SUCCESS'},
                 ],
@@ -291,25 +296,92 @@ class GithubPrMergeTest(unittest.TestCase):
         self.assertEqual(report['preservedKeys'], ['hooks'])
         self.assertTrue(report['dryRun'])
 
-    def test_preview_selects_admin_review_bypass_and_is_digest_stable(self):
+    def test_shared_review_grant_blocks_without_atomic_base_pin_and_is_digest_stable(self):
         self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
         self.manifest_path.write_text(json.dumps(self.manifest, indent=2) + '\n')
         profile = json.loads((self.repo / '.syncwheel' / 'profile.local.json').read_text())
         profile['github_pr_merge'] = self.policy()
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='REVIEW_REQUIRED')):
             first = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
             second = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
-        self.assertEqual(first['status'], 'ready')
-        self.assertEqual(first['path'], 'admin-review-bypass')
-        self.assertIn('--admin', first['command'])
+        self.assertEqual(first['status'], 'blocked')
+        self.assertEqual(first['path'], 'normal')
+        self.assertIn('review_bypass_base_pin_unsupported', [item['code'] for item in first['blockers']])
+        self.assertNotIn('--admin', first['command'])
         self.assertIn('--match-head-commit', first['command'])
         self.assertEqual(first['planDigest'], second['planDigest'])
+
+    def test_merge_uses_only_exceptions_selected_locally_and_authorized_by_the_base(self):
+        self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        profile_path = self.repo / '.syncwheel' / 'profile.local.json'
+        policy = self.policy()
+        policy['allowed_bypasses'] = []
+        profile_path.write_text(json.dumps({'github_pr_merge': policy}))
+        # A conflicting worktree copy has no effect on the shared policy.
+        (self.repo / SYNCWHEEL.GITHUB_PR_MERGE_SHARED_POLICY_PATH).write_text('invalid local policy')
+        with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='REVIEW_REQUIRED')):
+            plan = SYNCWHEEL.build_github_pr_merge_plan(
+                self.repo, self.manifest, self.manifest_path, 'feature', self.args()
+            )
+        self.assertEqual(plan['sharedMergePolicy']['allowedBypasses'], ['private_free_rules', 'required_reviews'])
+        self.assertEqual(plan['policy']['allowed_bypasses'], [])
+        self.assertEqual(plan['path'], 'normal')
+        self.assertIn('required_reviews_not_authorized', [item['code'] for item in plan['blockers']])
+
+    def test_malformed_shared_grant_blocks_an_otherwise_eligible_plan(self):
+        self.git('switch', 'main')
+        (self.repo / SYNCWHEEL.GITHUB_PR_MERGE_SHARED_POLICY_PATH).write_text(
+            '{"version": 1, "allowed_bypasses": ["unknown"]}')
+        self.git('commit', '-qam', 'Invalid policy')
+        self.git('push', '-q', 'origin', 'main')
+        self.git('switch', 'pr/feature')
+        self.git('merge', '--no-edit', 'main')
+        self.head = self.git('rev-parse', 'HEAD')
+        self.git('push', '-q', 'origin', 'pr/feature')
+        self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        self.manifest['stacks'][0]['commits'].append(self.head)
+        (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps({'github_pr_merge': self.policy()}))
+        with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='REVIEW_REQUIRED')):
+            plan = SYNCWHEEL.build_github_pr_merge_plan(
+                self.repo, self.manifest, self.manifest_path, 'feature', self.args()
+            )
+        self.assertEqual(plan['status'], 'blocked')
+        self.assertNotIn('--admin', plan['command'])
+        self.assertIn('shared_merge_policy_invalid', [item['code'] for item in plan['blockers']])
+
+    def test_candidate_cannot_use_an_exception_to_change_the_shared_policy(self):
+        self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps({'github_pr_merge': self.policy()}))
+        self.git('switch', 'pr/feature')
+        self.git('rm', SYNCWHEEL.GITHUB_PR_MERGE_SHARED_POLICY_PATH)
+        self.git('commit', '-qm', 'Remove policy')
+        self.head = self.git('rev-parse', 'HEAD')
+        self.git('push', '-q', 'origin', 'pr/feature')
+        self.manifest['stacks'][0]['commits'].append(self.head)
+        for decision, status in (('REVIEW_REQUIRED', 'blocked'), ('APPROVED', 'ready')):
+            with self.subTest(decision=decision):
+                observed = self.observation(decision=decision)
+                observed['pr']['mergeStateStatus'] = 'BLOCKED' if decision == 'REVIEW_REQUIRED' else 'CLEAN'
+                with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
+                     mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=observed):
+                    plan = SYNCWHEEL.build_github_pr_merge_plan(
+                        self.repo, self.manifest, self.manifest_path, 'feature', self.args()
+                    )
+                self.assertEqual(plan['status'], status, plan)
+                if decision == 'REVIEW_REQUIRED':
+                    self.assertIn('shared_merge_policy_changed_by_candidate',
+                                  [item['code'] for item in plan['blockers']])
 
     def test_historical_pr_base_is_allowed_when_head_contains_live_base(self):
         other = self.tmp / 'other'
@@ -334,7 +406,7 @@ class GithubPrMergeTest(unittest.TestCase):
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
              mock.patch.object(SYNCWHEEL, 'github_stack_git_preflight', return_value=(self.head, [self.head])), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             plan = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
@@ -368,13 +440,9 @@ class GithubPrMergeTest(unittest.TestCase):
         self.git('add', 'later.txt')
         self.git('commit', '-qm', 'advance main')
         self.git('push', '-q', 'origin', 'main')
-        self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
-        self.manifest_path.write_text(json.dumps(self.manifest, indent=2) + '\n')
-        profile = json.loads((self.repo / '.syncwheel' / 'profile.local.json').read_text())
-        profile['github_pr_merge'] = self.policy()
-        (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
+        self.configure_merge_policy({'pr_base_alignment': 'required'})
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             plan = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
@@ -1008,13 +1076,13 @@ class GithubPrMergeTest(unittest.TestCase):
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         preview_args = self.args()
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             preview = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', preview_args
             )
         merged = self.observation(state='MERGED', decision='APPROVED')
         merged['pr']['mergeCommit'] = 'f' * 40
-        adapter_results = [self.observation(), self.observation(), {'ok': False, 'returncode': 1, 'stderr': 'already merged'}, merged]
+        adapter_results = [self.observation(decision='APPROVED'), self.observation(decision='APPROVED'), {'ok': False, 'returncode': 1, 'stderr': 'already merged'}, merged]
         output = io.StringIO()
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
              mock.patch.object(SYNCWHEEL, 'github_adapter_request', side_effect=adapter_results), \
@@ -1036,13 +1104,13 @@ class GithubPrMergeTest(unittest.TestCase):
         profile['github_pr_merge'] = self.policy()
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             preview = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
-        open_after_rejection = self.observation()
+        open_after_rejection = self.observation(decision='APPROVED')
         adapter_results = [
-            self.observation(), self.observation(),
+            self.observation(decision='APPROVED'), self.observation(decision='APPROVED'),
             {'ok': False, 'returncode': 1, 'argv': ['pr', 'merge'], 'stderr': 'protected branch'},
             open_after_rejection,
         ]
@@ -1095,16 +1163,25 @@ class GithubAdapterTest(unittest.TestCase):
             )
         self.assertEqual(result['returncode'], 1)
 
+    def test_adapter_rejects_admin_merge_before_invoking_github(self):
+        with mock.patch.object(ADAPTER.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ADAPTER.AdapterError, 'atomic destination base'):
+                ADAPTER.merge({
+                    'repository': 'NestDevLab/example', 'pullRequestNumber': 25,
+                    'method': 'squash', 'admin': True, 'headSha': 'a' * 40,
+                }, Path('/tmp'))
+        run.assert_not_called()
+
     def test_merge_argv_is_fixed_and_contains_head_pin_without_delete_branch(self):
         completed = SimpleNamespace(returncode=0, stdout='merged', stderr='')
         with mock.patch.object(ADAPTER.subprocess, 'run', return_value=completed) as run:
             result = ADAPTER.merge({
                 'repository': 'NestDevLab/example', 'pullRequestNumber': 25,
-                'method': 'squash', 'admin': True, 'headSha': 'a' * 40,
+                'method': 'squash', 'headSha': 'a' * 40,
             }, Path('/tmp'))
         argv = run.call_args.args[0]
         self.assertEqual(argv[:4], ['gh', 'pr', 'merge', '25'])
-        self.assertIn('--admin', argv)
+        self.assertNotIn('--admin', argv)
         self.assertIn('--match-head-commit', argv)
         self.assertNotIn('--delete-branch', argv)
         self.assertTrue(result['ok'])

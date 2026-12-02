@@ -328,7 +328,7 @@ def build_parser(commands, version):
     repo_authority_set_p.set_defaults(func=commands['command_repo_authority_set'])
 
     repo_pr_merge_p = repo_sub.add_parser(
-        'pr-merge-policy', help='inspect or set the private GitHub PR merge policy'
+        'pr-merge-policy', help='inspect or set local GitHub merge preferences within the shared repository policy'
     )
     repo_pr_merge_sub = repo_pr_merge_p.add_subparsers(
         dest='pr_merge_policy_command', required=True
@@ -341,7 +341,10 @@ def build_parser(commands, version):
     repo_pr_merge_set_p.add_argument('--repository', required=True)
     repo_pr_merge_set_p.add_argument('--base', action='append', required=True)
     repo_pr_merge_set_p.add_argument('--method', choices=sorted(GITHUB_PR_MERGE_METHODS), required=True)
-    repo_pr_merge_set_p.add_argument('--allow-bypass', action='append', default=[])
+    repo_pr_merge_set_p.add_argument(
+        '--allow-bypass', action='append', default=[],
+        help='select an exception granted by .syncwheel/pr-merge-policy.json on the target branch',
+    )
     repo_pr_merge_set_p.add_argument('--merge-actor', action='append', required=True)
     repo_pr_merge_set_p.add_argument('--pr-author', action='append')
     repo_pr_merge_set_p.add_argument('--commit-author', action='append')
@@ -1133,6 +1136,11 @@ def build_parser(commands, version):
     stack_merge_pr_p = stack_sub.add_parser(
         'merge-pr', parents=[common],
         help='plan or apply a policy-bound GitHub PR merge',
+        description=(
+            'Preview or apply an exact GitHub merge. Exceptions are denied by default. '
+            'The live target branch grants exceptions through .syncwheel/pr-merge-policy.json; '
+            'local preferences can only narrow those grants.'
+        ),
     )
     stack_merge_pr_p.add_argument('stack')
     stack_merge_pr_p.add_argument('--operation-id')
