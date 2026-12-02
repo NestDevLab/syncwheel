@@ -193,6 +193,8 @@ class DeskReleaseTest(unittest.TestCase):
 
     def test_detached_release_retries_quarantine_after_custody_changed(self):
         receipt, tip = self.build_integration_desk()
+        # Newer Git creates this empty per-worktree files ref store.
+        (self.index_path(self.desk).parent / 'refs').mkdir(exist_ok=True)
         custody = dict(branch='recovery/detached-desk', tip=tip)
         with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
             plan = self.release_integration()
@@ -210,6 +212,28 @@ class DeskReleaseTest(unittest.TestCase):
             self.assertEqual(self.release_integration(*args)['status'], 'released')
             self.desk.mkdir()
             self.assertIn('original path occupied', self.release_integration(*args, status=2))
+
+    def test_detached_release_refuses_populated_or_redirected_refs(self):
+        receipt, tip = self.build_integration_desk()
+        admin = self.index_path(self.desk).parent
+        refs = admin / 'refs'
+        refs.mkdir(exist_ok=True)
+        namespace = refs / 'bisect'
+        namespace.mkdir()
+        private_ref = namespace / 'good'
+        private_ref.write_text(tip + '\n')
+        custody = dict(branch='recovery/detached-desk', tip=tip)
+        with mock.patch.object(self.module, 'observe_governed_private_branch', return_value=custody):
+            self.assertIn('nonempty or redirected worktree refs', self.release_integration(status=2))
+            self.assertEqual(private_ref.read_text(), tip + '\n')
+            self.assertTrue(receipt.is_file())
+            private_ref.unlink()
+            namespace.rmdir()
+            refs.rmdir()
+            refs.symlink_to(admin / 'logs', target_is_directory=True)
+            self.assertIn('nonempty or redirected worktree refs', self.release_integration(status=2))
+            self.assertTrue(refs.is_symlink())
+            self.assertTrue(self.desk.is_dir())
 
     def test_detached_release_plan_cannot_cross_control_binding_changes(self):
         receipt, tip = self.build_integration_desk()

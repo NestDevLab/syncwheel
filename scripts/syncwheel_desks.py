@@ -264,6 +264,11 @@ class DeskLifecycle:
         for item in sorted(admin.rglob('*')):
             name = item.relative_to(admin).as_posix()
             require_supported_metadata(item)
+            if name == 'refs':
+                # Newer Git creates an empty files-ref store in linked worktrees.
+                if not stat.S_ISDIR(item.lstat().st_mode) or any(item.iterdir()):
+                    raise SyncwheelError('integration desk contains a nonempty or redirected worktree refs directory')
+                continue
             if name not in allowed:
                 raise SyncwheelError(f'integration desk has unfinished or unknown Git administration: {name}')
             if name == 'logs' and not item.is_symlink() and item.is_dir():
