@@ -6436,20 +6436,22 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
         github_blocker(blockers, 'merge_bypass_not_authorized_by_repository',
                        f'local exceptions exceed {GITHUB_PR_MERGE_SHARED_POLICY_PATH} on the delivery base',
                        bypasses=excess_bypasses)
-    path = 'normal'
+    requested_review_exception = (
+        isinstance(pr, dict)
+        and (pr.get('review') or {}).get('decision') == 'REVIEW_REQUIRED'
+        and 'required_reviews' in policy['allowed_bypasses']
+    )
     if isinstance(pr, dict) and (pr.get('review') or {}).get('decision') == 'REVIEW_REQUIRED':
-        if 'required_reviews' in policy['allowed_bypasses']:
-            path = 'admin-review-bypass'
+        if requested_review_exception:
+            github_blocker(blockers, 'review_bypass_base_pin_unsupported',
+                           'GitHub merge cannot atomically match the destination base; required review remains enforced')
         else:
             github_blocker(blockers, 'required_reviews_not_authorized', 'review bypass is not allowed by the merge policy')
     rules_fallback = github_rules_blockers(
         rules, blockers, repository_info=repository_info,
         allowed_bypasses=policy['allowed_bypasses'], warnings=warnings,
     )
-    if path == 'admin-review-bypass' and rules_fallback:
-        github_blocker(blockers, 'review_bypass_requires_observed_rules',
-                       'an admin review bypass requires a complete observation of GitHub rules')
-    if (path == 'admin-review-bypass' or rules_fallback) and source_revision:
+    if (requested_review_exception or rules_fallback) and source_revision:
         changed = git(repo_root, '--no-replace-objects', 'diff', '--no-ext-diff', '--name-only', target_base_sha,
                       source_revision, '--', GITHUB_PR_MERGE_SHARED_POLICY_PATH).stdout
         if changed:
@@ -6461,8 +6463,6 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
     command = None
     if number and source_revision:
         command = ['gh', 'pr', 'merge', str(number), '--repo', policy['repository'], f"--{policy['merge_method']}"]
-        if path == 'admin-review-bypass':
-            command.append('--admin')
         command.extend(['--match-head-commit', source_revision])
     plan = {
         'schemaVersion': GITHUB_PR_MERGE_PLAN_SCHEMA_VERSION,
@@ -6496,7 +6496,7 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
         'rules': rules,
         'rulesFallback': rules_fallback,
         'mergeMethod': policy['merge_method'],
-        'path': path,
+        'path': 'normal',
         'command': command,
         'adapterRequest': request,
         'policy': policy,
@@ -6711,7 +6711,7 @@ def command_stack_merge_pr(args):
             'repository': plan['repository'],
             'pullRequestNumber': plan['pullRequest']['number'],
             'method': plan['mergeMethod'],
-            'admin': plan['path'] == 'admin-review-bypass',
+            'admin': False,
             'headSha': plan['headSha'],
         })
     observed = github_adapter_request(repo_root, {

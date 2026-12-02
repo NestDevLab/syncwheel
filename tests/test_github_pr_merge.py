@@ -174,7 +174,7 @@ class GithubPrMergeTest(unittest.TestCase):
                     'decision': decision, 'changesRequested': False,
                     'threads': [], 'unresolvedThreads': [],
                 },
-                'mergeable': 'MERGEABLE', 'mergeStateStatus': 'BLOCKED',
+                'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN' if decision == 'APPROVED' else 'BLOCKED',
                 'checks': checks if checks is not None else [
                     {'name': 'ci', 'status': 'SUCCESS', 'conclusion': 'SUCCESS'},
                 ],
@@ -296,7 +296,7 @@ class GithubPrMergeTest(unittest.TestCase):
         self.assertEqual(report['preservedKeys'], ['hooks'])
         self.assertTrue(report['dryRun'])
 
-    def test_preview_selects_admin_review_bypass_and_is_digest_stable(self):
+    def test_shared_review_grant_blocks_without_atomic_base_pin_and_is_digest_stable(self):
         self.manifest['authority'] = {'mode': 'ai-managed', 'allow': ['source_change'], 'deny': []}
         self.manifest_path.write_text(json.dumps(self.manifest, indent=2) + '\n')
         profile = json.loads((self.repo / '.syncwheel' / 'profile.local.json').read_text())
@@ -310,9 +310,10 @@ class GithubPrMergeTest(unittest.TestCase):
             second = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
-        self.assertEqual(first['status'], 'ready')
-        self.assertEqual(first['path'], 'admin-review-bypass')
-        self.assertIn('--admin', first['command'])
+        self.assertEqual(first['status'], 'blocked')
+        self.assertEqual(first['path'], 'normal')
+        self.assertIn('review_bypass_base_pin_unsupported', [item['code'] for item in first['blockers']])
+        self.assertNotIn('--admin', first['command'])
         self.assertIn('--match-head-commit', first['command'])
         self.assertEqual(first['planDigest'], second['planDigest'])
 
@@ -405,7 +406,7 @@ class GithubPrMergeTest(unittest.TestCase):
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
              mock.patch.object(SYNCWHEEL, 'github_stack_git_preflight', return_value=(self.head, [self.head])), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             plan = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
@@ -815,13 +816,13 @@ class GithubPrMergeTest(unittest.TestCase):
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         preview_args = self.args()
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             preview = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', preview_args
             )
         merged = self.observation(state='MERGED', decision='APPROVED')
         merged['pr']['mergeCommit'] = 'f' * 40
-        adapter_results = [self.observation(), self.observation(), {'ok': False, 'returncode': 1, 'stderr': 'already merged'}, merged]
+        adapter_results = [self.observation(decision='APPROVED'), self.observation(decision='APPROVED'), {'ok': False, 'returncode': 1, 'stderr': 'already merged'}, merged]
         output = io.StringIO()
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
              mock.patch.object(SYNCWHEEL, 'github_adapter_request', side_effect=adapter_results), \
@@ -843,13 +844,13 @@ class GithubPrMergeTest(unittest.TestCase):
         profile['github_pr_merge'] = self.policy()
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='APPROVED')):
             preview = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
-        open_after_rejection = self.observation()
+        open_after_rejection = self.observation(decision='APPROVED')
         adapter_results = [
-            self.observation(), self.observation(),
+            self.observation(decision='APPROVED'), self.observation(decision='APPROVED'),
             {'ok': False, 'returncode': 1, 'argv': ['pr', 'merge'], 'stderr': 'protected branch'},
             open_after_rejection,
         ]
@@ -902,16 +903,25 @@ class GithubAdapterTest(unittest.TestCase):
             )
         self.assertEqual(result['returncode'], 1)
 
+    def test_adapter_rejects_admin_merge_before_invoking_github(self):
+        with mock.patch.object(ADAPTER.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ADAPTER.AdapterError, 'atomic destination base'):
+                ADAPTER.merge({
+                    'repository': 'NestDevLab/example', 'pullRequestNumber': 25,
+                    'method': 'squash', 'admin': True, 'headSha': 'a' * 40,
+                }, Path('/tmp'))
+        run.assert_not_called()
+
     def test_merge_argv_is_fixed_and_contains_head_pin_without_delete_branch(self):
         completed = SimpleNamespace(returncode=0, stdout='merged', stderr='')
         with mock.patch.object(ADAPTER.subprocess, 'run', return_value=completed) as run:
             result = ADAPTER.merge({
                 'repository': 'NestDevLab/example', 'pullRequestNumber': 25,
-                'method': 'squash', 'admin': True, 'headSha': 'a' * 40,
+                'method': 'squash', 'headSha': 'a' * 40,
             }, Path('/tmp'))
         argv = run.call_args.args[0]
         self.assertEqual(argv[:4], ['gh', 'pr', 'merge', '25'])
-        self.assertIn('--admin', argv)
+        self.assertNotIn('--admin', argv)
         self.assertIn('--match-head-commit', argv)
         self.assertNotIn('--delete-branch', argv)
         self.assertTrue(result['ok'])
