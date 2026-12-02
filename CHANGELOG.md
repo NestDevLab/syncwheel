@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.13 - 2026-12-02
+
+- Preserve local files beneath uninitialized submodules when releasing a worktree using an existing private branch. Refuse submodule paths with local contents, symlinks, or mount boundaries.
+
 ## 0.53.12 - 2026-12-02
 
 - Release a clean governed worktree using an existing branch at the exact lane tip on the canonical private GitHub remote. Verify custody and local worktree state before removal and during retries.

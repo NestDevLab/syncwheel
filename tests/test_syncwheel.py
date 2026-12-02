@@ -3026,6 +3026,103 @@ with module.governed_worktree_registry_lock(Path(repo_path)):
         self.assertTrue(path.is_dir())
         self.assertEqual(self.git('rev-parse', lane['branch']), tip)
 
+    @unittest.skipUnless(Path('/proc/self/fdinfo').is_dir(), 'requires observable descriptor mount identities')
+    def test_existing_private_branch_gitlink_probe_rejects_symlink_and_mount(self):
+        import syncwheel_worktrees
+
+        actual = self.repo / 'actual'
+        actual.mkdir()
+        (self.repo / 'symlink').symlink_to(actual, target_is_directory=True)
+        syncwheel_worktrees.prove_empty_gitlink(self.repo, 'missing')
+        syncwheel_worktrees.prove_empty_gitlink(self.repo, 'actual')
+        with self.assertRaises(OSError):
+            syncwheel_worktrees.prove_empty_gitlink(self.repo, 'symlink')
+        with mock.patch.object(syncwheel_worktrees, 'descriptor_mount_id', side_effect=(1, 2)):
+            with self.assertRaisesRegex(ValueError, 'mount boundary'):
+                syncwheel_worktrees.prove_empty_gitlink(self.repo, 'actual')
+
+    @unittest.skipUnless(Path('/proc/self/fdinfo').is_dir(), 'requires observable descriptor mount identities')
+    def test_release_existing_private_branch_keeps_uninitialized_gitlink_payload(self):
+        for suffix, name in [('plain', 'deps/external'), ('cr-path', 'deps/a\r-b')]:
+            with self.subTest(name=name):
+                self.exercise_uninitialized_gitlink_payload(suffix, name)
+
+    def exercise_uninitialized_gitlink_payload(self, suffix, name):
+        module = self.load_syncwheel_module()
+        lane = json.loads(self.run_cli('worktree', 'open', 'private-submodule-' + suffix, '--json').stdout)['lane']
+        path = Path(lane['path'])
+        old_tip = self.git('rev-parse', lane['branch'])
+        (path / '.gitmodules').write_text(
+            f'[submodule "external"]\n	path = "{name}"\n	url = ../external.git\n'
+        )
+        self.git('-C', str(path), 'add', '.gitmodules')
+        self.git('-C', str(path), 'update-index', '--add', '--cacheinfo', f'160000,{old_tip},{name}')
+        self.git('-C', str(path), 'commit', '-qm', 'Declare uninitialized submodule')
+        tip = self.git('rev-parse', lane['branch'])
+        directory = path / name
+        directory.mkdir(parents=True)
+        hidden = directory / 'local-only.txt'
+        hidden.write_text('only on this machine')
+        status = module.git_bytes(path, 'submodule', 'status')
+        self.assertTrue(status.startswith(b'-'))
+        self.assertIn(os.fsencode(name), status)
+        self.assertEqual(self.git('-C', str(path), 'status', '--porcelain', '--untracked-files=all'), '')
+        self.assertEqual(self.git('-C', str(path), 'ls-files', '--others'), '')
+        proof = {
+            'branch': 'published/review', 'ref': 'refs/heads/published/review',
+            'repository': 'owner/private', 'repository_id': 42, 'remote': 'origin', 'tip': tip,
+        }
+        args = SimpleNamespace(
+            repo=str(self.repo), manifest=None, personal=None, lane=lane['id'], reason='done',
+            existing_private_branch=proof['branch'], apply=True, json=True,
+        )
+        with mock.patch.object(module, 'observe_governed_private_branch', return_value=proof):
+            raw_git = module.git_bytes
+
+            def fail_tree_read(repo, *git_args, **kwargs):
+                if 'ls-tree' in git_args:
+                    raise module.SyncwheelError('injected read failure')
+                return raw_git(repo, *git_args, **kwargs)
+
+            with mock.patch.object(module, 'git_bytes', side_effect=fail_tree_read):
+                with self.assertRaisesRegex(module.SyncwheelError, 'could not read anchored submodule paths'):
+                    module.command_worktree_release(args)
+            self.assertEqual(hidden.read_text(), 'only on this machine')
+            with self.assertRaisesRegex(module.SyncwheelError, 'unsafe submodule path'):
+                module.command_worktree_release(args)
+            self.assertEqual(hidden.read_text(), 'only on this machine')
+            self.assertEqual(self.git('rev-parse', lane['branch']), tip)
+
+            hidden.unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                module.command_worktree_release(args)
+            self.assertFalse(path.exists())
+
+    def test_release_existing_private_branch_compares_original_tree_with_replace_refs(self):
+        module = self.load_syncwheel_module()
+        lane = json.loads(self.run_cli('worktree', 'open', 'private-replaced-tree', '--json').stdout)['lane']
+        path = Path(lane['path'])
+        tip = self.git('rev-parse', lane['branch'])
+        (path / 'alpha.txt').write_text('working bytes hidden by local replacement')
+        self.git('-C', str(path), 'add', 'alpha.txt')
+        self.git('-C', str(path), 'commit', '-qm', 'Build a replacement with different bytes')
+        replacement = self.git('rev-parse', lane['branch'])
+        self.git('update-ref', 'refs/heads/' + lane['branch'], tip, replacement)
+        self.git('replace', tip, replacement)
+        self.assertEqual(self.git('-C', str(path), 'status', '--porcelain'), '')
+        proof = {
+            'branch': 'published/review', 'ref': 'refs/heads/published/review',
+            'repository': 'owner/private', 'repository_id': 42, 'remote': 'origin', 'tip': tip,
+        }
+        with mock.patch.object(module, 'observe_governed_private_branch', return_value=proof):
+            with self.assertRaisesRegex(module.SyncwheelError, 'dirty'):
+                module.command_worktree_release(SimpleNamespace(
+                    repo=str(self.repo), manifest=None, personal=None, lane=lane['id'], reason='done',
+                    existing_private_branch=proof['branch'], apply=True, json=True,
+                ))
+        self.assertEqual(self.git('rev-parse', lane['branch']), tip)
+        self.assertEqual((path / 'alpha.txt').read_text(), 'working bytes hidden by local replacement')
+
     def test_release_existing_private_branch_supersedes_failed_archive_intent(self):
         self.git('remote', 'add', 'fork', str(self.tmp / 'unreachable.git'))
         opened = json.loads(self.run_cli('worktree', 'open', 'replace-archive', '--json').stdout)['lane']

@@ -22243,6 +22243,9 @@ class _GovernedWorktreeRepository:
     def run(self, *args, **kwargs):
         return run(*args, **kwargs)
 
+    def output_bytes(self, repo_root, *args, ok_codes=(0,)):
+        return git_bytes(repo_root, *args, ok_codes=ok_codes)
+
     def git_common_dir(self, *args, **kwargs):
         return git_common_dir(*args, **kwargs)
 

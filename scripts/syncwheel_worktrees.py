@@ -34,6 +34,38 @@ YELLOW = '\033[33m'
 
 RESET = '\033[0m'
 
+def descriptor_mount_id(fd):
+    # st_dev cannot distinguish a bind mount of the same filesystem.
+    info = Path(f'/proc/self/fdinfo/{fd}').read_text(encoding='ascii')
+    for line in info.splitlines():
+        if line.startswith('mnt_id:'):
+            return int(line.split(':', 1)[1])
+    raise ValueError('mount identity is unavailable')
+
+
+def prove_empty_gitlink(root, name):
+    parts = name.split('/')
+    if any(not part or part in {'.', '..'} or part.casefold() == '.git' for part in parts):
+        raise ValueError('invalid gitlink path')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        mount = descriptor_mount_id(fd)
+        for part in parts:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                return
+            os.close(fd)
+            fd = child
+            if descriptor_mount_id(fd) != mount:
+                raise ValueError('gitlink crosses a mount boundary')
+        if os.listdir(fd):
+            raise ValueError('gitlink directory contains local files')
+    finally:
+        os.close(fd)
+
+
 GOVERNED_WORKTREE_REGISTRY_VERSION = 1
 
 GOVERNED_WORKTREE_LOCK_TIMEOUT_SECONDS = 5
@@ -265,6 +297,7 @@ class WorktreeRepository(Protocol):
 
     def git(self, repo_root, *args, check=True, input_text=None, env=None): ...
     def run(self, cmd, cwd=None, check=True, input_text=None, env=None, authorize=True): ...
+    def output_bytes(self, repo_root, *args, ok_codes=(0,)): ...
     def git_common_dir(self, repo_root): ...
     def get_worktrees(self, repo_root): ...
     def find_worktree_record_for_branch(self, repo_root, branch): ...
@@ -979,15 +1012,27 @@ class GovernedWorktrees:
             }
         if not path.exists():
             return None
-        untracked_args = ['git', '-C', str(path), 'ls-files', '--others', '-z']
-        if not include_ignored:
-            untracked_args.append('--exclude-standard')
-        untracked = self.repository.run(untracked_args, check=False)
-        if untracked.returncode != 0:
-            return {
-                'code': 'unavailable',
-                'remedy': 'restore the worktree before retrying cleanup',
-            }
+        read_only = {'GIT_OPTIONAL_LOCKS': '0'}
+        if include_ignored:
+            read_only['GIT_NO_REPLACE_OBJECTS'] = '1'
+        if include_ignored:
+            try:
+                untracked = self.repository.output_bytes(
+                    path, '--no-replace-objects', 'ls-files', '--others', '-z',
+                )
+            except (OSError, SyncwheelError):
+                return {'code': 'unavailable', 'remedy': 'could not read local worktree files'}
+        else:
+            untracked_result = self.repository.run(
+                ['git', '-C', str(path), 'ls-files', '--others', '--exclude-standard', '-z'],
+                check=False, env=read_only,
+            )
+            if untracked_result.returncode:
+                return {
+                    'code': 'unavailable',
+                    'remedy': 'restore the worktree before retrying cleanup',
+                }
+            untracked = untracked_result.stdout
         if include_ignored:
             admin = self.governed_worktree_admin_dir_for_path(path)
             if admin is None:
@@ -1008,18 +1053,40 @@ class GovernedWorktrees:
                     'code': 'git_filters_unverified',
                     'remedy': 'preserve worktree bytes separately when custom Git filters are configured',
                 }
-            submodules = self.repository.run(
-                ['git', '-C', str(path), 'submodule', 'status', '--recursive'],
-                check=False, env={'GIT_OPTIONAL_LOCKS': '0'},
-            )
-            if submodules.returncode or any(not line.startswith('-') for line in submodules.stdout.splitlines()):
+            try:
+                submodules = self.repository.output_bytes(
+                    path, '--no-replace-objects', 'submodule', 'status', '--recursive',
+                )
+                linked = self.repository.output_bytes(
+                    path, '--no-replace-objects', 'ls-tree', '-r', '-z', anchored_tip,
+                )
+            except (OSError, SyncwheelError):
+                return {'code': 'unavailable', 'remedy': 'could not read anchored submodule paths'}
+            if submodules and not submodules.endswith(b'\n'):
+                return {'code': 'unavailable', 'remedy': 'could not read anchored submodule status'}
+            if any(line and not line.startswith(b'-') for line in submodules.split(b'\n')):
                 return {
                     'code': 'submodule_recovery_required',
                     'remedy': 'preserve initialized submodules separately before retiring this worktree',
                 }
+            if linked and not linked.endswith(b'\0'):
+                return {'code': 'unavailable', 'remedy': 'could not enumerate anchored submodule paths'}
+            for entry in linked.split(b'\0')[:-1]:
+                if not entry.startswith(b'160000 '):
+                    continue
+                _, separator, raw_name = entry.partition(b'\t')
+                if not separator:
+                    return {'code': 'unavailable', 'remedy': 'could not read an anchored submodule path'}
+                name = os.fsdecode(raw_name)
+                try:
+                    prove_empty_gitlink(path, name)
+                except (AttributeError, OSError, ValueError):
+                    return {
+                        'code': 'submodule_recovery_required',
+                        'remedy': f'preserve local data or resolve the unsafe submodule path {name!r} before release',
+                    }
         git_prefix = ['git', '-C', str(path)]
         diff = ['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
-        read_only = {'GIT_OPTIONAL_LOCKS': '0'}
         staged = self.repository.run(
             [*git_prefix, *diff, '--cached', anchored_tip, '--'], check=False, env=read_only,
         )
@@ -1048,7 +1115,7 @@ class GovernedWorktrees:
             tracked = self.repository.run(
                 [*git_prefix, *diff, anchored_tip, '--'], check=False, env=read_only,
             )
-        if untracked.stdout or staged.returncode != 0 or tracked.returncode != 0:
+        if untracked or staged.returncode != 0 or tracked.returncode != 0:
             return {
                 'code': 'dirty',
                 'remedy': 'the worktree became dirty before removal; retain or commit its changes, then retry release',
