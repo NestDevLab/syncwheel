@@ -386,6 +386,14 @@ checks, registry CAS and guarded `stack add --at-source` checks remain enforced.
 - preview `worktree release <lane> --reason <why>` before using `--apply` for a
   dead or abandoned lane; apply records the reason in the ledger and refuses an
   existing dirty worktree with its recovery remedy
+- add `--existing-private-branch <branch>` when the canonical private GitHub
+  remote already holds the exact lane tip on that branch. Syncwheel verifies
+  repository privacy and the exact branch tip, records custody in the cleanup
+  receipt and keeps the local recovery anchor. This route makes no remote
+  write. A pending retry retains the same branch and checks it again before
+  local retirement. Ignored files and initialized submodules require separate
+  preservation before this operation. An already failed hidden archive may
+  switch to this route while the original local branch holds the anchored tip
 - for `captured_pending_cleanup`, first leave the lane directory, then preview the
   named `worktree release <lane> --reason "complete captured lane cleanup"` with
   the same `--manifest` or `--personal` selector; add `--apply` only after review.

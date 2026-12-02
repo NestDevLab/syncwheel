@@ -7291,12 +7291,70 @@ def remote_ref_tip(repo_root, remote, ref):
     return True, None
 
 
+def observe_governed_private_branch(repo_root, manifest, branch, tip):
+    shared = read_primary_authority_manifest(primary_authority_manifest_path(repo_root))
+    defaults = ((shared or manifest) or {}).get('defaults') or {}
+    remote = defaults.get('canonical_remote', 'origin')
+    ref = f'refs/heads/{branch}'
+    if (not branch or branch.startswith(('refs/', '-'))
+            or git(repo_root, 'check-ref-format', ref, check=False).returncode):
+        raise SyncwheelError('existing private branch custody requires an unqualified branch name')
+    urls = git(repo_root, 'remote', 'get-url', '--all', remote, check=False)
+    effective = urls.stdout.splitlines() if urls.returncode == 0 else []
+    repository = _acceptance.repository_from_remote(effective[0]) if len(effective) == 1 else None
+    if not repository:
+        raise SyncwheelError('could not verify the canonical remote as an unambiguous GitHub repository')
+    try:
+        result = subprocess.run(
+            ['gh', 'api', '--hostname', 'github.com', f'repos/{repository}'],
+            cwd=repo_root, capture_output=True, text=True, timeout=20, check=False,
+        )
+        info = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise SyncwheelError('could not verify canonical GitHub repository privacy') from exc
+    if (not isinstance(info, dict) or info.get('private') is not True
+            or info.get('visibility') != 'private'
+            or str(info.get('full_name', '')).casefold() != repository.casefold()
+            or type(info.get('id')) is not int or info['id'] <= 0):
+        raise SyncwheelError('the canonical GitHub repository is not verified private')
+    readable, observed_tip = remote_ref_tip(repo_root, remote, ref)
+    if not readable:
+        raise SyncwheelError('could not read the existing branch on the canonical private remote')
+    if not tip or observed_tip != tip:
+        raise SyncwheelError('the existing private branch does not match the exact lane tip')
+    final_urls = git(repo_root, 'remote', 'get-url', '--all', remote, check=False)
+    if final_urls.returncode or final_urls.stdout.splitlines() != effective:
+        raise SyncwheelError('the canonical remote changed while verifying custody')
+    return {
+        'remote': remote, 'repository': repository.casefold(), 'repository_id': info['id'],
+        'branch': branch, 'ref': ref, 'tip': tip,
+    }
+
+
 def archive_governed_worktree_tip(repo_root, manifest, lane, tip):
     """Push a lane's tip to a hidden ref on the remote before its folder goes.
 
     Returns None when the tip is on the remote (or there is no remote to push
     to), or a failure detail; on failure the caller keeps the lane.
     """
+    custody = lane.get('existing_private_custody')
+    if custody is not None:
+        try:
+            if not isinstance(custody, dict) or not isinstance(custody.get('branch'), str):
+                raise SyncwheelError('invalid recorded private branch custody')
+            if observe_governed_private_branch(repo_root, manifest, custody['branch'], tip) != custody:
+                raise SyncwheelError('existing private branch custody differs from the recorded proof')
+        except SyncwheelError as exc:
+            return {
+                'code': 'archive_push_failed',
+                'remedy': f'{exc}; the lane was kept. Restore exact private branch custody and retry',
+            }
+        lane['archive_ref'] = custody['ref']
+        lane['archive_remote'] = custody['remote']
+        lane['archive_confirmed_tip'] = tip
+        lane.pop('archive_skipped', None)
+        return None
+
     remote, missing = governed_worktree_archive_remote(repo_root, manifest)
     if missing == 'no_remotes':
         # Nothing exists to push to: only the local recovery ref can keep the tip.
@@ -7487,9 +7545,12 @@ def reap_governed_worktree_lane(
     manifest_path=None,
     event_type='governed_worktree_reaped',
     event_reason='expired',
+    *,
+    existing_private_custody=None,
 ):
     return _governed_worktrees(repo_root).reap_governed_worktree_lane(
         manifest, lane, persist, manifest_path, event_type, event_reason,
+        existing_private_custody=existing_private_custody,
     )
 
 
@@ -12936,6 +12997,7 @@ def command_worktree_release(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
     lane_id = safe_ref_segment(args.lane)
+    existing_branch = getattr(args, 'existing_private_branch', None)
     reason = args.reason.strip() if isinstance(args.reason, str) else ''
     if not reason:
         raise SyncwheelError('worktree release requires a non-empty --reason')
@@ -12954,6 +13016,10 @@ def command_worktree_release(args):
             if terminal is None:
                 raise SyncwheelError(f'unknown governed worktree lane: {lane_id}')
             payload = terminal.get('payload') or {}
+            custody = payload.get('existing_private_custody')
+            if existing_branch is not None and (
+                    not isinstance(custody, dict) or custody.get('branch') != existing_branch):
+                raise SyncwheelError('the terminal receipt does not attest the requested private branch')
             terminal_type = terminal.get('type')
             terminal_reason = payload.get('reason')
             note = None
@@ -12976,6 +13042,8 @@ def command_worktree_release(args):
                 'recovery_ref': payload.get('recovery_ref'),
                 'generation_token': payload.get('generation_token'),
             }
+            if custody is not None:
+                terminal_lane['existing_private_custody'] = custody
             output = {
                 'lane': terminal_lane,
                 'reason': reason,
@@ -13061,6 +13129,23 @@ def command_worktree_release(args):
             raise SyncwheelError(
                 f"cannot release governed worktree lane {lane_id!r}: {status['code']}; {status['remedy']}"
             )
+        recorded_custody = lane.get('existing_private_custody')
+        custody = None
+        if existing_branch is not None or recorded_custody is not None:
+            if recorded_custody is not None and (
+                    not isinstance(recorded_custody, dict) or not isinstance(recorded_custody.get('branch'), str)
+                    or (existing_branch is not None and recorded_custody['branch'] != existing_branch)):
+                raise SyncwheelError('retry with the originally selected private branch')
+            if existing_branch is None:
+                existing_branch = recorded_custody['branch']
+            if recorded_custody is None and lane['state'] != 'active' and (
+                    lane.get('pending_reason') != 'archive_push_failed'
+                    or ref_tip(repo_root, lane['branch']) != lane.get('cleanup_tip')):
+                raise SyncwheelError('cannot select private branch custody after local cleanup has started')
+            tip = governed_worktree_cleanup_tip(repo_root, lane)
+            custody = observe_governed_private_branch(repo_root, manifest, existing_branch, tip)
+            if recorded_custody is not None and custody != recorded_custody:
+                raise SyncwheelError('existing private branch custody differs from the recorded proof')
         if not args.apply:
             output = {
                 'lane': lane,
@@ -13068,6 +13153,8 @@ def command_worktree_release(args):
                 'registry_path': str(registry_path),
                 'applied': False,
             }
+            if custody is not None:
+                output['existing_private_custody'] = custody
             if args.json:
                 print(json.dumps(output, indent=2, sort_keys=True))
             else:
@@ -13087,6 +13174,7 @@ def command_worktree_release(args):
             event_reason=(
                 (pending_event_reason or 'expired') if completing_pending_reap else reason
             ),
+            existing_private_custody=custody,
         )
         if not released:
             raise SyncwheelError(
