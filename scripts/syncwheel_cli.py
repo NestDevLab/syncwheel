@@ -1239,6 +1239,16 @@ def build_parser(commands, version):
     )
     int_rebuild_p.set_defaults(func=commands['command_int_rebuild'])
 
+    int_release_p = int_sub.add_parser('release-desk', parents=[common],
+                                       help='retire a completed detached replay desk')
+    int_release_p.add_argument('--worktree', required=True)
+    int_release_p.add_argument('--existing-private-branch', required=True)
+    int_release_p.add_argument('--reason', required=True)
+    int_release_p.add_argument('--plan-digest')
+    int_release_p.add_argument('--confirm-writers-stopped', action='store_true')
+    int_release_p.add_argument('--apply', action='store_true')
+    int_release_p.set_defaults(func=commands['command_int_release_desk'])
+
     int_push_p = int_sub.add_parser('push', parents=[common])
     add_push_args(int_push_p)
     int_push_p.add_argument(
@@ -1322,7 +1332,7 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_worktree_unlock'],
     ), mutates='always')
     register((commands['command_worktree_open'],), mutates='always', remedy=True)
-    register((commands['command_stack_release_desk'],), mutates='apply')
+    register((commands['command_stack_release_desk'], commands['command_int_release_desk']), mutates='apply')
     register((commands['command_stack_set'],), mutates='stack-set', manifest_mutates='stack-set')
     register((commands['command_stack_close'], commands['command_stack_sync']), mutates='always',
              manifest_mutates='always', primary_scope='metadata')
