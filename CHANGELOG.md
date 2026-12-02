@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.17 - 2026-12-02
+
+- Allow explicit retirement of a clean legacy replay desk with exact private branch custody. Verify empty submodules and preserve the original worktree administration before removal.
+
 ## 0.53.16 - 2026-12-02
 
 - Allow explicit retirement of a clean registered replay desk after a storage device identity change, with exact private branch custody and an unchanged Git registration.
