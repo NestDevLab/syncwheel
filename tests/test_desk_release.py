@@ -139,6 +139,149 @@ class DeskReleaseTest(unittest.TestCase):
     def integration_apply_args(self, plan):
         return ('--confirm-writers-stopped', '--plan-digest', plan['planDigest'], '--apply')
 
+    def register_renumbered_desk(self):
+        tip = self.rebuild_desk()
+        # The closed desk fixture represents a replay whose merge marker is already cleared.
+        (self.index_path(self.desk).parent / 'AUTO_MERGE').unlink(missing_ok=True)
+        registry_path = self.module.governed_worktree_registry_path(self.repo)
+        registry = json.loads(registry_path.read_bytes())
+        records = registry['desks']
+        self.assertEqual(len(records), 1)
+        device = records[0]['identity'][0]
+        self.assertEqual(records[0]['checkoutIdentity'][0], device)
+        for key in ('identity', 'checkoutIdentity'):
+            records[0][key][0] = device + 1
+        registry_path.write_text(json.dumps(registry))
+        manifest = json.loads(self.manifest.read_bytes())
+        manifest['stacks'] = [row for row in manifest['stacks'] if row['id'] != self.stack]
+        manifest['integration']['stacks'].remove(self.stack)
+        self.manifest.write_text(json.dumps(manifest))
+        self.private_options = ('--existing-private-branch', 'recovery/registered-desk',
+                                '--attest-device', f'{device + 1}:{device}')
+        self.private_custody = dict(branch='recovery/registered-desk', tip=tip)
+        self.raw_index = self.index_path(self.desk).read_bytes()
+        return tip
+
+    def release_registered(self, *args, status=0, options=None):
+        argv = ['syncwheel', *self.release_args(*(options or self.private_options)), *args]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.chdir(self.repo), mock.patch.object(sys, 'argv', argv), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.module.main(), status, stdout.getvalue() + stderr.getvalue())
+        return json.loads(stdout.getvalue()) if status == 0 else stderr.getvalue()
+
+    def test_registered_release_reattests_device_for_closed_stack(self):
+        tip = self.register_renumbered_desk()
+        neighbor = self.desk.with_name('neighbor')
+        self.git('worktree', 'add', '-b', 'pr/neighbor', neighbor)
+        lifecycle = self.module._desk_lifecycle(self.repo)
+        lifecycle.register_created(self.manifest, {'id': 'neighbor', 'branch': 'pr/neighbor'}, neighbor)
+        neighbor_record = next(row for row in lifecycle.desks() if row['stack'] == 'neighbor')
+        before = self.snapshot()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody) as observe:
+            plan = self.release_registered()
+            self.assertEqual(self.snapshot(), before)
+            apply = self.integration_apply_args(plan)
+            result = self.release_registered(*apply)
+            self.assertEqual(result['status'], 'released')
+            self.assertEqual(self.release_registered(*apply), result)
+            self.assertGreaterEqual(observe.call_count, 4)
+            self.assertTrue(all(call.kwargs == {'via_forge': True} for call in observe.call_args_list))
+        self.verify_removed(tip)
+        self.assertEqual(self.manifest.read_bytes(), before['manifest'][2])
+        self.assertEqual(lifecycle.desks(), [neighbor_record])
+        self.assertTrue(neighbor.is_dir())
+        self.assertEqual(self.git('rev-parse', result['recoveryRefs']['tip']).decode().strip(), tip)
+        capsule = json.loads(self.git('cat-file', 'blob', result['recoveryRefs']['admin']))
+        self.assertEqual(base64.b64decode(capsule['index']), self.raw_index)
+
+    def test_registered_release_refuses_bad_device_and_staged_or_interrupted_state(self):
+        self.register_renumbered_desk()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            old, new = map(int, self.private_options[-1].split(':'))
+            wrong = self.private_options[:-1] + (f'{old + 1}:{new}',)
+            self.assertIn('device or inode', self.release_registered(status=2, options=wrong))
+            marker = self.index_path(self.desk).parent / 'CHERRY_PICK_HEAD'
+            marker.write_text(self.private_custody['tip'] + '\n')
+            self.assertIn('unfinished or unknown Git administration', self.release_registered(status=2))
+            marker.unlink()
+            file = self.desk / 'beta.txt'
+            original = file.read_bytes()
+            file.write_bytes(original + b'new staged content\n')
+            self.desk_git('add', 'beta.txt')
+            file.write_bytes(original)
+            self.assertIn('local data', self.release_registered(status=2))
+        self.assertTrue(self.desk.is_dir())
+
+    def test_registered_release_retries_quarantine_after_custody_changed(self):
+        tip = self.register_renumbered_desk()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+        apply = self.integration_apply_args(plan)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               side_effect=[self.private_custody, {**self.private_custody, 'tip': 'changed'}]):
+            self.assertIn('custody changed', self.release_registered(*apply, status=2))
+        self.assertFalse(self.desk.exists())
+        self.assertEqual(len(self.module._desk_lifecycle(self.repo).desks()), 1)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            self.assertEqual(self.release_registered(*apply)['status'], 'released')
+        self.verify_removed(tip)
+
+    def test_registered_release_keeps_quarantine_when_registry_changes_during_custody_check(self):
+        self.register_renumbered_desk()
+        registry_path = self.module.governed_worktree_registry_path(self.repo)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+
+        def change_neighbor():
+            yield self.private_custody
+            registry = json.loads(registry_path.read_bytes())
+            registry['desks'].append({**registry['desks'][0], 'stack': 'neighbor',
+                                      'branch': 'pr/neighbor',
+                                      'path': str(self.desk.with_name('neighbor')),
+                                      'admin': str(self.index_path(self.repo).parent / 'worktrees/neighbor')})
+            registry_path.write_text(json.dumps(registry))
+            yield self.private_custody
+
+        apply = self.integration_apply_args(plan)
+        with mock.patch.object(self.module, 'observe_governed_private_branch', side_effect=change_neighbor()):
+            self.assertIn('registered desk changed', self.release_registered(*apply, status=2))
+        self.assertFalse(self.desk.exists())
+        self.assertEqual(len(self.module._desk_lifecycle(self.repo).desks()), 2)
+        self.assertEqual(len(list(self.desk.parent.glob('.syncwheel-registered-release-*'))), 1)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            self.assertEqual(self.release_registered(*apply)['status'], 'released')
+        self.assertEqual([row['stack'] for row in self.module._desk_lifecycle(self.repo).desks()], ['neighbor'])
+
+    def test_registered_release_keeps_quarantine_when_same_tree_branch_advances(self):
+        tip = self.register_renumbered_desk()
+        tree = self.git('rev-parse', f'{tip}^{{tree}}').decode().strip()
+        advanced = self.git('commit-tree', tree, '-p', tip, '-m', 'Same tree new tip').decode().strip()
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               return_value=self.private_custody):
+            plan = self.release_registered()
+
+        def advance_during_last_custody_check():
+            yield self.private_custody
+            yield self.private_custody
+            self.git('update-ref', f'refs/heads/{self.branch}', advanced, tip)
+            yield self.private_custody
+
+        apply = self.integration_apply_args(plan)
+        with mock.patch.object(self.module, 'observe_governed_private_branch',
+                               side_effect=advance_during_last_custody_check()):
+            self.assertIn('source branch changed', self.release_registered(*apply, status=2))
+        self.assertFalse(self.desk.exists())
+        self.assertEqual(len(self.module._desk_lifecycle(self.repo).desks()), 1)
+        self.assertEqual(len(list(self.desk.parent.glob('.syncwheel-registered-release-*'))), 1)
+        self.assertEqual(self.git('rev-parse', self.branch).decode().strip(), advanced)
+
     def test_detached_release_preserves_exact_receipt_index_and_reflog(self):
         receipt, tip = self.build_integration_desk()
         raw_receipt = receipt.read_bytes()
