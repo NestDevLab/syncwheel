@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.12 - 2026-12-02
+
+- Release a clean governed worktree using an existing branch at the exact lane tip on the canonical private GitHub remote. Verify custody and local worktree state before removal and during retries.
+
 ## 0.53.10 - 2026-12-01
 
 - Let GitHub govern PR base alignment by default and retain explicit and strict alignment checks.
