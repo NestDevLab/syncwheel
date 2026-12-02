@@ -94,7 +94,7 @@ class MergePolicyCliTest(unittest.TestCase):
             env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'])
             command = [sys.executable, str(CLI), 'stack', 'merge-pr', 'feature', '--json']
             for decision, bypasses, status, path in [('REVIEW_REQUIRED', [], 'blocked', 'normal'),
-                    ('REVIEW_REQUIRED', ['required_reviews'], 'ready', 'admin-review-bypass'),
+                    ('REVIEW_REQUIRED', ['required_reviews'], 'blocked', 'normal'),
                     ('APPROVED', [], 'ready', 'normal')]:
                 policy['allowed_bypasses'] = bypasses
                 (control / 'profile.local.json').write_text(json.dumps({'github_pr_merge': policy}))
@@ -105,7 +105,11 @@ class MergePolicyCliTest(unittest.TestCase):
                 plan = json.loads(result.stdout)
                 self.assertEqual(plan['status'], status, plan)
                 self.assertEqual(plan['path'], path, plan)
-                if not bypasses and decision == 'REVIEW_REQUIRED':
+                self.assertNotIn('--admin', plan['command'])
+                self.assertEqual(plan['sharedMergePolicy']['allowedBypasses'], [])
+                if bypasses:
+                    self.assertIn('merge_bypass_not_authorized_by_repository', [b['code'] for b in plan['blockers']])
+                if decision == 'REVIEW_REQUIRED':
                     self.assertIn('required_reviews_not_authorized', [b['code'] for b in plan['blockers']])
             observation['pr']['review']['decision'] = 'REVIEW_REQUIRED'
             observation['pr']['mergeStateStatus'] = 'BLOCKED'
