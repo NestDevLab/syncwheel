@@ -152,7 +152,7 @@ class GithubPrMergeTest(unittest.TestCase):
                 'path': '.syncwheel/acceptance-policy.json', 'state': 'absent',
                 'blob_sha': None, 'content': None}
 
-    def observation(self, *, state='OPEN', decision='REVIEW_REQUIRED', checks=None, head=None):
+    def observation(self, *, state='OPEN', decision='APPROVED', checks=None, head=None):
         return {
             'schemaVersion': 1,
             'repository': 'NestDevLab/agent-core-toolkit-public',
@@ -303,7 +303,7 @@ class GithubPrMergeTest(unittest.TestCase):
         profile['github_pr_merge'] = self.policy()
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps(profile) + '\n')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='REVIEW_REQUIRED')):
             first = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
@@ -327,7 +327,7 @@ class GithubPrMergeTest(unittest.TestCase):
         # A conflicting worktree copy has no effect on the shared policy.
         (self.repo / SYNCWHEEL.GITHUB_PR_MERGE_SHARED_POLICY_PATH).write_text('invalid local policy')
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='REVIEW_REQUIRED')):
             plan = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
@@ -351,7 +351,7 @@ class GithubPrMergeTest(unittest.TestCase):
         self.manifest['stacks'][0]['commits'].append(self.head)
         (self.repo / '.syncwheel' / 'profile.local.json').write_text(json.dumps({'github_pr_merge': self.policy()}))
         with mock.patch.object(SYNCWHEEL, 'validate_manifest', return_value={'errors': []}), \
-             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation()):
+             mock.patch.object(SYNCWHEEL, 'github_adapter_request', return_value=self.observation(decision='REVIEW_REQUIRED')):
             plan = SYNCWHEEL.build_github_pr_merge_plan(
                 self.repo, self.manifest, self.manifest_path, 'feature', self.args()
             )
