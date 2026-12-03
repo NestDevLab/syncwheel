@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.18 - 2026-12-03
+
+- Keep unrelated local-only stack proposals out of coordinated draft creation, promotion, and single-stack push. Preserve their local declarations and source refs.
+
 ## 0.53.17 - 2026-12-02
 
 - Allow explicit retirement of a clean legacy replay desk with exact private branch custody. Verify empty submodules and preserve the original worktree administration before removal.

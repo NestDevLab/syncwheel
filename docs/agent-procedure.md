@@ -181,6 +181,11 @@ AI:
 
 ## Publish draft updates before promotion
 
+Once the coordination state exists, draft creation, promotion and `stack push`
+leave unrelated local-only stack proposals out of the published snapshot. Their
+local declarations, membership and source refs are retained. Publish a
+local-only dependency first if a stack or channel in the publication needs it.
+
 After adding commits and rebuilding integration, run `syncwheel publish` before
 `syncwheel stack promote <stack>`. Active-active promotion proves a branch/state
 transition against published coordination metadata; unpublished draft changes
