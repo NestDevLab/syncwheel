@@ -5393,25 +5393,28 @@ with module.coordination_publication_lock(Path(repo_path)):
             '',
         )
 
-    def test_unpublished_addition_errors_name_real_compose_remedy(self):
+    def test_stack_push_publishes_only_the_selected_legacy_draft(self):
         origin = self.create_remote('compose-remedy')
         repo = self.clone(origin, 'compose-remedy')
         self.init_coordinated(repo)
         self.run_cli(repo, 'int', 'push')
-        known_tip, known_state = self.remote_state(origin)
         first_sha = self.commit_on_branch(repo, 'scratch/first', 'first.txt')
         second_sha = self.commit_on_branch(repo, 'scratch/second', 'second.txt')
         self.add_legacy_unpublished_draft(repo, 'first', first_sha)
-        self.add_legacy_unpublished_draft(repo, 'second', second_sha)
+        second = self.add_legacy_unpublished_draft(repo, 'second', second_sha)
+        original_local_tip = self.git(repo, 'rev-parse', second['branch']).stdout
 
-        failure = self.run_cli(repo, 'stack', 'push', 'first', expected=2)
-        command = (
-            'syncwheel coordination compose --stack first '
-            f'--known-base-state {known_tip} '
-            f"--known-base-snapshot-digest {known_state['manifest_digest']}"
+        self.run_cli(repo, 'stack', 'push', 'first')
+
+        _, state = self.remote_state(origin)
+        self.assertEqual([stack['id'] for stack in state['manifest']['stacks']], ['first'])
+        self.assertEqual(
+            state['managed_refs']['refs/heads/syncwheel/draft/first'],
+            self.git(origin, 'rev-parse', 'syncwheel/draft/first').stdout.strip(),
         )
-        self.assertIn(command, failure.stderr)
-        self.assertIn('publish only first and keep the other local stacks', failure.stderr)
+        self.assertEqual(self.git(repo, 'rev-parse', second['branch']).stdout, original_local_tip)
+        manifest, _ = self.load_module().load_manifest(repo)
+        self.assertEqual(manifest['stacks'][1], second)
 
     def test_close_leaves_another_unpublished_addition_local(self):
         origin = self.create_remote('close-compose-remedy')
