@@ -63,6 +63,7 @@ from syncwheel_publication_intents import (
     PublicationIntents,
     EXPECTED_COORDINATION_STATE_UNSET,
     VERIFIED_STACK_PUBLICATION_RECOVERY,
+    stack_operation_publication_manifest,
 )
 from syncwheel_replay import (
     ReplayEngine,
@@ -1275,6 +1276,11 @@ class StackLifecycle:
             self.intents.fetch_coordination_claim(config['remote'], claim_ref, claim_tip)
             if claim_tip else None
         )
+        remote_stacks = stack_snapshot_map(state.get('manifest') or {})
+        local_snapshot = self.publication.coordination_manifest_snapshot(
+            stack_operation_publication_manifest(manifest, state, f"create:{stack['id']}"),
+            repo_root,
+        )
         publication_matches = (
             local_tip
             and state.get('managed_refs', {}).get(source_ref) == local_tip
@@ -1284,6 +1290,7 @@ class StackLifecycle:
             and claim.get('coordination_id') == config['id']
             and claim.get('source_ref') == source_ref
             and claim.get('closed') is not True
+            and remote_stacks.get(stack['id']) == stack_snapshot_map(local_snapshot)[stack['id']]
             and state.get('manifest_digest') == self.publication.coordination_manifest_digest(manifest, repo_root)
         )
         if publication_matches and (
@@ -1314,7 +1321,10 @@ class StackLifecycle:
         expected = self.state.read_remote_coordination_state(
             config, fetch=True, local_manifest_version=manifest['version']
         )
-        managed = managed_ref_names(manifest)
+        publication_manifest = stack_operation_publication_manifest(
+            manifest, expected.get('state'), f"create:{stack['id']}"
+        )
+        managed = managed_ref_names(publication_manifest)
         claim_ref = coordination_claim_ref(source_ref)
         observed = self.state.remote_ref_tips(
             config['remote'], [*managed, claim_ref]
@@ -1338,7 +1348,7 @@ class StackLifecycle:
                 'refusing to replace it'
             )
         self.publication.validate_coordination_publication_base(
-            manifest,
+            publication_manifest,
             config,
             expected,
             {source_ref: planned_tip},

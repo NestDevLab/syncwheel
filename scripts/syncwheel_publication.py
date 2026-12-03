@@ -1341,7 +1341,6 @@ class PublicationCoordinator:
                     manifest = recovered_source
         changed_refs = dict(changed_refs)
         stack_scope = _publication_policy.stack_publication_source_refs(manifest, scope) is not None
-        publication_manifest = publication_manifest or manifest
         integration_ref = f"refs/heads/{manifest['integration']['branch']}"
         if recovery_state.get('recovered') and not stack_scope:
             changed_refs[integration_ref] = self.repository.ref_tip(
@@ -1355,6 +1354,9 @@ class PublicationCoordinator:
         # plan was reviewed and trips the "managed refs changed" guard below.
         expected = self.states.read_remote_coordination_state(
             config, fetch=True, local_manifest_version=manifest['version']
+        )
+        publication_manifest = publication_manifest or _publication_policy.stack_operation_publication_manifest(
+            manifest, expected.get('state'), scope
         )
         integration_ref_published = (
             (expected.get('state') or {}).get('managed_refs') or {}
@@ -1504,7 +1506,7 @@ class PublicationCoordinator:
         if stack_scope and expected.get('state') is None:
             try:
                 self.states.coordination_state_control_manifest(
-                    {'manifest': self.coordination_manifest_snapshot(manifest, repo_root),
+                    {'manifest': self.coordination_manifest_snapshot(publication_manifest, repo_root),
                      'managed_refs': observed_refs},
                     config['remote'],
                 )

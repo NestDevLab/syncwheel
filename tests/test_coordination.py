@@ -4925,22 +4925,78 @@ with module.coordination_publication_lock(Path(repo_path)):
         _, state = self.remote_state(origin)
         self.assertIn('absorbed', [stack['id'] for stack in state['manifest']['stacks']])
 
-    def test_create_preflight_leaves_no_branch_and_names_an_executable_remedy(self):
+    def test_create_and_promote_preserve_three_local_only_stacks(self):
         origin = self.create_remote('draft-preflight')
         repo = self.clone(origin, 'draft-preflight')
         self.init_coordinated(repo)
         self.run_cli(repo, 'int', 'push')
-        old_commit = self.commit_on_branch(repo, 'scratch/old', 'old.txt')
-        self.add_legacy_unpublished_draft(repo, 'old', old_commit)
+        published_commit = self.commit_on_branch(repo, 'scratch/shared', 'shared.txt')
+        self.run_cli(repo, 'stack', 'create', 'shared', published_commit, '--draft')
+        self.run_cli(repo, 'stack', 'promote', 'shared')
+        _, before_state = self.remote_state(origin)
+        local_stacks = {}
+        local_tips = {}
+        module = self.load_module()
+        for stack_id in ('first', 'second', 'third'):
+            commit = self.commit_on_branch(repo, f'scratch/{stack_id}', f'{stack_id}.txt')
+            self.add_legacy_unpublished_draft(repo, stack_id, commit)
+            manifest, manifest_path = module.load_manifest(repo)
+            stack = module.require_stack(manifest, stack_id)
+            self.git(repo, 'branch', '-m', stack['branch'], f'pr/{stack_id}')
+            stack['branch'] = f'pr/{stack_id}'
+            stack['state'] = 'published'
+            stack['publication'] = {'enabled': True}
+            local_stacks[stack_id] = stack
+            local_tips[stack['branch']] = module.ref_tip(repo, stack['branch'])
+            manifest['integration']['stacks'].append(stack_id)
+            module.save_manifest(manifest_path, manifest)
         new_commit = self.commit_on_branch(repo, 'scratch/new', 'new.txt')
+        self.run_cli(repo, 'stack', 'create', 'new', new_commit, '--draft', '--include-in-integration')
+        self.run_cli(repo, 'stack', 'promote', 'new')
+        self.run_cli(repo, 'stack', 'push', 'new')
 
-        failure = self.run_cli(repo, 'stack', 'create', 'new', new_commit, '--draft', expected=2)
+        manifest, _ = module.load_manifest(repo)
+        for stack_id, stack in local_stacks.items():
+            self.assertEqual(module.require_stack(manifest, stack_id), stack)
+            self.assertEqual(module.ref_tip(repo, stack['branch']), local_tips[stack['branch']])
+            self.assertIn(stack_id, manifest['integration']['stacks'])
+            for ref in (f"refs/heads/{stack['branch']}", module.coordination_claim_ref(f"refs/heads/{stack['branch']}")):
+                self.git(origin, 'rev-parse', '--verify', '--quiet', ref, expected=1)
+        _, after_state = self.remote_state(origin)
+        self.assertEqual([stack['id'] for stack in after_state['manifest']['stacks']], ['shared', 'new'])
+        self.assertEqual(after_state['manifest']['integration']['stacks'], ['new'])
+        for field in ('managed_refs', 'claims'):
+            for ref, sha in before_state[field].items():
+                self.assertEqual(after_state[field][ref], sha)
+        branch = self.git(origin, 'rev-parse', 'refs/heads/pr/new').stdout.strip()
+        self.assertEqual(after_state['managed_refs']['refs/heads/pr/new'], branch)
+        self.assertEqual(self.git(origin, 'diff', '--name-only', 'main', branch).stdout.strip(), 'new.txt')
 
-        self.assertIn('syncwheel stack close old --force', failure.stderr)
-        self.assertNotIn('coordination compose --stack new', failure.stderr)
-        self.git(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/syncwheel/draft/new', expected=1)
-        manifest = json.loads((repo / '.syncwheel' / 'manifest.json').read_text())
-        self.assertEqual([stack['id'] for stack in manifest['stacks']], ['old'])
+    def test_create_refuses_to_omit_a_required_local_stack(self):
+        origin = self.create_remote('draft-local-dependency')
+        repo = self.clone(origin, 'draft-local-dependency')
+        self.init_coordinated(repo)
+        manifest_path = repo / '.syncwheel' / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['version'] = 3
+        manifest.setdefault('channels', [])
+        manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+        self.run_cli(repo, 'int', 'push')
+        required = self.commit_on_branch(repo, 'scratch/required', 'required.txt')
+        self.add_legacy_unpublished_draft(repo, 'required', required)
+        candidate = self.commit_on_branch(repo, 'scratch/candidate', 'candidate.txt')
+        before_tip, _ = self.remote_state(origin)
+        before_manifest = manifest_path.read_bytes()
+
+        failure = self.run_cli(
+            repo, 'stack', 'create', 'candidate', candidate,
+            '--draft', '--depends-on', 'required', expected=2,
+        )
+
+        self.assertIn('stack publication requires local-only stack(s): required', failure.stderr)
+        self.assertEqual(self.remote_state(origin)[0], before_tip)
+        self.assertEqual(manifest_path.read_bytes(), before_manifest)
+        self.git(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/syncwheel/draft/candidate', expected=1)
 
     def test_create_capability_probe_fails_before_branch_materialization(self):
         origin = self.create_remote('draft-capability-preflight')
@@ -5268,6 +5324,8 @@ with module.coordination_publication_lock(Path(repo_path)):
         repo = self.clone(origin, 'draft-recovery-before-probe')
         self.init_coordinated(repo)
         self.run_cli(repo, 'int', 'push')
+        local = self.commit_on_branch(repo, 'scratch/local-only', 'local-only.txt')
+        self.add_legacy_unpublished_draft(repo, 'local-only', local)
         source = self.commit_on_branch(repo, 'scratch/recovery-before-probe', 'recovery-before-probe.txt')
         module = self.load_module()
         args = self.draft_create_args(repo, 'recovery-before-probe', source)
@@ -5281,6 +5339,8 @@ with module.coordination_publication_lock(Path(repo_path)):
         ) as probe:
             module.command_stack_create(args)
         probe.assert_not_called()
+        manifest, _ = module.load_manifest(repo)
+        self.assertEqual(module.require_stack(manifest, 'local-only')['commits'], [local])
 
     def test_draft_materialization_failure_rolls_back_branch_and_worktree_for_retry(self):
         origin = self.create_remote('draft-materialization-rollback')

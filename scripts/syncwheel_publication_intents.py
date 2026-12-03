@@ -141,6 +141,41 @@ def require_stack_publication_refs(manifest, scope, changed_refs):
         )
 
 
+def stack_operation_publication_manifest(manifest, state, scope):
+    """Keep local-only proposals out of a single-stack publication."""
+    action, _, stack_id = str(scope).partition(':')
+    if action not in {'create', 'promote', 'stack'} or not stack_id or not state:
+        return manifest
+    published_ids = {stack['id'] for stack in state['manifest']['stacks']}
+    selected_ids = published_ids | {stack_id}
+    omitted = {stack['id'] for stack in manifest['stacks']} - selected_ids
+    if not omitted:
+        return manifest
+    stacks = [stack for stack in manifest['stacks'] if stack['id'] in selected_ids]
+    bases = {stack['base'].removeprefix('refs/heads/') for stack in stacks}
+    required = {dep for stack in stacks for dep in stack.get('depends_on', [])}
+    required.update(
+        stack['id'] for stack in manifest['stacks'] if stack['branch'] in bases
+    )
+    required.update(
+        entry['stack']
+        for channel in manifest.get('channels', [])
+        for entry in channel.get('composition', [])
+    )
+    if missing := sorted(omitted & required):
+        raise SyncwheelError(
+            'stack publication requires local-only stack(s): ' + ', '.join(missing)
+        )
+    return {
+        **manifest,
+        'stacks': stacks,
+        'integration': {
+            **manifest['integration'],
+            'stacks': [member for member in manifest['integration']['stacks'] if member in selected_ids],
+        },
+    }
+
+
 class PublicationIntentRepository(Protocol):
     root: Path
     def git(self, repo_root, *args, **kwargs): ...
@@ -665,18 +700,20 @@ class PublicationIntents:
     ):
         repo_root = self.repository.root
         config = coordination_config(manifest)
-        identity, fingerprint = self.coordination_publication_identity(
-            manifest,
-            changed_refs,
-            scope,
-            projection_status,
-            tombstone=tombstone,
-            rename=rename,
-            state_transition=state_transition,
-            publication_manifest=publication_manifest,
-            identity_changed_refs=identity_changed_refs,
-        )
         with self.transactions.coordination_publication_lock(repo_root):
+            observed = self.states.read_remote_coordination_state(
+                repo_root, config, fetch=True, local_manifest_version=manifest['version']
+            )
+            identity, fingerprint = self.coordination_publication_identity(
+                manifest, changed_refs, scope, projection_status,
+                tombstone=tombstone,
+                rename=rename,
+                state_transition=state_transition,
+                publication_manifest=publication_manifest or stack_operation_publication_manifest(
+                    manifest, observed.get('state'), scope
+                ),
+                identity_changed_refs=identity_changed_refs,
+            )
             existing = self.pending_coordination_publication_after_resolution(
                 manifest, manifest_path, fingerprint
             )
@@ -715,9 +752,6 @@ class PublicationIntents:
                     manifest_path,
                 )
             require_stack_publication_refs(manifest, scope, changed_refs)
-            observed = self.states.read_remote_coordination_state(
-                repo_root, config, fetch=True, local_manifest_version=manifest['version']
-            )
             if (
                 expected_state_tip is not EXPECTED_COORDINATION_STATE_UNSET
                 and observed['tip'] != expected_state_tip
