@@ -11,7 +11,7 @@ import uuid
 from typing import Protocol
 
 from syncwheel_errors import SyncwheelError, CoordinationRemoteRejection
-from syncwheel_manifest import canonical_json_digest, coordination_config, require_stack
+from syncwheel_manifest import canonical_json_digest, coordination_config, require_stack, stack_base_owner_id
 from syncwheel_coordination import (
     coordination_claim_ref, coordination_tombstone_ref,
     coordination_state_operation_manifest_digest,
@@ -155,10 +155,9 @@ def stack_operation_publication_manifest(manifest, state, scope):
     if not omitted:
         return manifest
     stacks = [stack for stack in manifest['stacks'] if stack['id'] in selected_ids]
-    bases = {stack['base'].removeprefix('refs/heads/') for stack in stacks}
     required = {dep for stack in stacks for dep in stack.get('depends_on', [])}
     required.update(
-        stack['id'] for stack in manifest['stacks'] if stack['branch'] in bases
+        stack_base_owner_id(stack, manifest['stacks']) for stack in stacks
     )
     required.update(
         entry['stack']

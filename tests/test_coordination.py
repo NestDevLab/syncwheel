@@ -4998,6 +4998,31 @@ with module.coordination_publication_lock(Path(repo_path)):
         self.assertEqual(manifest_path.read_bytes(), before_manifest)
         self.git(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/syncwheel/draft/candidate', expected=1)
 
+    def test_create_refuses_a_local_stack_used_as_a_remote_qualified_base_in_v2(self):
+        origin = self.create_remote('draft-implicit-local-dependency')
+        repo = self.clone(origin, 'draft-implicit-local-dependency')
+        self.init_coordinated(repo)
+        self.run_cli(repo, 'int', 'push')
+        required = self.commit_on_branch(repo, 'pr/required', 'required.txt')
+        self.run_cli(repo, 'stack', 'create', 'required', required, '--branch', 'pr/required')
+        self.git(repo, 'update-ref', 'refs/remotes/origin/pr/required', required)
+        self.git(origin, 'rev-parse', '--verify', '--quiet', 'refs/heads/pr/required', expected=1)
+        candidate = self.commit_on_branch(repo, 'scratch/candidate', 'candidate.txt')
+        before_tip, _ = self.remote_state(origin)
+        manifest_path = repo / '.syncwheel' / 'manifest.json'
+        before_manifest = manifest_path.read_bytes()
+        self.assertEqual(json.loads(before_manifest)['version'], 2)
+
+        failure = self.run_cli(
+            repo, 'stack', 'create', 'candidate', candidate,
+            '--draft', '--base', 'origin/pr/required', expected=2,
+        )
+
+        self.assertIn('stack publication requires local-only stack(s): required', failure.stderr)
+        self.assertEqual(self.remote_state(origin)[0], before_tip)
+        self.assertEqual(manifest_path.read_bytes(), before_manifest)
+        self.git(repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/syncwheel/draft/candidate', expected=1)
+
     def test_create_capability_probe_fails_before_branch_materialization(self):
         origin = self.create_remote('draft-capability-preflight')
         repo = self.clone(origin, 'draft-capability-preflight')
