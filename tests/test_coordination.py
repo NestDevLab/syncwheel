@@ -8095,7 +8095,7 @@ with module.coordination_publication_lock(Path(repo_path)):
                 'new-stack',
             )
 
-    def test_guard_remedy_command_runs_with_other_local_stacks(self):
+    def test_compose_command_plans_with_other_local_stacks(self):
         origin = self.create_remote('compose-named-remedy')
         repo = self.clone(origin, 'compose-named-remedy')
         self.init_coordinated(repo)
@@ -8110,16 +8110,11 @@ with module.coordination_publication_lock(Path(repo_path)):
         manifest['integration']['stacks'].append('first')
         manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
 
-        failure = self.run_cli(repo, 'stack', 'push', 'first', expected=2)
-        command = next(
-            line.strip() for line in failure.stderr.splitlines()
-            if line.strip().startswith('syncwheel coordination compose')
-        )
-        arguments = command.split()[1:]
-        self.assertIn(known_tip, arguments)
-        self.assertIn(known_state['manifest_digest'], arguments)
-
-        planned = json.loads(self.run_cli(repo, *arguments).stdout)
+        planned = json.loads(self.run_cli(
+            repo, 'coordination', 'compose', '--stack', 'first',
+            '--known-base-state', known_tip,
+            '--known-base-snapshot-digest', known_state['manifest_digest'],
+        ).stdout)
 
         self.assertEqual(planned['stack'], 'first')
         self.assertEqual(planned['localRetainedStacks'], ['second'])

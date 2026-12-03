@@ -146,9 +146,12 @@ def stack_operation_publication_manifest(manifest, state, scope):
     action, _, stack_id = str(scope).partition(':')
     if action not in {'create', 'promote', 'stack'} or not stack_id or not state:
         return manifest
+    local_ids = {stack['id'] for stack in manifest['stacks']}
+    if stack_id not in local_ids:
+        return manifest
     published_ids = {stack['id'] for stack in state['manifest']['stacks']}
     selected_ids = published_ids | {stack_id}
-    omitted = {stack['id'] for stack in manifest['stacks']} - selected_ids
+    omitted = local_ids - selected_ids
     if not omitted:
         return manifest
     stacks = [stack for stack in manifest['stacks'] if stack['id'] in selected_ids]
