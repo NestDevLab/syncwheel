@@ -129,10 +129,12 @@ Use `source: "ci"` for an existing CI test job and its exact check name in
 includes `ci_run_id`, `verified_job`, and exactly one entry for that job in
 `required_checks` with its exact name and `conclusion: "success"`. The planner
 matches those fields against the live forge observation. Both forms require
-live `SUCCESS` on the same candidate SHA. Internal test and review receipts retain their verified
-references without imposing a new check name or a GitHub approver. Non-document changes and role/skill instruction files are conservatively sensitive. A conflicting receipt for the same head
-and kind fails without overwriting the original. Private writes retain exact-byte
-CAS and unrelated configuration.
+live `SUCCESS` on the same candidate SHA. Internal test and review receipts
+retain their verified references without requiring a check name or a GitHub
+approver. Non-document changes and role/skill instruction files are
+conservatively sensitive. A conflicting receipt for the same head and kind
+fails without overwriting the original. Private writes retain exact-byte CAS
+and unrelated configuration.
 
 The merge plan binds the effective preference provenance and consumed candidate
 evidence into its existing digest. Required forge checks, changes requested,
