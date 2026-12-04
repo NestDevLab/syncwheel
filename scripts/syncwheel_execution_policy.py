@@ -102,6 +102,26 @@ def evidence_for(profile, head):
     return selected
 
 
+def ci_check_matches_receipt(receipt, check):
+    if check.get('name') == receipt['reference']:
+        return True
+
+    # Older receipts may have a descriptive reference and a structured job
+    # identity. Match that identity to the live forge observation instead.
+    run_id = receipt.get('ci_run_id')
+    job_id = receipt.get('verified_job')
+    declared_checks = receipt.get('required_checks')
+    if (type(run_id) is not int or run_id < 1 or type(job_id) is not int or job_id < 1
+            or check.get('runId') != run_id or check.get('checkRunId') != job_id
+            or not isinstance(declared_checks, list)):
+        return False
+    matching = [item for item in declared_checks
+                if isinstance(item, dict) and item.get('job') == job_id]
+    return (len(matching) == 1 and matching[0].get('name') == check.get('name')
+            and isinstance(check.get('name'), str) and bool(check['name'].strip())
+            and matching[0].get('conclusion') == 'success')
+
+
 def candidate_gates(report, profile, head, *, sensitive=True, checks=(), successful_check=None):
     """Return optional blockers and consumed evidence, without changing any floor."""
     policy = report['effective']
@@ -115,7 +135,7 @@ def candidate_gates(report, profile, head, *, sensitive=True, checks=(), success
         # must still succeed; local verified receipts carry their original source.
         if valid and receipt['source'] == 'ci':
             valid = successful_check is not None and any(
-                check.get('name') == receipt['reference'] and check.get('headSha') == head
+                check.get('headSha') == head and ci_check_matches_receipt(receipt, check)
                 and successful_check(check, head)
                 for check in checks if isinstance(check, dict))
         if valid:

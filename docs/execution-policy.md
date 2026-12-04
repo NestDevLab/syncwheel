@@ -125,9 +125,11 @@ For example, a targeted test receipt is:
 ```
 
 Use `source: "ci"` for an existing CI test job and its exact check name in
-`reference`. The merge planner also requires a live `SUCCESS` for that check on
-the same candidate SHA; `SKIPPED`, a prior head or a missing observation does not
-satisfy targeted tests. Internal test and review receipts retain their verified
+`reference`. A descriptive reference can also be validated when the receipt
+includes `ci_run_id`, `verified_job`, and exactly one entry for that job in
+`required_checks` with its exact name and `conclusion: "success"`. The planner
+matches those fields against the live forge observation. Both forms require
+live `SUCCESS` on the same candidate SHA. Internal test and review receipts retain their verified
 references without imposing a new check name or a GitHub approver. Non-document changes and role/skill instruction files are conservatively sensitive. A conflicting receipt for the same head
 and kind fails without overwriting the original. Private writes retain exact-byte
 CAS and unrelated configuration.
