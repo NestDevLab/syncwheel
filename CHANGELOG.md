@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.19 - 2026-12-04
+
+- Accept a CI receipt with a descriptive reference when its declared job matches an exact successful forge run, job, check name, and candidate head. Keep recorded receipts immutable.
+
 ## 0.53.18 - 2026-12-03
 
 - Keep unrelated local-only stack proposals out of coordinated draft creation, promotion, and single-stack push. Preserve their local declarations and source refs.
