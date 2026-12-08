@@ -11,6 +11,7 @@ import unittest
 
 import test_syncwheel as fixtures
 from test_retire_copy import file_tree
+from posix_acl_fixtures import ACCESS, DEFAULT, ACL_SUPPORTED, acl_bytes
 
 
 class StackManifestRecoveryTest(unittest.TestCase):
@@ -117,6 +118,42 @@ class StackManifestRecoveryTest(unittest.TestCase):
     def snapshot(self):
         return {'files': file_tree(self.repo), 'refs': self.git('show-ref'),
                 'remote': self.git('--git-dir', self.origin, 'show-ref')}
+
+    @unittest.skipUnless(ACL_SUPPORTED, 'filesystem lacks POSIX ACL xattrs')
+    def test_recovery_accepts_ledger_and_parent_acls_and_preserves_manifest_and_index(self):
+        ledger = self.repo / '.syncwheel/ledger'
+        events = sorted((ledger / 'events').glob('*.jsonl'))
+        self.assertTrue(events)
+        for path in (self.repo / '.syncwheel', ledger, ledger / 'events'):
+            os.setxattr(path, ACCESS, acl_bytes(directory=True))
+            os.setxattr(path, DEFAULT, acl_bytes(directory=True))
+        for path in (*events, self.manifest, self.repo / '.git/index'):
+            os.setxattr(path, ACCESS, acl_bytes())
+        plan = self.preview()
+        self.apply(plan)
+        self.assertEqual(os.getxattr(self.manifest, ACCESS), acl_bytes())
+        self.assertEqual(os.getxattr(self.repo / '.git/index', ACCESS), acl_bytes())
+        self.assertEqual(self.git('status', '--porcelain'), b'')
+        self.apply(plan)
+        self.assertEqual(os.getxattr(self.manifest, ACCESS), acl_bytes())
+
+    @unittest.skipUnless(ACL_SUPPORTED, 'filesystem lacks POSIX ACL xattrs')
+    def test_recovery_rejects_acl_drift_with_unchanged_mode(self):
+        os.setxattr(self.manifest, ACCESS, acl_bytes())
+        plan = self.preview()
+        mode = self.manifest.stat().st_mode
+        os.setxattr(self.manifest, ACCESS, acl_bytes(0))
+        self.assertEqual(self.manifest.stat().st_mode, mode)
+        before = self.snapshot()
+        self.apply(plan, expected=2)
+        self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(ACL_SUPPORTED, 'filesystem lacks POSIX ACL xattrs')
+    def test_recovery_still_refuses_opaque_xattrs(self):
+        event = next((self.repo / '.syncwheel/ledger/events').glob('*.jsonl'))
+        os.setxattr(event, 'user.test', b'opaque')
+        refused = self.preview(expected=2)
+        self.assertIn('unsupported extended attributes', refused.stderr)
 
     def test_existing_commands_expose_dirty_control_deadlock(self):
         before = self.snapshot()

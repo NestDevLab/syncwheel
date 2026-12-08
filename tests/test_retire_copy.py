@@ -9,6 +9,7 @@ import tarfile
 import unittest
 
 import test_syncwheel as fixtures
+from posix_acl_fixtures import ACCESS, DEFAULT, ACL_SUPPORTED, acl_bytes
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +102,25 @@ class RetireCopyTest(unittest.TestCase):
         result = self.cli(*self.arguments(*extra), expected=2, owner=owner)
         self.assertEqual(self.snapshot(), before)
         return result
+
+    @unittest.skipUnless(ACL_SUPPORTED, 'filesystem lacks POSIX ACL xattrs')
+    def test_retire_copy_preserves_file_and_index_acls_through_crash_resume(self):
+        for path in (self.path, self.index.parent):
+            os.setxattr(path, ACCESS, acl_bytes(directory=True))
+            os.setxattr(path, DEFAULT, acl_bytes(directory=True))
+        for path in (self.path / 'alpha.txt', self.path / 'new.bin', self.index):
+            os.setxattr(path, ACCESS, acl_bytes())
+        plan = self.preview()
+        self.crash_at(plan, 'path-quarantined')
+        self.apply(plan)
+        self.assertEqual(os.getxattr(self.path / 'alpha.txt', ACCESS), acl_bytes())
+        self.assertEqual(os.getxattr(self.index, ACCESS), acl_bytes())
+        recovery = Path(plan['recoveryLocation'])
+        self.assertEqual(os.getxattr(recovery / 'index', ACCESS), acl_bytes())
+        originals = list(recovery.glob('original-*'))
+        self.assertTrue(originals)
+        self.assertTrue(all(os.getxattr(path, ACCESS) == acl_bytes() for path in originals))
+        self.assertEqual(self.git('status', '--porcelain', cwd=self.path), b'')
 
     def test_preview_proves_one_declared_commit_without_writes(self):
         nonce = self.repo / '.git/syncwheel/ref-auth/stale'
@@ -338,7 +358,7 @@ class RetireCopyTest(unittest.TestCase):
         plan = self.preview()
         files = file_tree(self.path)
         index = self.index.read_bytes()
-        script = "import sys\nfrom pathlib import Path\nimport syncwheel, syncwheel_retire_copy\nsys.argv.pop(1)\noriginal = syncwheel_retire_copy.install_bytes\ndef corrupt(path, data, mode=0o600):\n    result = original(path, data, mode)\n    if Path(path).name == 'untracked.tar':\n        Path(path).write_bytes(b'corrupt archive')\n        print('INJECTED_ARCHIVE_CORRUPTION', file=sys.stderr)\n    return result\nsyncwheel_retire_copy.install_bytes = corrupt\nraise SystemExit(syncwheel.main())\n"
+        script = "import sys\nfrom pathlib import Path\nimport syncwheel, syncwheel_retire_copy\nsys.argv.pop(1)\noriginal = syncwheel_retire_copy.install_bytes\ndef corrupt(path, data, mode=0o600, **kwargs):\n    result = original(path, data, mode, **kwargs)\n    if Path(path).name == 'untracked.tar':\n        Path(path).write_bytes(b'corrupt archive')\n        print('INJECTED_ARCHIVE_CORRUPTION', file=sys.stderr)\n    return result\nsyncwheel_retire_copy.install_bytes = corrupt\nraise SystemExit(syncwheel.main())\n"
         result = subprocess.run(
             ['python3', '-c', script, plan['recoveryLocation'], *self.arguments(), '--apply',
              '--confirm-writers-stopped', '--plan-digest', plan['planDigest']],

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.20 - 2026-12-08
+
+- Accept ordinary POSIX ACLs in recovery file and parent proofs, detect ACL drift, and preserve access ACLs when replacing manifests, lane files, and Git indexes. Continue refusing all other extended attributes.
+
 ## 0.53.19 - 2026-12-04
 
 - Accept a CI receipt with a descriptive reference when its declared job matches an exact successful forge run, job, check name, and candidate head. Keep recorded receipts immutable.
