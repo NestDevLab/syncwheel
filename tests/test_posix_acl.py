@@ -54,6 +54,13 @@ class PosixAclTest(unittest.TestCase):
             self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
     @unittest.skipUnless(ACL_SUPPORTED, 'filesystem lacks POSIX ACL xattrs')
+    def test_install_refuses_acl_that_would_change_replacement_git_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(self.proof.SyncwheelError, 'replacement executable mode'):
+                self.proof.install_bytes(Path(tmp) / 'prepared', b'content', 0o755,
+                                         acl={ACCESS: acl_bytes().hex()})
+
+    @unittest.skipUnless(ACL_SUPPORTED, 'filesystem lacks POSIX ACL xattrs')
     def test_parent_acl_drift_and_non_acl_refusal(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -140,6 +140,9 @@ def install_bytes(path, data, mode=0o600, *, acl=None):
         if acl and 'system.posix_acl_access' in acl:
             os.setxattr(file.fileno(), 'system.posix_acl_access',
                         bytes.fromhex(acl['system.posix_acl_access']))
+            require(bool(os.fstat(file.fileno()).st_mode & stat.S_IXUSR)
+                    == bool(mode & stat.S_IXUSR),
+                    'original access ACL conflicts with replacement executable mode')
         elif acl is not None and hasattr(os, 'listxattr'):
             # A default ACL on the staging parent must not grant new access.
             if 'system.posix_acl_access' in os.listxattr(file.fileno()):
