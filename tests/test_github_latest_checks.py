@@ -183,8 +183,6 @@ class GithubLatestChecksTest(unittest.TestCase):
             ], True),
             ('dismissal with the same timestamp', [[review(10, 'DISMISSED'), review(9, 'CHANGES_REQUESTED')]], False),
             ('a newer request overrides an approval', [[old_request, approval, review(11, 'CHANGES_REQUESTED')]], True),
-            ('login fallback is case insensitive', [[{**old_request, 'user': {'login': 'Reviewer'}},
-                                                     {**approval, 'user': {'login': 'reviewer'}}]], False),
             ('request without a reviewer', [[{**old_request, 'user': None}, approval]], True),
             ('approval without a timestamp', [[old_request, {**approval, 'submitted_at': None}]], True),
         ]
@@ -193,6 +191,44 @@ class GithubLatestChecksTest(unittest.TestCase):
                 plan = self.plan([self.check(101)], review_pages=pages)
                 self.assertEqual('changes_requested' in {row['code'] for row in plan['blockers']}, blocked)
                 self.assertEqual(plan['status'], 'blocked' if blocked else 'ready', plan['blockers'])
+
+    def test_merge_plan_requires_matching_stable_reviewer_ids(self):
+        reviewer = {'id': 42, 'login': 'reviewer', 'type': 'User'}
+        bot = {'id': 84, 'login': 'review-app[bot]', 'type': 'Bot'}
+        cases = [
+            ('both IDs missing', {'login': 'Reviewer'}, {'login': 'reviewer'}, True),
+            ('request ID missing', {'login': 'reviewer'}, reviewer, True),
+            ('approval ID missing', reviewer, {'login': 'reviewer'}, True),
+            ('malformed IDs', {**reviewer, 'id': '42'}, {**reviewer, 'id': '42'}, True),
+            ('same login with different IDs', reviewer, {**reviewer, 'id': 43}, True),
+            ('same ID after a rename', reviewer, {**reviewer, 'login': 'renamed-reviewer'}, False),
+            ('same GitHub App bot ID', bot, bot, False),
+            ('GitHub App bot ID missing', bot, {'login': bot['login'], 'type': 'Bot'}, True),
+        ]
+        for label, requester, approver, blocked in cases:
+            with self.subTest(label=label):
+                request = {'id': 9, 'state': 'CHANGES_REQUESTED', 'user': requester,
+                           'submitted_at': '2026-01-01T00:00:00Z'}
+                approval = {'id': 10, 'state': 'APPROVED', 'user': approver,
+                            'submitted_at': '2026-01-02T00:00:00Z'}
+                plan = self.plan([self.check(101)], review_pages=[[request], [approval]], review_decision=None)
+                self.assertEqual('changes_requested' in {row['code'] for row in plan['blockers']}, blocked)
+                self.assertEqual(plan['status'], 'blocked' if blocked else 'ready', plan['blockers'])
+
+    def test_merge_plan_blocks_missing_or_unknown_review_state(self):
+        for fields, reason in [
+            ({}, 'missing review state'),
+            ({'state': 'UNKNOWN'}, 'unrecognized review state'),
+        ]:
+            with self.subTest(reason=reason):
+                review = {'id': 9, 'user': {'id': 42, 'login': 'reviewer'},
+                          'submitted_at': '2026-01-01T00:00:00Z', **fields}
+                plan = self.plan([self.check(101)], review_pages=[[review]], review_decision=None)
+                self.assertEqual(plan['status'], 'blocked')
+                self.assertIn({
+                    'code': 'github_observation_failed',
+                    'detail': f'incomplete GitHub review observation: {reason}',
+                }, plan['blockers'])
 
     def test_merge_plan_still_honors_forge_changes_requested_decision(self):
         plan = self.plan([self.check(101)], review_decision='CHANGES_REQUESTED')

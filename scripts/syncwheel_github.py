@@ -501,13 +501,14 @@ def _review_summary(pr, threads, history):
         login = author.get("login")
         state = item.get("state")
         reviews.append({"login": login, "state": state})
-        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+        if state in ("COMMENTED", "PENDING"):
             continue
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            reason = "missing review state" if state is None else "unrecognized review state"
+            raise AdapterError(f"incomplete GitHub review observation: {reason}")
         reviewer = author.get("id")
-        if not _positive_integer(reviewer):
-            reviewer = login.casefold() if isinstance(login, str) and login else None
         order = _review_order(item)
-        if reviewer is None or order is None:
+        if not _positive_integer(reviewer) or order is None:
             # An unidentified or unordered request cannot be superseded safely.
             unresolved_request |= state == "CHANGES_REQUESTED"
             continue

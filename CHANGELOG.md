@@ -2,7 +2,7 @@
 
 ## 0.53.21 - 2026-12-12
 
-- Evaluate the latest effective GitHub review per reviewer when planning a pull request merge. A later approval or dismissal clears that reviewer's change request, while comments and pending reviews leave it in effect.
+- Evaluate the latest effective GitHub review per reviewer when planning a pull request merge. A later approval or dismissal clears a change request only when both reviews have the same stable GitHub user ID. Comments and pending reviews leave the request in effect. Missing or unrecognized review states block the plan.
 
 ## 0.53.20 - 2026-12-08
 
