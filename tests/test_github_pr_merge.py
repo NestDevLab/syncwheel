@@ -899,6 +899,8 @@ class GithubPrMergeTest(unittest.TestCase):
                 return {'value': {'login': 'fixture'}}
             if argv[:3] == ['pr', 'view', '25']:
                 return {'value': {}}
+            if argv == ['api', '--paginate', '--slurp', 'repos/Example/project/pulls/25/reviews?per_page=100']:
+                return {'value': [[]]}
             if 'query=' + ADAPTER.THREAD_QUERY in argv:
                 independent_reads.wait()
                 return {'value': {}}
