@@ -56,7 +56,8 @@ class GithubLatestChecksTest(unittest.TestCase):
         }
 
     def plan(self, records, *, required=False, checks='all', pages=None, graphql_head=None,
-             graphql_truncated=False, legacy=(), graph_pages=None, transport=None):
+             graphql_truncated=False, legacy=(), graph_pages=None, transport=None,
+             review_pages=((),), review_decision='APPROVED'):
         policy = self.fixture.policy()
         policy.update(repository=self.repository, head_repositories=[self.repository], checks=checks,
                       merge_actors=[self.actor], pr_authors=[self.actor], commit_authors=[self.actor])
@@ -68,7 +69,7 @@ class GithubLatestChecksTest(unittest.TestCase):
             'baseRefName': 'main', 'baseRefOid': self.fixture.base,
             'headRepository': {'nameWithOwner': self.repository}, 'author': {'login': self.actor},
             'commits': [{'oid': self.fixture.head, 'authors': [{'login': self.actor}]}],
-            'reviewDecision': 'APPROVED', 'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN',
+            'reviewDecision': review_decision, 'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN',
             'statusCheckRollup': [*[row['rollup'] for row in records], *legacy],
         }
 
@@ -104,6 +105,8 @@ class GithubLatestChecksTest(unittest.TestCase):
                 value = {'login': self.actor}
             elif argv[:3] == ['pr', 'view', '25']:
                 value = pull
+            elif argv == ['api', '--paginate', '--slurp', f'{prefix}/pulls/25/reviews?per_page=100']:
+                value = [list(page) for page in review_pages]
             elif f'query={self.github.THREAD_QUERY}' in argv:
                 if graph_pages is not None:
                     commit = graph_pages[None]
@@ -161,6 +164,44 @@ class GithubLatestChecksTest(unittest.TestCase):
                 self.fixture.repo, self.fixture.manifest, self.fixture.manifest_path, 'feature',
                 self.fixture.args(),
             )
+
+    def test_merge_plan_uses_latest_effective_review_per_reviewer(self):
+        def review(number, state, *, reviewer=1, time='2026-01-02T00:00:00Z'):
+            return {'id': number, 'state': state, 'submitted_at': time,
+                    'user': {'id': reviewer, 'login': f'reviewer-{reviewer}'},
+                    'commit_id': self.fixture.head if number > 9 else '1' * 40}
+
+        old_request = review(9, 'CHANGES_REQUESTED', time='2026-01-01T00:00:00Z')
+        approval = review(10, 'APPROVED')
+        older_high_id = {**old_request, 'id': 12}
+        cases = [
+            ('new approval from the same reviewer', [[approval], [older_high_id]], False),
+            ('later comment', [[old_request, review(10, 'COMMENTED')]], True),
+            ('pending review', [[old_request, review(10, 'PENDING', time=None)]], True),
+            ('another reviewer still requests changes', [
+                [old_request, review(11, 'CHANGES_REQUESTED', reviewer=2), approval],
+            ], True),
+            ('dismissal with the same timestamp', [[review(10, 'DISMISSED'), review(9, 'CHANGES_REQUESTED')]], False),
+            ('a newer request overrides an approval', [[old_request, approval, review(11, 'CHANGES_REQUESTED')]], True),
+            ('login fallback is case insensitive', [[{**old_request, 'user': {'login': 'Reviewer'}},
+                                                     {**approval, 'user': {'login': 'reviewer'}}]], False),
+            ('request without a reviewer', [[{**old_request, 'user': None}, approval]], True),
+            ('approval without a timestamp', [[old_request, {**approval, 'submitted_at': None}]], True),
+        ]
+        for label, pages, blocked in cases:
+            with self.subTest(label=label):
+                plan = self.plan([self.check(101)], review_pages=pages)
+                self.assertEqual('changes_requested' in {row['code'] for row in plan['blockers']}, blocked)
+                self.assertEqual(plan['status'], 'blocked' if blocked else 'ready', plan['blockers'])
+
+    def test_merge_plan_still_honors_forge_changes_requested_decision(self):
+        plan = self.plan([self.check(101)], review_decision='CHANGES_REQUESTED')
+        self.assertIn('changes_requested', {row['code'] for row in plan['blockers']})
+
+    def test_merge_plan_blocks_when_review_history_is_incomplete(self):
+        plan = self.plan([self.check(101)], review_pages=[])
+        self.assertIn({'code': 'github_observation_failed', 'detail': 'incomplete GitHub review observation'},
+                      plan['blockers'])
 
     def test_absent_policy_is_proved_on_the_real_public_fixture_transport(self):
         self.assertEqual(self.fixture.git('ls-remote', '--refs', 'origin',

@@ -3,6 +3,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import base64
 import hashlib
 from urllib.parse import quote
@@ -23,7 +24,7 @@ METHODS = {"squash", "merge", "rebase"}
 
 PR_FIELDS = (
     "number,url,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,"
-    "headRepository,author,commits,reviews,reviewDecision,mergeable,"
+    "headRepository,author,commits,reviewDecision,mergeable,"
     "mergeStateStatus,statusCheckRollup,mergeCommit,mergedAt,mergedBy"
 )
 PR_LIST_FIELDS = "number,url,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid"
@@ -467,21 +468,57 @@ def _observed_checks(pr, graph, repository, cwd):
     return [*contexts, *checks, *unmatched], incomplete or attempts_incomplete
 
 
-def _review_summary(pr, threads):
+def _observe_reviews(repository, number, cwd):
+    pages = run_json([
+        "api", "--paginate", "--slurp", f"repos/{repository}/pulls/{number}/reviews?per_page=100",
+    ], cwd)["value"]
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise AdapterError("incomplete GitHub review observation")
+    reviews = [item for page in pages for item in page]
+    if any(not isinstance(item, dict) for item in reviews):
+        raise AdapterError("invalid GitHub review observation")
+    return reviews
+
+
+def _review_order(item):
+    review_id = item.get("id")
+    if not _positive_integer(review_id):
+        return None
+    try:
+        submitted_at = datetime.fromisoformat(item.get("submitted_at"))
+    except (TypeError, ValueError):
+        return None
+    return (submitted_at, review_id) if submitted_at.tzinfo is not None else None
+
+
+def _review_summary(pr, threads, history):
     reviews = []
-    for item in pr.get("reviews") or []:
-        if not isinstance(item, dict):
+    latest = {}
+    unresolved_request = False
+    for item in history:
+        author = item.get("user")
+        author = author if isinstance(author, dict) else {}
+        login = author.get("login")
+        state = item.get("state")
+        reviews.append({"login": login, "state": state})
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             continue
-        author = item.get("author") or {}
-        reviews.append({
-            "login": author.get("login") if isinstance(author, dict) else None,
-            "state": item.get("state"),
-        })
+        reviewer = author.get("id")
+        if not _positive_integer(reviewer):
+            reviewer = login.casefold() if isinstance(login, str) and login else None
+        order = _review_order(item)
+        if reviewer is None or order is None:
+            # An unidentified or unordered request cannot be superseded safely.
+            unresolved_request |= state == "CHANGES_REQUESTED"
+            continue
+        previous = latest.get(reviewer)
+        if previous is None or order > previous[0]:
+            latest[reviewer] = (order, state)
     active_threads = [
         item for item in threads
         if isinstance(item, dict) and item.get("isResolved") is not True and item.get("isOutdated") is not True
     ]
-    changes_requested = any(item.get("state") == "CHANGES_REQUESTED" for item in reviews)
+    changes_requested = unresolved_request or any(state == "CHANGES_REQUESTED" for _, state in latest.values())
     return {
         "decision": pr.get("reviewDecision"),
         "changesRequested": changes_requested,
@@ -736,8 +773,9 @@ def observe(request, cwd):
     ]
     # These reads are independent. Keep the evidence and the outer deadline,
     # but let repeated CLI startup and authentication overlap.
-    with ThreadPoolExecutor(max_workers=4) as reads:
+    with ThreadPoolExecutor(max_workers=5) as reads:
         thread_query = reads.submit(run_json, thread_command, cwd)
+        review_query = reads.submit(_observe_reviews, repository, number, cwd)
         protection_query = reads.submit(
             _optional_api, repo=repository, path=f"repos/{repository}/branches/{base_branch}/protection", cwd=cwd,
         )
@@ -746,6 +784,7 @@ def observe(request, cwd):
         )
         authority_query = reads.submit(observe_acceptance_authority, request, cwd)
         graph = thread_query.result()["value"]
+        history = review_query.result()
         protection = protection_query.result()
         rulesets = rulesets_query.result()
         checks, checks_incomplete = _observed_checks(pr, graph, repository, cwd)
@@ -796,7 +835,7 @@ def observe(request, cwd):
             "headRepository": _head_repository(pr),
             "author": (pr.get("author") or {}).get("login") if isinstance(pr.get("author"), dict) else None,
             "commitAuthors": _commit_authors(pr),
-            "review": _review_summary(pr, threads),
+            "review": _review_summary(pr, threads, history),
             "mergeable": pr.get("mergeable"),
             "mergeStateStatus": pr.get("mergeStateStatus"),
             "mergedAt": pr.get("mergedAt"),
