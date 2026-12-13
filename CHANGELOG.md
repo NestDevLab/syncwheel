@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.22 - 2026-12-13
+
+- Read the Git worktree list once per governed-lane diagnosis and share that snapshot across policy, root and branch lookups. Cleanup and release continue to refresh live worktree registrations under their existing locks.
+
 ## 0.53.21 - 2026-12-12
 
 - Evaluate the latest effective GitHub review per reviewer when planning a pull request merge. A later approval or dismissal clears a change request only when both reviews have the same stable GitHub user ID. Comments and pending reviews leave the request in effect. Missing or unrecognized review states block the plan.

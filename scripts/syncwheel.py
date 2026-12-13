@@ -5295,15 +5295,16 @@ def save_repo_profile(repo_root, profile, *, expected=None):
     return save_private_configuration(checked_repo_profile_path(repo_root), profile, expected=expected)
 
 
-def worktree_policy_root(repo_root):
-    worktrees = get_worktrees(repo_root)
+def worktree_policy_root(repo_root, *, worktrees=None):
+    if worktrees is None:
+        worktrees = get_worktrees(repo_root)
     return Path(worktrees[0]['path']).resolve() if worktrees else Path(repo_root).resolve()
 
 
-def effective_worktree_policy(repo_root, *, lane=None, current_context=True):
+def effective_worktree_policy(repo_root, *, lane=None, current_context=True, worktrees=None):
     return _worktree_policy.effective_for_context(
         load_json_file(get_settings_path(), {}),
-        load_repo_profile(worktree_policy_root(repo_root)),
+        load_repo_profile(worktree_policy_root(repo_root, worktrees=worktrees)),
         lane=lane, lane_generation=governed_worktree_generation_token, current_context=current_context,
         checkout_path=Path(repo_root).resolve(),
         load_lanes=lambda: load_governed_worktree_registry(repo_root)[0]['lanes'],
@@ -10462,8 +10463,10 @@ def configured_worktree_path(repo_root, branch, worktree_root):
     return default_worktree_path(repo_root, branch)
 
 
-def find_worktree_record_for_branch(repo_root, branch):
-    for worktree in get_worktrees(repo_root):
+def find_worktree_record_for_branch(repo_root, branch, *, worktrees=None):
+    if worktrees is None:
+        worktrees = get_worktrees(repo_root)
+    for worktree in worktrees:
         if worktree.get('branch') == branch:
             return worktree
     return None
@@ -22482,8 +22485,9 @@ class _GovernedWorktreeRepository:
     def coordination_publication_lock_path(self, *args, **kwargs):
         return coordination_publication_lock_path(*args, **kwargs)
 
-    def effective_worktree_policy(self, repo_root, *, lane=None):
-        return effective_worktree_policy(repo_root, lane=lane)
+    def effective_worktree_policy(self, repo_root, *, lane=None, worktrees=None):
+        options = {} if worktrees is None else {'worktrees': worktrees}
+        return effective_worktree_policy(repo_root, lane=lane, **options)
 
     def governed_lane_remedy(self, *args, **kwargs):
         return governed_lane_remedy(*args, **kwargs)

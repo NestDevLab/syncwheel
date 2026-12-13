@@ -1700,6 +1700,49 @@ with module.governed_worktree_registry_lock(Path(repo_path)):
         self.assertEqual(module.ref_tip(self.repo, opened['branch']), opened['base'])
         self.assertFalse((Path(opened['path']).parent / 'syncwheel-lane-independent').exists())
 
+    def test_diagnosis_reads_worktree_list_once_independent_of_lane_count(self):
+        module = self.load_syncwheel_module()
+        manifest = self.read_manifest()
+        for count in (0, 1, 4):
+            with self.subTest(lanes=count):
+                if count:
+                    for index in range(1 if count == 4 else 0, count):
+                        self.run_cli('worktree', 'open', f'snapshot-{index}', '--json')
+                with mock.patch.object(module, 'git', wraps=module.git) as git:
+                    result = module.governed_worktree_diagnostics(self.repo, manifest)
+                reads = [call for call in git.call_args_list
+                         if call.args[1:] == ('worktree', 'list', '--porcelain')]
+                self.assertEqual(len(result['lanes']), count)
+                self.assertEqual(len(reads), 1)
+
+    def test_gc_rereads_worktrees_changed_after_diagnosis(self):
+        opened = json.loads(self.run_cli('worktree', 'open', 'snapshot-live', '--json').stdout)['lane']
+        module = self.load_syncwheel_module()
+        manifest = self.read_manifest()
+        registry, _ = module.load_governed_worktree_registry(self.repo)
+        registry['lanes'][0]['lease_expires_at'] = '2000-01-01T00:00:00+00:00'
+        module.save_governed_worktree_registry(self.repo, registry)
+        before = module.governed_worktree_diagnostics(self.repo, manifest)
+        self.assertEqual(before['lanes'][0]['code'], 'expired')
+        moved = Path(opened['path']).with_name('snapshot-live-moved')
+        self.git('worktree', 'move', opened['path'], str(moved))
+        self.git('worktree', 'lock', '--reason', 'still in use', str(moved))
+        get_worktrees = module.get_worktrees
+        lock_path = module.governed_worktree_lock_path(self.repo)
+
+        def live_read(root):
+            self.assertTrue(lock_path.exists(), 'cleanup must refresh registrations under its registry lock')
+            return get_worktrees(root)
+
+        with mock.patch.object(module, 'get_worktrees', side_effect=live_read) as reads:
+            module.reconcile_governed_worktrees(self.repo, manifest, candidate_ids={'snapshot-live'})
+        self.assertGreater(reads.call_count, 0)
+        self.assertTrue(moved.is_dir())
+        self.assertEqual(module.ref_tip(self.repo, opened['branch']), opened['base'])
+        after = module.governed_worktree_diagnostics(self.repo, manifest)
+        self.assertEqual(after['lanes'][0]['code'], 'locked')
+        self.assertEqual(Path(after['lanes'][0]['path']), moved)
+
     def test_expired_committed_lane_is_reaped_only_by_explicit_gc_after_anchoring_its_tip(self):
         opened = json.loads(self.run_cli('worktree', 'open', 'expired-commit', '--json').stdout)
         lane_path = Path(opened['lane']['path'])

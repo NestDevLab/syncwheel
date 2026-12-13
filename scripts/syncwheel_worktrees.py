@@ -300,7 +300,7 @@ class WorktreeRepository(Protocol):
     def output_bytes(self, repo_root, *args, ok_codes=(0,)): ...
     def git_common_dir(self, repo_root): ...
     def get_worktrees(self, repo_root): ...
-    def find_worktree_record_for_branch(self, repo_root, branch): ...
+    def find_worktree_record_for_branch(self, repo_root, branch, *, worktrees=None): ...
     def local_worktree_status(self, path): ...
     def ref_tip(self, repo_root, ref): ...
     def branch_exists(self, repo_root, branch): ...
@@ -338,7 +338,7 @@ class WorktreeStorage(Protocol):
 
 
 class WorktreeObserver(Protocol):
-    def effective_worktree_policy(self, repo_root, *, lane=None): ...
+    def effective_worktree_policy(self, repo_root, *, lane=None, worktrees=None): ...
     def governed_lane_remedy(self, manifest, lane, *, commit_first=False): ...
     def governed_worktree_registry_io_checkpoint(self, stage): ...
     def governed_worktree_cleanup_checkpoint(self, stage): ...
@@ -513,19 +513,22 @@ class GovernedWorktrees:
 
         return persist
 
-    def governed_worktree_root(self, manifest):
+    def governed_worktree_root(self, manifest, *, worktrees=None):
         repo_root = self.repository.root
-        worktrees = self.repository.get_worktrees(repo_root)
+        if worktrees is None:
+            worktrees = self.repository.get_worktrees(repo_root)
         primary = Path(worktrees[0]['path']).resolve() if worktrees else Path(repo_root).resolve()
         return resolve_worktree_root_path(primary, effective_worktree_root(manifest)).resolve()
 
-    def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None):
+    def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None):
         repo_root = self.repository.root
         now = now or datetime.datetime.now(datetime.timezone.utc)
-        expiry = self.observer.effective_worktree_policy(repo_root, lane=lane)['expiry']
-        root = self.governed_worktree_root(manifest)
+        # Only diagnostics supplies a snapshot; mutation callers retain live reads.
+        options = {} if worktrees is None else {'worktrees': worktrees}
+        expiry = self.observer.effective_worktree_policy(repo_root, lane=lane, **options)['expiry']
+        root = self.governed_worktree_root(manifest, **options)
         registered_path = Path(lane['path']).resolve(strict=False)
-        worktree = self.repository.find_worktree_record_for_branch(repo_root, lane['branch'])
+        worktree = self.repository.find_worktree_record_for_branch(repo_root, lane['branch'], **options)
         worktree_path = (
             Path(worktree['path']).resolve(strict=False)
             if worktree and worktree.get('path') else None
@@ -614,11 +617,13 @@ class GovernedWorktrees:
     def governed_worktree_diagnostics(self, manifest, manifest_path=None):
         repo_root = self.repository.root
         registry, path = self.load_governed_worktree_registry()
-        root = self.governed_worktree_root(manifest)
-        diagnostics = [self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
+        worktrees = self.repository.get_worktrees(repo_root)
+        root = self.governed_worktree_root(manifest, worktrees=worktrees)
+        diagnostics = [self.governed_worktree_lane_status(
+            manifest, lane, manifest_path=manifest_path, worktrees=worktrees)
                        for lane in registry['lanes']]
         known_paths = {item['path'] for item in diagnostics if item.get('id')}
-        for worktree in self.repository.get_worktrees(repo_root):
+        for worktree in worktrees:
             worktree_path = Path(worktree['path']).resolve(strict=False)
             if worktree_path == Path(repo_root).resolve(strict=False) or not path_is_relative_to(worktree_path, root):
                 continue

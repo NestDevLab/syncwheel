@@ -46,6 +46,11 @@ facade reader; coordination receives the current branch validator. The parser
 receives a registry built from the current command handlers on every invocation,
 so replacing a facade handler before building a parser remains supported.
 
+Governed-worktree diagnostics takes one explicit Git worktree-list snapshot for its
+policy-root, governed-root, branch lookups and orphan scan. The snapshot is local
+to that diagnosis; cleanup and release callers retain live registration reads
+under their existing locks.
+
 The package manifest lists every module explicitly. Adding a source module also
 requires updating `pyproject.toml`; source-only success does not prove wheel
 contents. `test_module_boundaries.py` checks isolated direct-file loading, shared
