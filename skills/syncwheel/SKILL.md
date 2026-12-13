@@ -13,8 +13,10 @@ same repositories**. Branch ownership, PR stacks, and the integration branch are
 described in a manifest; Syncwheel reconciles Git to match it. Follow the
 documented recovery procedure for managed state.
 
-Use native Git for ordinary reads. An explicit maintenance mandate for Syncwheel
-or its installation resources uses an independent native Git/forge checkout,
+Use native Git for ordinary reads, edits, commits and tests in the assigned source
+surface, subject to shared-primary and managed-ref rules. An explicit maintenance
+mandate for Syncwheel or its installation resources uses an independent native
+Git/forge checkout,
 without the installed CLI, revision provider or transitive hooks. Preserve the
 managed lanes and follow [native maintenance delivery](references/native-maintenance.md).
 This exception does not change application authority or server rules.
@@ -719,17 +721,23 @@ worktree — retain and report it unless that exact destructive scope is approve
 
 ## Decision: Syncwheel tracking policy
 
-This is a repo-local Syncwheel policy, not a social guess. Before editing in,
-branching, pushing, opening a PR for, recovering, or handing off a shared or
-Syncwheel-managed Git repo, run:
+This is a repo-local Syncwheel policy, not a social guess. When selecting a
+managed stack, lane, composition, publication or recovery operation, inspect the
+repo-local policy before changing coordination state:
 
 ```bash
 syncwheel repo tracking status
 ```
 
-If `syncwheel_tracking` is missing, stop before branch, push, PR, stack,
-worktree, recovery work, or final handoff. Do not guess, do not default
-silently, and do not continue with a provisional policy. Ask the maintainer/user
+Ordinary Git reads, edits, commits and tests in the assigned source surface do
+not select this workflow; shared-primary and managed-ref rules still apply.
+Explicitly authorized native maintenance follows the
+[native maintenance procedure](references/native-maintenance.md) without invoking
+this discovery command or the installed revision provider.
+
+For managed operations, if `syncwheel_tracking` is missing, stop before branch,
+push, PR, stack, worktree, recovery work or final handoff. Do not guess, default
+silently or continue with a provisional policy. Ask the maintainer/user
 whether this repo should be `git-tracked` or `local-only`, then persist the
 answer:
 
@@ -886,3 +894,11 @@ See `docs/deployment-channels.md` for the channel lifecycle,
 and `docs/agent-procedure.md` for the agent contract, and `docs/core-procedure.md`
 for the canonical recovery procedure. An automated post-merge cleanup path is
 specified in `docs/design/housekeeping-after-merge.md`.
+
+## Repository delivery reference
+
+Read [Repository delivery policy](references/repository-delivery-policy.md) for
+separate Dev/production sign-off, exact-artifact custody, Dev realignment,
+complete source delivery, unsupported-recovery stops and agent-resource drift.
+It preserves repository approval and managed-state controls; the native-maintenance
+exception remains in its existing reference.
