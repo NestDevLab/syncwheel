@@ -194,7 +194,15 @@ repair` is the family of named remedies, always plan-first then `--apply --plan-
 | The ref is otherwise correct, only the recorded tip is wrong (ref repair) | default — `syncwheel coordination repair --ref <ref> > plan.json` |
 | Recorded and observed commits differ only in shape, same tree | `--freeze-backend tree-equivalent-state-cas` |
 | The ref advanced through an exact, reviewed fast-forward | `--freeze-backend fast-forward-state-cas` |
+| Several owned refs advanced by reviewed fast-forwards | Repeat `--ref` for exactly the drifted set with `--freeze-backend fast-forward-state-cas` |
 | A state was published before 0.42.2 and carries the legacy manifest-digest form | `--freeze-backend state-digest-migration` (or let the next publish/push/compose migrate it automatically) |
+
+Multi-ref plans and evidence use schema 2; single-ref schema 1 remains unchanged.
+Older readers treat set evidence as opaque, but older executors cannot apply
+set plans. Upgrade coordinating writers as well: old claims backfill can inherit
+set evidence under a new scope and create a state rejected by supporting readers.
+Current backfill drops inherited set evidence and validates its child before
+publishing; the proof stays in the immutable repair parent.
 
 Each backend proves ancestry/tree/ownership before writing and only ever appends
 coordination state — none of them touch the managed branch itself.

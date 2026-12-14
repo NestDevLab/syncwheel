@@ -284,6 +284,36 @@ operation never updates the managed branch. A non-descendant tip, an oversized
 interval, a changed plan, ownership uncertainty, state lease loss, or any
 pre- or post-CAS managed-ref drift stops fail-closed.
 
+### Several fast-forwarded managed refs
+
+Only `fast-forward-state-cas` accepts repeated `--ref`. With at least two refs,
+planning requires the exact drifted set and emits a version 2 plan containing
+`repairedRefs` in canonical order and `refProofs` keyed by ref. Each proof retains
+the single-ref endpoint SHA/tree and bounded interval count, list and digest.
+Missing refs and digest-only migration/heal cannot join the set. The batch
+retains a legacy or orphaned digest unchanged; a scalar migration/heal can follow
+once all refs are aligned. A single failure
+rejects the plan without partial repair.
+
+Apply verifies the plan digest and recomputes the complete plan, including every
+ref proof and guarded observation. It uses the existing backend's ownership and
+ref observations before and after a single leased state push. The sole child
+preserves the parent except for publication metadata, the named managed tips,
+empty `changed_refs`, scope `repair-evidence-set:v2` and version 2
+`repair_evidence`. The evidence maps each ref to recorded/observed tips and
+trees, interval count and interval digest. State validation checks this shape and
+its correspondence with managed tips; post-verification checks the exact child.
+
+Single-ref schema 1 plans and evidence are unchanged, including their digest
+calculation. Existing state schemas remain readable by earlier versions, which
+treat repair evidence as opaque and cannot validate the new proof map. Their
+single-ref apply protocol rejects version 2 plans. Read compatibility does not
+imply write compatibility: older claims-backfill writers copy the inherited
+evidence into a new scope, which supporting readers reject. Upgrade coordinating
+writers before using multi-ref repair. Current backfill removes the inherited
+version 2 evidence and validates its child before pushing, preserving the proof
+in the immutable repair parent.
+
 ### Recorded control-manifest digest forms
 
 A state's `manifest_digest` covers `.syncwheel/manifest.json` as committed on

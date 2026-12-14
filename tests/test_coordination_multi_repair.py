@@ -1,0 +1,322 @@
+"""Multi-ref repair qualification using isolated coordination fixtures."""
+
+import copy
+import json
+import unittest
+import uuid
+from unittest import mock
+
+from tests import test_coordination as fixtures
+
+
+class MultiRefRepairTest(fixtures.ActiveActiveCoordinationTest):
+    def fixture(self, name='multi-repair', count=2, drift_count=None):
+        origin = self.create_remote(name)
+        repo = self.clone(origin, name)
+        self.init_coordinated(repo)
+        stacks = ['selected', 'unrelated'][:count - 1]
+        for stack in stacks:
+            source = self.commit_on_branch(repo, 'pr/' + stack, stack + '.txt')
+            self.run_cli(repo, 'stack', 'create', stack, source, '--branch', 'pr/' + stack)
+        self.run_cli(repo, 'int', 'push')
+        for stack in stacks:
+            self.run_cli(repo, 'stack', 'push', stack)
+        self.run_cli(repo, 'int', 'push')
+        module = self.load_module()
+        manifest, _ = module.load_manifest(repo)
+        parent_tip, parent = self.remote_state(origin)
+        refs = ['refs/heads/integration/shared', *['refs/heads/pr/' + stack for stack in stacks]]
+        result = dict(origin=origin, repo=repo, module=module, manifest=manifest,
+                      parent_tip=parent_tip, parent=parent, refs=refs, observed={})
+        for ref in refs[:count if drift_count is None else drift_count]:
+            result['observed'][ref] = self.advance(result, ref)
+        return result
+
+    def advance(self, fixture, ref, local=True):
+        repo = fixture['repo']
+        old = fixture['observed'].get(ref, fixture['parent']['managed_refs'][ref])
+        tree = self.git(repo, 'rev-parse', old + '^{tree}').stdout.strip()
+        tip = self.git(repo, 'commit-tree', tree, '-p', old, '-m', 'test: reviewed ref advance').stdout.strip()
+        self.git(repo, 'push', '--no-verify', 'origin', tip + ':' + ref)
+        if local:
+            self.git(repo, 'update-ref', ref, tip, old)
+        return tip
+
+    def plan(self, fixture, refs=None, backend='fast-forward-state-cas'):
+        return fixture['module'].coordination_repair_plan(
+            fixture['repo'], fixture['manifest'], refs or fixture['refs'], backend,
+        )[0]
+
+    def local_state(self, fixture):
+        repo = fixture['repo']
+        profile = repo / '.syncwheel/profile.local.json'
+        return (self.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').stdout,
+                (repo / '.git/index').read_bytes(), (repo / '.syncwheel/manifest.json').read_bytes(),
+                profile.read_bytes() if profile.exists() else None)
+
+    def test_multi_ref_repair_joint_state_child_and_following_stack_dry_run(self):
+        fixture = self.fixture(count=3, drift_count=2)
+        module, repo, refs = fixture['module'], fixture['repo'], fixture['refs'][:2]
+        for ref in refs:
+            with self.assertRaisesRegex(module.SyncwheelError, 'non-target managed refs') as error:
+                self.plan(fixture, [ref])
+            for drifted in refs:
+                self.assertIn(drifted, str(error.exception))
+        arguments = ['coordination', 'repair', '--freeze-backend', 'fast-forward-state-cas']
+        for ref in reversed(refs):
+            arguments += ['--ref', ref]
+        plan = json.loads(self.run_cli(repo, *arguments).stdout)
+        self.assertEqual(plan['schemaVersion'], 2)
+        self.assertEqual(plan['repairedRefs'], sorted(refs))
+        self.assertNotIn('repairedRef', plan)
+        pushes = []
+        push = module.run_authorized_push
+        def capture(*args, **kwargs):
+            pushes.append(args[3])
+            return push(*args, **kwargs)
+        with mock.patch.object(module, 'run_authorized_push', side_effect=capture):
+            result = module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        self.assertEqual(pushes, [[plan['stateRef']]])
+        tip, child = self.remote_state(fixture['origin'])
+        self.assertEqual(tip, result['state_tip'])
+        self.assertEqual(self.git(repo, 'rev-list', '--parents', '-n', '1', tip).stdout.split()[1:], [fixture['parent_tip']])
+        expected = dict(fixture['parent']['managed_refs'])
+        expected.update(fixture['observed'])
+        self.assertEqual(child['managed_refs'], expected)
+        self.assertEqual(child['changed_refs'], {})
+        self.assertEqual(child['publication_scope'], 'repair-evidence-set:v2')
+        self.assertEqual(child['repair_evidence'], module.coordination_multi_repair_evidence(plan))
+        changed = {'publication_id', 'parent_state', 'created_at', 'syncwheel_version', 'installation_id',
+                   'managed_refs', 'changed_refs', 'publication_scope', 'repair_evidence'}
+        for key in set(child) | set(fixture['parent']):
+            if key not in changed:
+                self.assertEqual(child.get(key), fixture['parent'].get(key), key)
+        self.assertEqual(self.git(repo, 'rev-list', '--count', fixture['parent_tip'] + '..' + tip).stdout.strip(), '1')
+        self.run_cli(repo, 'stack', 'push', 'selected', '--dry-run')
+
+    def test_multi_ref_repair_non_fast_forward_leaves_state_refs_and_local_state_unchanged(self):
+        fixture = self.fixture()
+        module, repo, ref = fixture['module'], fixture['repo'], fixture['refs'][-1]
+        tree = self.git(repo, 'rev-parse', fixture['parent']['managed_refs'][ref] + '^{tree}').stdout.strip()
+        tip = self.git(repo, 'commit-tree', tree, '-m', 'test: unrelated root').stdout.strip()
+        self.git(repo, 'push', '--no-verify', 'origin', '+' + tip + ':' + ref)
+        before, remote = self.local_state(fixture), self.git(repo, 'ls-remote', '--refs', 'origin').stdout
+        with mock.patch.object(module, 'run_authorized_push') as push:
+            with self.assertRaisesRegex(module.SyncwheelError, 'not a descendant'):
+                self.plan(fixture)
+            push.assert_not_called()
+        self.assertEqual(self.local_state(fixture), before)
+        self.assertEqual(self.git(repo, 'ls-remote', '--refs', 'origin').stdout, remote)
+
+    def test_multi_ref_repair_three_drifted_two_named_lists_all_three(self):
+        fixture = self.fixture(count=3)
+        with self.assertRaisesRegex(fixture['module'].SyncwheelError, 'non-target managed refs') as error:
+            self.plan(fixture, fixture['refs'][:2])
+        for ref in fixture['refs']:
+            self.assertIn(ref, str(error.exception))
+        self.assertEqual(self.remote_state(fixture['origin'])[0], fixture['parent_tip'])
+
+    def test_multi_ref_repair_aligned_duplicates_backends_and_missing_are_refused(self):
+        fixture = self.fixture(count=3, drift_count=2)
+        module, repo, refs = fixture['module'], fixture['repo'], fixture['refs']
+        cases = [(refs, 'fast-forward-state-cas', 'have not drifted'),
+                 (refs[:2] + [refs[0]], 'fast-forward-state-cas', 'duplicate')]
+        for backend in ('github-lock', 'tree-equivalent-state-cas', 'state-digest-migration',
+                        'state-digest-heal', 'missing-ref-create-cas'):
+            cases.append((refs[:2], backend, 'multiple refs require'))
+        before = self.local_state(fixture)
+        for selected, backend, message in cases:
+            with self.subTest(backend=backend, selected=selected):
+                with self.assertRaisesRegex(module.SyncwheelError, message):
+                    self.plan(fixture, selected, backend)
+                self.assertEqual(self.local_state(fixture), before)
+        self.git(repo, 'push', '--no-verify', 'origin', ':' + refs[1])
+        with self.assertRaisesRegex(module.SyncwheelError, 'missing-ref restore remains single-ref'):
+            self.plan(fixture, refs[:2])
+
+    def test_multi_ref_repair_stale_ref_state_and_tampered_proof_refused_without_writes(self):
+        for action in ('ref', 'state', 'proof'):
+            with self.subTest(action=action):
+                fixture = self.fixture('multi-stale-' + action)
+                module, repo, refs = fixture['module'], fixture['repo'], fixture['refs']
+                plan = self.plan(fixture)
+                if action == 'ref':
+                    self.advance(fixture, refs[-1], local=False)
+                elif action == 'state':
+                    child = copy.deepcopy(fixture['parent'])
+                    child.update(parent_state=fixture['parent_tip'], publication_id=str(uuid.uuid4()))
+                    tip = module.create_coordination_state_commit(repo, child, fixture['parent_tip'])
+                    self.git(repo, 'push', '--no-verify', 'origin', tip + ':' + plan['stateRef'])
+                else:
+                    plan['refProofs'][refs[-1]]['expectedRemoteTree'] = 'f' * 40
+                    plan['planDigest'] = module.canonical_json_digest({k: v for k, v in plan.items() if k != 'planDigest'})
+                before, remote = self.local_state(fixture), self.git(repo, 'ls-remote', '--refs', 'origin').stdout
+                with mock.patch.object(module, 'run_authorized_push') as push:
+                    with self.assertRaisesRegex(module.SyncwheelError, 'reviewed plan drifted'):
+                        module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                    push.assert_not_called()
+                self.assertEqual(self.local_state(fixture), before)
+                self.assertEqual(self.git(repo, 'ls-remote', '--refs', 'origin').stdout, remote)
+
+    def test_multi_ref_repair_validates_evidence_and_allows_later_scalar_repair(self):
+        fixture = self.fixture()
+        module, repo, refs = fixture['module'], fixture['repo'], fixture['refs']
+        module.apply_coordination_repair_plan(repo, fixture['manifest'], self.plan(fixture))
+        _tip, child = self.remote_state(fixture['origin'])
+        for tamper in ('scope', 'tip', 'count', 'refs'):
+            changed = copy.deepcopy(child)
+            if tamper == 'scope':
+                changed['publication_scope'] = 'repair-evidence:other'
+            elif tamper == 'tip':
+                changed['repair_evidence']['refs'][refs[0]]['observedTip'] = 'e' * 40
+            elif tamper == 'count':
+                changed['repair_evidence']['refs'][refs[0]]['advanceCommitCount'] = True
+            else:
+                del changed['repair_evidence']['refs'][refs[0]]
+            with self.subTest(tamper=tamper), self.assertRaises(module.SyncwheelError):
+                module.validate_coordination_state(changed)
+        # A subsequent scalar repair replaces the set evidence with the legacy shape.
+        self.advance(fixture, refs[0], local=False)
+        scalar = self.plan(fixture, [refs[0]])
+        module.apply_coordination_repair_plan(repo, fixture['manifest'], scalar)
+        self.assertEqual(self.remote_state(fixture['origin'])[1]['repair_evidence']['schemaVersion'], 1)
+
+    def test_multi_ref_repair_preserves_digest_then_migrates_or_heals_separately(self):
+        for backend in ('state-digest-migration', 'state-digest-heal'):
+            with self.subTest(backend=backend):
+                fixture = self.fixture('multi-' + backend)
+                module, repo = fixture['module'], fixture['repo']
+                parent = copy.deepcopy(fixture['parent'])
+                digest = (self.legacy_state_manifest_digest(repo, parent)
+                          if backend == 'state-digest-migration' else '0' * 64)
+                parent.update(manifest_digest=digest, parent_state=fixture['parent_tip'], publication_id=str(uuid.uuid4()))
+                state_tip = module.create_coordination_state_commit(repo, parent, fixture['parent_tip'])
+                config = module.coordination_config(fixture['manifest'])
+                self.git(repo, 'push', '--no-verify', 'origin', state_tip + ':' + module.coordination_state_ref(config))
+                plan = self.plan(fixture)
+                self.assertNotIn('expectedManifestDigest', plan)
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                repair_tip, repaired = self.remote_state(fixture['origin'])
+                self.assertEqual(repaired['manifest_digest'], digest)
+                self.assertEqual(repaired['parent_state'], state_tip)
+                scalar = self.plan(fixture, [fixture['refs'][0]], backend)
+                self.assertEqual(scalar['schemaVersion'], 1)
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], scalar)
+                _tip, healed = self.remote_state(fixture['origin'])
+                self.assertEqual(healed['manifest_digest'], scalar['expectedManifestDigest'])
+                self.assertEqual(healed['parent_state'], repair_tip)
+                self.assertEqual(healed['managed_refs'], repaired['managed_refs'])
+                self.assertEqual(healed['manifest'], repaired['manifest'])
+
+    def test_multi_ref_repair_keeps_distinct_per_ref_trees_counts_and_interval_digests(self):
+        fixture = self.prepare_fast_forward_repair('multi-distinct-proofs', peer='published')
+        module, repo, peer = fixture['module'], fixture['repo'], fixture['peer_ref']
+        recorded = fixture['parent']['managed_refs'][peer]
+        tree = self.git(repo, 'rev-parse', recorded + '^{tree}').stdout.strip()
+        tip = self.git(repo, 'commit-tree', tree, '-p', recorded, '-m', 'test: peer advance').stdout.strip()
+        self.git(repo, 'push', '--no-verify', 'origin', tip + ':' + peer)
+        plan, _ = module.coordination_repair_plan(repo, fixture['manifest'], [fixture['ref'], peer], 'fast-forward-state-cas')
+        first, second = plan['refProofs'][fixture['ref']], plan['refProofs'][peer]
+        self.assertNotEqual(first['expectedRecordedTree'], first['expectedRemoteTree'])
+        self.assertEqual(first['expectedAdvanceCommitCount'], 2)
+        self.assertEqual(second['expectedAdvanceCommitCount'], 1)
+        self.assertNotEqual(first['expectedAdvanceCommitsDigest'], second['expectedAdvanceCommitsDigest'])
+        module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        evidence = self.remote_state(fixture['origin'])[1]['repair_evidence']['refs']
+        for ref, proof in plan['refProofs'].items():
+            self.assertEqual(evidence[ref]['advanceCommitsDigest'], proof['expectedAdvanceCommitsDigest'])
+            self.assertEqual(evidence[ref]['observedTree'], proof['expectedRemoteTree'])
+
+    def test_single_ref_repair_keeps_legacy_plan_and_evidence_shape(self):
+        fixture = self.prepare_fast_forward_repair('legacy-plan-compatible')
+        module, repo, plan = fixture['module'], fixture['repo'], fixture['plan']
+        self.assertEqual(set(plan), {
+            'schemaVersion', 'operation', 'coordinationId', 'remote', 'stateRef', 'expectedStateTip',
+            'repairedRef', 'expectedRecordedTip', 'expectedRemoteTip', 'guardedRefs', 'localManifestDigest',
+            'status', 'precondition', 'freezeBackend', 'repairClass', 'expectedRecordedTree',
+            'expectedRemoteTree', 'expectedAdvanceCommits', 'expectedAdvanceCommitCount',
+            'expectedAdvanceCommitsDigest', 'proof', 'planDigest',
+        })
+        self.assertEqual(plan['schemaVersion'], 1)
+        path = self.tmp / 'reviewed-scalar-plan.json'
+        path.write_text(json.dumps(plan))
+        self.run_cli(repo, 'coordination', 'repair', '--ref', plan['repairedRef'],
+                     '--freeze-backend', 'fast-forward-state-cas', '--apply', '--plan-file', str(path))
+        _tip, child = self.remote_state(fixture['origin'])
+        self.assertEqual(child['publication_scope'], 'repair-evidence:' + plan['repairedRef'])
+        self.assertEqual(set(child['repair_evidence']), {
+            'schemaVersion', 'planDigest', 'proof', 'ref', 'recordedTip', 'observedTip',
+            'recordedTree', 'observedTree', 'advanceCommitCount', 'advanceCommitsDigest',
+        })
+        self.assertEqual(child['repair_evidence']['schemaVersion'], 1)
+
+    def test_multi_ref_repair_guards_refs_before_cas_and_after_publication(self):
+        for phase in ('before', 'after'):
+            with self.subTest(phase=phase):
+                fixture = self.fixture('multi-guard-' + phase)
+                module, repo = fixture['module'], fixture['repo']
+                plan = self.plan(fixture)
+                test = self
+                class ConcurrentBackend(module.FastForwardStateCasCoordinationRepairBackend):
+                    def apply(self, **kwargs):
+                        if phase == 'before':
+                            test.advance(fixture, fixture['refs'][-1], local=False)
+                        result = super().apply(**kwargs)
+                        if phase == 'after':
+                            test.advance(fixture, fixture['refs'][-1], local=False)
+                        return result
+                with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted'):
+                    module.apply_coordination_repair_plan(repo, fixture['manifest'], plan, ConcurrentBackend())
+                tip, child = self.remote_state(fixture['origin'])
+                if phase == 'before':
+                    self.assertEqual(tip, fixture['parent_tip'])
+                else:
+                    self.assertEqual(child['parent_state'], fixture['parent_tip'])
+                    for ref, observed in fixture['observed'].items():
+                        self.assertEqual(child['managed_refs'][ref], observed)
+
+    def test_multi_ref_repair_allows_claims_backfill_without_inheriting_evidence(self):
+        fixture = self.fixture('multi-claims-backfill')
+        module, repo = fixture['module'], fixture['repo']
+        module.apply_coordination_repair_plan(repo, fixture['manifest'], self.plan(fixture))
+        repair_tip, repaired = self.remote_state(fixture['origin'])
+        source_ref = fixture['refs'][-1]
+        claim_ref = module.coordination_claim_ref(source_ref)
+        self.git(repo, 'push', '--no-verify', 'origin', ':' + claim_ref)
+        self.run_cli(repo, 'coordination', 'claims', 'backfill', '--apply', '--reason', 'restore fixture claim')
+        tip, child = self.remote_state(fixture['origin'])
+        self.assertNotEqual(tip, repair_tip)
+        self.assertEqual(child['parent_state'], repair_tip)
+        self.assertEqual(child['publication_scope'], 'claims-backfill')
+        self.assertNotIn('repair_evidence', child)
+        self.assertNotEqual(child['claims'][source_ref], repaired['claims'][source_ref])
+        for field in ('managed_refs', 'manifest', 'manifest_digest', 'tombstones'):
+            self.assertEqual(child[field], repaired[field])
+        self.assertEqual(module.coordination_state_from_commit(repo, repair_tip)['repair_evidence']['schemaVersion'], 2)
+        config = module.coordination_config(fixture['manifest'])
+        self.assertEqual(module.read_remote_coordination_state(repo, config, fetch=True)['tip'], tip)
+
+    def test_rejected_stack_push_repair_residue_is_metadata_then_pending_intent(self):
+        fixture = self.fixture('rejected-push-residue', count=3, drift_count=0)
+        module, repo = fixture['module'], fixture['repo']
+        self.advance(fixture, fixture['refs'][-1], local=False)
+        before = module.ref_tip(repo, 'integration/shared')
+        manifest, path = module.load_manifest(repo)
+        next(stack for stack in manifest['stacks'] if stack['id'] == 'selected').setdefault('meta', {})['fixture_note'] = 'reviewed local metadata'
+        module.save_manifest(path, manifest)
+        remote = self.git(repo, 'ls-remote', '--refs', 'origin').stdout
+        result = self.run_cli(repo, 'stack', 'push', 'selected', expected=2)
+        self.assertIn('no longer matches its managed remote refs', result.stderr)
+        after = module.ref_tip(repo, 'integration/shared')
+        self.assertNotEqual(after, before)
+        self.assertEqual(self.git(repo, 'show', '-s', '--format=%s', after).stdout.strip(), 'chore: restore Syncwheel control manifest')
+        pending = module.pending_coordination_publications(repo, path)
+        self.assertTrue(any(item['scope'] == 'stack:selected' for item in pending))
+        self.assertEqual(self.git(repo, 'ls-remote', '--refs', 'origin').stdout, remote)
+        self.assertEqual(self.remote_state(fixture['origin'])[0], fixture['parent_tip'])
+
+
+def load_tests(loader, tests, pattern):
+    # Reuse fixture methods, without running the inherited single-ref suite twice.
+    return unittest.TestSuite(MultiRefRepairTest(name) for name in loader.getTestCaseNames(MultiRefRepairTest)
+                              if name in MultiRefRepairTest.__dict__)

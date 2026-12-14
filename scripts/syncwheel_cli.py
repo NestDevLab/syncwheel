@@ -525,8 +525,9 @@ def build_parser(commands, version):
     )
     coordination_repair_p.add_argument(
         '--ref',
+        action='append',
         required=False,
-        help='full already-owned managed branch ref to repair (required while planning)',
+        help='full owned branch ref; repeat only with fast-forward-state-cas (required while planning)',
     )
     coordination_repair_p.add_argument('-a', '--apply', action='store_true')
     coordination_repair_p.add_argument(
