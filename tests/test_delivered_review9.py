@@ -303,6 +303,14 @@ runpy.run_path(script, run_name='__main__')
         self.assertIn('syncwheel gc --apply --delivered', listing)
         self.assertNotIn('syncwheel worktree restore-retired', listing)
 
+    def test_docs_preserve_cache_deletion_and_normalisation_boundaries(self):
+        contract = Path(api.__file__).parents[1] / 'docs/design/housekeeping-after-merge.md'
+        text = ' '.join(contract.read_text().split())
+        self.assertIn('Files a person places inside recognised node_modules', text)
+        self.assertIn('can be deleted in phase 2', text)
+        self.assertIn('line-ending-only differences are not compared byte for byte', text)
+        self.assertIn('Only an explicitly named `worktree release <lane> --apply`', text)
+
 
 class ParentMountReviewTest(unittest.TestCase):
     def setUp(self):
