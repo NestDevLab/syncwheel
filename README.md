@@ -318,23 +318,24 @@ tombstones and unselected tips remain unchanged. No code ref is pushed.
 
 If a push landed or may have landed, the error names its child state tip:
 run `syncwheel handoff`, then plan again. A lost lease with a rival tip reports
-that another writer won and this repair recorded nothing; it never overwrites
-the rival.
+that another writer won. Confirmed rejections say nothing was recorded and omit
+the unpublished child tip; run `syncwheel handoff`, then plan again.
 
 A fast-forwarded managed ref and a remotely deleted managed ref cannot currently
 be repaired while both are pending: batch FF refuses missing refs, and scalar
 missing-ref restore refuses the other drift. There is no combined repair for
 that situation.
 
-Planning or applying a joint repair requires **0.53.25**. Reading or writing its
-state afterwards has been tested down to **0.53.22**, which does not validate the
-new evidence; older versions are unverified.
+Joint plan/apply requires **0.53.25**. Reading the repaired state and publishing
+stacks afterwards are tested down to **0.47.10**; claims backfill and scalar
+repair on that state are tested with **0.53.22**. Versions before 0.47.10 are
+unverified.
 
 Single-ref plans, digests and evidence retain schema 1. Multi-ref plans use
 schema 2 with ordered `repairedRefs` and a `refProofs` map; their evidence uses
 schema 2 with a `refs` map and scope `repair-evidence-set:v2`. Versions before 0.53.25
-cannot apply these plans. The tested 0.53.22 reader treats the new evidence as
-opaque and does not validate multi-ref proofs. Supporting readers validate version 2 evidence strictly only
+cannot apply these plans. Tested older readers treat the new evidence as opaque
+and do not validate multi-ref proofs. Supporting readers validate version 2 evidence strictly only
 in scope `repair-evidence-set:v2`. Evidence carried into another scope by an
 older writer is inert history: it remains readable and is never used as proof
 for that publication. Current writers remove or replace inherited set evidence;

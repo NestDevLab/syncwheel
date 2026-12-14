@@ -374,12 +374,27 @@ class MultiRefRepairTest(unittest.TestCase):
         self.assertIn(child_tip, str(error))
         self.assertIn('run syncwheel handoff, then plan again', str(error))
 
+    def assert_rejection_message(self, error, child_tip):
+        self.assertIn('nothing was recorded', str(error))
+        self.assertIn('run syncwheel handoff, then plan again', str(error))
+        self.assertNotIn('child state tip', str(error))
+        self.assertNotIn(child_tip, str(error))
+
     def test_multi_ref_repair_state_lease_preserves_rival_between_check_and_push(self):
         fixture = self.fixture('last-state-lease')
         module, repo = fixture['module'], fixture['repo']
         plan = self.plan(fixture)
         push = module.run_authorized_push
         recorded = {}
+        def reject(root, command, *args, **kwargs):
+            recorded['child'] = command[-1].split(':', 1)[0]
+            return subprocess.CompletedProcess(command, 1, '', 'fixture push rejected')
+        with mock.patch.object(module, 'run_authorized_push', side_effect=reject):
+            with self.assertRaisesRegex(module.SyncwheelError, 'state CAS was rejected without mutation') as error:
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        self.assert_rejection_message(error.exception, recorded['child'])
+        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
+
         def race(root, command, *args, **kwargs):
             recorded['child'] = command[-1].split(':', 1)[0]
             recorded['rival'] = self.push_rival_state(fixture, fixture['parent_tip'], fixture['parent'])
@@ -390,7 +405,7 @@ class MultiRefRepairTest(unittest.TestCase):
         self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['rival'])
         self.assertIn('nothing was recorded', str(error.exception))
         self.assertNotIn('unknown', str(error.exception))
-        self.assert_recovery_message(error.exception, recorded['child'])
+        self.assert_rejection_message(error.exception, recorded['child'])
 
     def test_multi_ref_repair_uncertain_or_landed_errors_name_child_and_recovery(self):
         for phase in ('lost-reply', 'lost-reply-rival', 'later-state', 'postflight'):

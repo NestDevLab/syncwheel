@@ -8321,9 +8321,10 @@ class GitHubLockCoordinationRepairBackend(CoordinationRepairBackend):
         )
 
 
-def coordination_repair_recovery_error(message, child_tip):
+def coordination_repair_recovery_error(message, child_tip=None):
+    outcome = f'child state tip: {child_tip}' if child_tip else 'nothing was recorded by this repair'
     return SyncwheelError(
-        f'{message}; child state tip: {child_tip}; run syncwheel handoff, then plan again'
+        f'{message}; {outcome}; run syncwheel handoff, then plan again'
     )
 
 
@@ -8399,7 +8400,7 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
             )[kwargs['state_ref']]
             if observed == kwargs['expected_state_tip']:
                 raise coordination_repair_recovery_error(
-                    'coordination repair state CAS was rejected without mutation', kwargs['new_state_tip'])
+                    'coordination repair state CAS was rejected without mutation')
             if observed != kwargs['new_state_tip']:
                 rejected = False
                 for line in (result.stdout or '').splitlines():
@@ -8410,8 +8411,7 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
                         rejected = True
                 if observed is not None and rejected:
                     raise coordination_repair_recovery_error(
-                        f'coordination repair state lease lost: another writer won at {observed}; '
-                        'nothing was recorded by this repair', kwargs['new_state_tip'])
+                        f'coordination repair state lease lost: another writer won at {observed}')
                 raise coordination_repair_recovery_error(
                     'coordination repair outcome is unknown after state CAS rejection', kwargs['new_state_tip'])
         return {'proof': self.proof, 'stateOnly': True}
@@ -8526,7 +8526,6 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
             ):
                 raise coordination_repair_recovery_error(
                     'coordination repair missing-ref CAS was rejected without mutation',
-                    kwargs['new_state_tip'],
                 )
             if (
                 observed.get(repaired_ref) != repaired_tip
