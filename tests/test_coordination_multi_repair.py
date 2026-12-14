@@ -2,6 +2,8 @@
 
 import copy
 import json
+import io
+from types import SimpleNamespace
 import subprocess
 import unittest
 import uuid
@@ -650,6 +652,147 @@ class MultiRefRepairTest(unittest.TestCase):
         self.assertIs(observed.exception, wrapped)
         self.assertIs(observed.exception.__cause__, original)
 
+    def test_repair_ownership_uses_one_listing_across_publications(self):
+        for missing in (False, True):
+            for boundary in ('own-listed', 'own-after', 'unrelated-after'):
+                with self.subTest(missing=missing, boundary=boundary):
+                    fixture, plan = self.landed_repair_case('ownership-' + uuid.uuid4().hex, missing)
+                    module, repo = fixture['module'], fixture['repo']
+                    push, git = module.run_authorized_push, module.git
+                    recorded = {'listings': 0}
+                    def publish_later():
+                        tip, state = self.coordination.remote_state(fixture['origin'])
+                        if boundary.startswith('own'):
+                            recorded['later'] = self.publish_later_state(fixture, tip, state)
+                        else:
+                            writer = self.coordination.clone(fixture['origin'], 'unrelated-' + uuid.uuid4().hex)
+                            state.update(coordination_id='unrelated', parent_state=None,
+                                         publication_id=str(uuid.uuid4()), publication_scope='fixture-unrelated',
+                                         changed_refs={}, claims={}, managed_refs={'refs/heads/pr/other-domain': tip})
+                            state.pop('repair_evidence', None)
+                            later = module.create_coordination_state_commit(writer, state)
+                            self.coordination.git(writer, 'push', '--no-verify', 'origin',
+                                                  later + ':refs/heads/syncwheel/state/unrelated')
+                            recorded['later'] = later
+                    def transport(root, command, *args, **kwargs):
+                        result = push(root, command, *args, **kwargs)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        recorded['child'] = command[-1].split(':', 1)[0]
+                        recorded['refs'] = self.coordination.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').stdout
+                        path = repo / '.git' / 'FETCH_HEAD'
+                        recorded['head'] = path.read_bytes() if path.exists() else None
+                        return result
+                    def read(root, *args, **kwargs):
+                        if ('child' in recorded and args[:2] == ('ls-remote', '--heads')
+                                and args[-1] == f'refs/heads/{module.COORDINATION_STATE_PREFIX}*'):
+                            recorded['listings'] += 1
+                            if recorded['listings'] == 1 and boundary == 'own-listed':
+                                publish_later()
+                            result = git(root, *args, **kwargs)
+                            if recorded['listings'] == 1 and boundary != 'own-listed':
+                                publish_later()
+                            return result
+                        if args and args[0] == 'fetch' and len(args[-1]) == 40 and all(c in '0123456789abcdef' for c in args[-1]):
+                            raise module.SyncwheelError('fixture server refuses unadvertised object IDs')
+                        return git(root, *args, **kwargs)
+                    with mock.patch.object(module, 'run_authorized_push', side_effect=transport), \
+                            mock.patch.object(module, 'git', side_effect=read):
+                        if boundary == 'own-listed':
+                            with self.assertRaisesRegex(module.SyncwheelError, 'newer work was published afterwards') as error:
+                                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                            self.assert_recovery_message(error.exception, recorded['child'], missing=missing)
+                            self.assertIn(recorded['later'], str(error.exception))
+                        else:
+                            self.assertEqual(module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)['status'], 'repaired')
+                    self.assertEqual(recorded['listings'], 1)
+                    self.assertEqual(self.coordination.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').stdout, recorded['refs'])
+                    path = repo / '.git' / 'FETCH_HEAD'
+                    self.assertEqual(path.read_bytes() if path.exists() else None, recorded['head'])
+                    if missing and boundary == 'own-listed':
+                        self.assertTrue(module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)['recovered'])
+                    if missing:
+                        self.assertEqual(module.pending_coordination_publications(repo, repo / '.syncwheel' / 'manifest.json'), [])
+                    remote_tip = self.coordination.remote_state(fixture['origin'])[0]
+                    self.assertEqual(remote_tip, recorded['child'] if boundary == 'unrelated-after' else recorded['later'])
+
+    def test_repair_unavailable_reason_is_safe_and_chained(self):
+        module = self.coordination.load_module()
+        original = module.SyncwheelError('cannot reach https://user:secret@example.invalid/repo\x1b[31m\nnetwork offline\x00\nthird line\nfourth line')
+        verification = module.CoordinationRepairVerification(
+            self.coordination.tmp, 'origin', 'refs/heads/syncwheel/state/fixture', '2' * 40, {})
+        verification.recorded = True
+        with mock.patch.object(module, 'coordination_repair_fetch_state_object', side_effect=original):
+            with self.assertRaises(module.SyncwheelError) as caught:
+                verification.check_state('3' * 40)
+        error = caught.exception
+        self.assertIs(error.__cause__, original)
+        self.assertIn('cannot reach', str(error))
+        self.assertNotIn('secret', str(error))
+        self.assertNotIn('https://', str(error))
+        self.assertNotIn('\x1b', str(error))
+        self.assertNotIn('\x00', str(error))
+        self.assertNotIn('fourth line', str(error))
+        with self.assertRaises(module.SyncwheelError) as absent:
+            verification.check_state(None)
+        self.assertIn('state ref is absent', str(absent.exception))
+        self.assertIsInstance(absent.exception.__cause__, module.SyncwheelError)
+        listing = '3' * 40 + '\t' + verification.state_ref + '\n'
+        with mock.patch.object(module, 'git', return_value=subprocess.CompletedProcess([], 0, listing, '')), \
+                mock.patch.object(module, 'coordination_repair_fetch_state_object', side_effect=original):
+            with self.assertRaises(module.SyncwheelError) as ownership:
+                module.coordination_repair_ownership_states(self.coordination.tmp, {}, verification)
+        self.assertIn('ownership could not be verified', str(ownership.exception))
+        self.assertNotIn('already owned', str(ownership.exception))
+        self.assertNotIn('secret', str(ownership.exception))
+        self.assertIs(ownership.exception.__cause__, original)
+        action = mock.Mock(side_effect=error)
+        args = SimpleNamespace(func=action)
+        parser = mock.Mock()
+        parser.parse_known_args.return_value = (args, [])
+        output = io.StringIO()
+        with mock.patch.object(module, 'build_parser', return_value=parser), \
+                mock.patch.object(module, 'command_repo_acceptance', action), \
+                mock.patch.object(module.sys, 'argv', ['syncwheel']), \
+                mock.patch.object(module.sys, 'stderr', output):
+            self.assertEqual(module.main(), 2)
+        self.assertIn('cannot reach', output.getvalue())
+        self.assertNotIn('secret', output.getvalue())
+        self.assertNotIn('\x1b', output.getvalue())
+
+    def test_repair_push_destination_acceptance_is_not_fetch_remote_recording(self):
+        for missing in (False, True):
+            for unreadable in (False, True):
+                for extra_fetch_url in (False, True):
+                    with self.subTest(missing=missing, unreadable=unreadable, extra_fetch_url=extra_fetch_url):
+                        fixture, plan = self.landed_repair_case('split-url-' + uuid.uuid4().hex, missing)
+                        module, repo = fixture['module'], fixture['repo']
+                        destination = self.coordination.tmp / ('push-only-' + uuid.uuid4().hex + '.git')
+                        self.coordination.git(self.coordination.tmp, 'clone', '--bare', str(fixture['origin']), str(destination))
+                        self.coordination.git(repo, 'config', 'remote.origin.pushurl', str(destination))
+                        if extra_fetch_url:
+                            self.coordination.git(repo, 'config', '--add', 'remote.origin.url', str(destination))
+                        push, tips = module.run_authorized_push, module.remote_ref_tips
+                        recorded = {}
+                        def transport(root, command, *args, **kwargs):
+                            result = push(root, command, *args, **kwargs)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            recorded['child'] = command[-1].split(':', 1)[0]
+                            return result
+                        def observe(*args, **kwargs):
+                            if unreadable and 'child' in recorded:
+                                raise module.SyncwheelError('fixture fetch remote offline')
+                            return tips(*args, **kwargs)
+                        with mock.patch.object(module, 'run_authorized_push', side_effect=transport), \
+                                mock.patch.object(module, 'remote_ref_tips', side_effect=observe):
+                            with self.assertRaises(module.SyncwheelError) as error:
+                                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                        self.assertIn('push destination accepted', str(error.exception))
+                        self.assertIn('fetch remote does not show', str(error.exception))
+                        self.assertNotIn('was recorded', str(error.exception))
+                        self.assert_recovery_message(error.exception, recorded['child'], missing=missing)
+                        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
+                        self.assertEqual(self.coordination.remote_state(destination)[0], recorded['child'])
+
     def repair_push_case(self, missing):
         module = self.coordination.load_module()
         state_ref = 'refs/heads/syncwheel/state/fixture'
@@ -775,7 +918,9 @@ class MultiRefRepairTest(unittest.TestCase):
                             mock.patch.object(module, 'remote_ref_tips', return_value=observed) as observe:
                         if mismatched == 'unavailable':
                             observe.side_effect = module.SyncwheelError('fixture observation unavailable')
-                        with self.assertRaisesRegex(module.SyncwheelError, 'outcome is unknown') as error:
+                        message = ('was recorded; written refs changed after the push'
+                                   if mismatched not in (kwargs['state_ref'], 'unavailable') else 'outcome is unknown')
+                        with self.assertRaisesRegex(module.SyncwheelError, message) as error:
                             backend.apply(**kwargs)
                     self.assertIn('child state tip: ' + kwargs['new_state_tip'], str(error.exception))
                     self.assertNotIn('nothing was recorded', str(error.exception))

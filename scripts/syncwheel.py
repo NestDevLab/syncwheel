@@ -8326,9 +8326,48 @@ class CoordinationRepairRecoveryError(SyncwheelError):
     """A repair failure already carrying its exact recovery instructions."""
 
 
-def coordination_repair_fetch_state_object(repo_root, remote, tip):
+def coordination_repair_safe_text(value):
+    """Keep remote diagnostics printable and omit complete URLs, including credentials."""
+    value = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', str(value))
+    value = ''.join(char for char in value if char.isprintable() or char == '\n')
+    return re.sub(r'[a-zA-Z][a-zA-Z0-9+.-]*://\S+', '[remote URL]', value)
+
+
+def coordination_repair_reason(error):
+    text = coordination_repair_safe_text(error)
+    return ' | '.join(text.splitlines()[:3])[:300] or 'verification failed'
+
+
+def coordination_repair_ownership_states(repo_root, coordination, verification):
+    try:
+        listing = git(repo_root, 'ls-remote', '--heads', verification.remote,
+                      f'refs/heads/{COORDINATION_STATE_PREFIX}*').stdout.splitlines()
+    except SyncwheelError as exc:
+        raise verification.unavailable(cause=exc, ownership=True) from exc
+    states = []
+    for line in listing:
+        tip, separator, ref = line.partition('\t')
+        if not separator:
+            continue
+        try:
+            coordination_repair_fetch_state_object(repo_root, verification.remote, tip, ref=ref)
+            state = coordination_state_from_commit(repo_root, tip)
+            expected_ref = f"refs/heads/{default_coordination_state_branch(state['coordination_id'])}"
+            if ref != expected_ref:
+                raise SyncwheelError(f'coordination state branch mismatch: {ref}')
+        except SyncwheelError as exc:
+            raise verification.unavailable(tip, cause=exc, ownership=True) from exc
+        if ref == verification.state_ref:
+            verification.check_state(tip, fetched=True, ownership=True)
+        states.append({'ref': ref, 'tip': tip, 'state': state})
+    if not any(item['ref'] == verification.state_ref for item in states):
+        verification.check_state(None, ownership=True)
+    return states
+
+
+def coordination_repair_fetch_state_object(repo_root, remote, tip, *, ref=None):
     git(repo_root, 'fetch', '--quiet', '--no-write-fetch-head', '--no-tags',
-        '--no-recurse-submodules', '--refmap=', remote, tip)
+        '--no-recurse-submodules', '--refmap=', remote, ref or tip)
 
 
 class CoordinationRepairVerification:
@@ -8341,36 +8380,64 @@ class CoordinationRepairVerification:
         self.child_tip = child_tip
         self.coordination = coordination
         self.recorded = False
+        self.fetch_recorded = False
+        self.push_accepted = False
         self.recovery = ('run syncwheel handoff, then re-apply the same reviewed plan'
                          if missing else 'run syncwheel handoff, then plan again')
 
     def error(self, message):
         return coordination_repair_recovery_error(message, self.child_tip, recovery=self.recovery)
 
-    def unavailable(self, observed_tip=None):
-        message = ('coordination repair was recorded; later state could not be verified'
-                   if self.recorded else 'coordination repair outcome is unknown: later state could not be verified')
-        return self.error(f'{message} at {observed_tip or "(unavailable)"}')
+    def push_destination_is_separate(self):
+        if not self.push_accepted or self.fetch_recorded:
+            return False
+        try:
+            fetch = git(self.repo_root, 'remote', 'get-url', self.remote, check=False)
+            push = git(self.repo_root, 'remote', 'get-url', '--push', '--all', self.remote, check=False)
+            if fetch.returncode or push.returncode:
+                return False
+            fetch_urls = {normalized_remote_url(self.repo_root, url) for url in fetch.stdout.splitlines()}
+            push_urls = {normalized_remote_url(self.repo_root, url) for url in push.stdout.splitlines()}
+            return bool(fetch_urls and push_urls and fetch_urls.isdisjoint(push_urls))
+        except SyncwheelError:
+            return False
 
-    def check_state(self, observed_tip):
+    def unavailable(self, observed_tip=None, *, cause=None, ownership=False):
+        subject = 'ownership' if ownership else 'later state'
+        if self.push_destination_is_separate():
+            message = ('coordination repair push destination accepted it; fetch remote does not show it; '
+                       f'{subject} could not be verified')
+        elif self.recorded:
+            message = f'coordination repair was recorded; {subject} could not be verified'
+        else:
+            message = f'coordination repair outcome is unknown: {subject} could not be verified'
+        reason = ': ' + coordination_repair_reason(cause) if cause is not None else ''
+        return self.error(f'{message} at {observed_tip or "(unavailable)"}{reason}')
+
+    def check_state(self, observed_tip, *, fetched=False, ownership=False):
         if observed_tip == self.child_tip:
             self.recorded = True
+            self.fetch_recorded = True
             return
         try:
             if not observed_tip:
                 raise SyncwheelError('state ref is absent')
-            coordination_repair_fetch_state_object(self.repo_root, self.remote, observed_tip)
+            if not fetched:
+                coordination_repair_fetch_state_object(self.repo_root, self.remote, observed_tip, ref=self.state_ref)
             coordination_state_from_commit(self.repo_root, observed_tip, self.coordination.get('id'))
             ancestry = git(self.repo_root, 'merge-base', '--is-ancestor', self.child_tip, observed_tip, check=False)
             if ancestry.returncode not in (0, 1):
                 raise SyncwheelError('state ancestry is unavailable')
-        except SyncwheelError:
-            raise self.unavailable(observed_tip) from None
+        except SyncwheelError as exc:
+            raise self.unavailable(observed_tip, cause=exc, ownership=ownership) from exc
         if ancestry.returncode == 0:
             self.recorded = True
+            self.fetch_recorded = True
             raise self.error(
                 f'coordination repair was recorded; newer work was published afterwards at {observed_tip}'
             )
+        if self.push_destination_is_separate():
+            raise self.error(f'coordination repair push destination accepted it; fetch remote does not show it in current state {observed_tip}')
         message = ('coordination repair was recorded; current state'
                    if self.recorded else 'coordination repair outcome is unknown: current state')
         raise self.error(f'{message} {observed_tip} does not contain our child')
@@ -8381,8 +8448,8 @@ class CoordinationRepairVerification:
             yield
         except CoordinationRepairRecoveryError:
             raise
-        except SyncwheelError:
-            raise self.unavailable() from None
+        except SyncwheelError as exc:
+            raise self.unavailable(cause=exc) from exc
 
     def changed(self, detail):
         return self.error(f'coordination repair was recorded; subsequent post-verification found {detail}')
@@ -8401,17 +8468,11 @@ def coordination_repair_verify_observations(
         with verification.observation():
             observed = remote_ref_tips(repo_root, remote, refs)
         verification.check_state(observed.get(state_ref))
-        try:
-            # Fetch objects only: the ownership reader must not update tracking refs.
-            states = git(repo_root, 'ls-remote', '--heads', remote,
-                         f'refs/heads/{COORDINATION_STATE_PREFIX}*').stdout.splitlines()
-            for line in states:
-                tip, separator, ref = line.partition('\t')
-                if separator:
-                    coordination_repair_fetch_state_object(repo_root, remote, tip)
-            require_exclusive_coordination_ownership(repo_root, coordination, guarded_refs, fetch=False)
-        except SyncwheelError as exc:
-            raise verification.changed(f'ownership check failed after the push: {exc}') from exc
+        states = coordination_repair_ownership_states(repo_root, coordination, verification)
+        conflicts = coordination_ownership_conflicts(repo_root, coordination, guarded_refs, states=states)
+        if conflicts:
+            details = '; '.join(f"{item['coordination_id']}: {', '.join(item['refs'])}" for item in conflicts)
+            raise verification.changed('managed refs are already owned by another coordination domain: ' + details)
     else:
         require_exclusive_coordination_ownership(repo_root, coordination, guarded_refs)
         observed = remote_ref_tips(repo_root, remote, refs)
@@ -8431,6 +8492,7 @@ def coordination_repair_verify_observations(
 def coordination_repair_recovery_error(
     message, child_tip=None, recovery='run syncwheel handoff, then plan again',
 ):
+    message = coordination_repair_safe_text(message)
     outcome = f'child state tip: {child_tip}' if child_tip else 'nothing was recorded by this repair'
     return CoordinationRepairRecoveryError(
         f'{message}; {outcome}; {recovery}'
@@ -8467,6 +8529,7 @@ def coordination_repair_push(
         raise coordination_repair_recovery_error(str(exc)) from exc
     if result.returncode == 0:
         verification.recorded = True
+        verification.push_accepted = True
         return
 
     try:
@@ -8512,7 +8575,7 @@ def coordination_repair_push(
     verification.check_state(observed.get(state_ref))
     if all(observed.get(ref) == tip for ref, tip in new_refs.items()):
         return
-    raise verification.error('coordination repair was recorded; outcome is unknown: written refs changed after the push')
+    raise verification.error('coordination repair was recorded; written refs changed after the push')
 
 
 class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend):

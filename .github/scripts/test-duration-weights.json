@@ -1,5 +1,5 @@
 {
-  "source": "Python 3.12, six local shards, 2026-09-21; multi-ref repair tests: Python 3.12.3, targeted nice 19, 2026-12-14; additional tests: Python 3.12.3, targeted nice 19, 2026-12-14 (subsecond measurements use CI default 1s); post-publication repair tests: Python 3.12.3, targeted nice 19, 2026-12-14; recovery context contract: Python 3.12.3, targeted nice 19, 2026-12-14",
+  "source": "Python 3.12, six local shards, 2026-09-21; multi-ref repair tests: Python 3.12.3, targeted nice 19, 2026-12-14; additional tests: Python 3.12.3, targeted nice 19, 2026-12-14 (subsecond measurements use CI default 1s); post-publication repair tests: Python 3.12.3, targeted nice 19, 2026-12-14; recovery context contract: Python 3.12.3, targeted nice 19, 2026-12-14; single-listing repair tests: Python 3.12.3, targeted nice 19, 2026-12-14",
   "minimum_seconds": 1.0,
   "weights": {
     "test_a14_refuses_dirt_added_after_reset_destination_preflight": 8.5,
@@ -291,12 +291,15 @@
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_failed_mixed_or_repeated_results_without_new_tips_are_uncertain": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_failed_push_requires_every_new_tip_or_stays_uncertain": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_landed_push_with_lost_reply_is_repaired": 14.2,
+    "test_coordination_multi_repair.MultiRefRepairTest.test_repair_ownership_uses_one_listing_across_publications": 51.2,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_postflight_guard_and_claim_errors_are_phase_aware": 17.5,
+    "test_coordination_multi_repair.MultiRefRepairTest.test_repair_push_destination_acceptance_is_not_fetch_remote_recording": 51.9,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_recovery_context_preserves_causes_without_double_wrapping": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_rejection_matching_does_not_invent_a_winning_writer": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_remote_failure_observes_old_or_new_tips": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_successful_push_to_two_urls_is_repaired": 10.8,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_successors_at_each_read_and_after_lost_reply": 34.3,
+    "test_coordination_multi_repair.MultiRefRepairTest.test_repair_unavailable_reason_is_safe_and_chained": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_unreadable_or_unrelated_later_state_reports_only_proven_facts": 39.6,
     "test_coordination_multi_repair.MultiRefRepairTest.test_single_ref_repair_keeps_legacy_plan_and_evidence_shape": 3.4,
     "test_journal.JournalModeTest.test_delivery_commands_are_forbidden": 1.1,
