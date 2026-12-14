@@ -306,9 +306,10 @@ its correspondence with managed tips only in scope `repair-evidence-set:v2`;
 post-verification checks the exact child.
 
 Single-ref schema 1 plans and evidence are unchanged, including their digest
-calculation. Existing state schemas remain readable by earlier versions, which
-treat repair evidence as opaque and cannot validate the new proof map. Their
-single-ref apply protocol rejects version 2 plans. An older claims-backfill
+calculation. Planning or applying set repairs requires 0.53.25. Version 0.53.22 is the
+lowest tested state reader/writer afterwards and treats repair evidence as
+opaque, without validating the new proof map. Older versions are unverified;
+the old single-ref apply protocol rejects version 2 plans. An older claims-backfill
 writer can carry version 2 evidence into its differently scoped child. Supporting
 readers treat that inherited field as inert history, without validating it as a
 current proof or using it to authorize an operation. This keeps such children
@@ -316,6 +317,14 @@ readable and permits subsequent publications and scalar repairs. Current
 publications build fresh state, scalar repairs and backfill remove inherited set
 evidence, and multi-ref repair replaces it with a freshly checked proof. Backfill
 validates its child before pushing; the original proof stays in its repair parent.
+
+A fast-forward drift and a remotely deleted managed ref cannot be repaired while
+both remain pending. A batch cannot include missing-ref restoration, and that
+scalar restoration refuses other drift; this protocol has no combined remedy.
+
+After an uncertain push or failed verification, errors identify the child state
+tip: run `syncwheel handoff`, then plan again. A rejected lease with a rival tip
+reports the competing writer's win and that this repair recorded nothing.
 
 ### Recorded control-manifest digest forms
 

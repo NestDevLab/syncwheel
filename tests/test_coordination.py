@@ -6881,12 +6881,12 @@ with module.coordination_publication_lock(Path(repo_path)):
                 self.git(repo, 'push', '--no-verify', 'origin', refspec)
                 refs_before = self.git(repo, 'ls-remote', '--heads', 'origin').stdout
                 with mock.patch.object(module, 'run_authorized_push') as push:
-                    with self.assertRaisesRegex(module.SyncwheelError, 'non-target managed refs'):
+                    with self.assertRaisesRegex(module.SyncwheelError, 'drifted managed refs'):
                         module.coordination_repair_plan(
                             repo, fixture['manifest'], fixture['ref'],
                             module.COORDINATION_REPAIR_FAST_FORWARD_BACKEND,
                         )
-                    with self.assertRaisesRegex(module.SyncwheelError, 'non-target managed refs'):
+                    with self.assertRaisesRegex(module.SyncwheelError, 'drifted managed refs'):
                         module.apply_coordination_repair_plan(
                             repo, fixture['manifest'], fixture['plan'],
                         )

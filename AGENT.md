@@ -142,9 +142,10 @@ For several fast-forwarded managed refs, preview `coordination repair` with
 exactly the drifted set; omitted, aligned extra or duplicate refs are refused.
 Review every proof in the version 2 `refProofs` map, then apply that exact plan.
 One state-only CAS repairs the entire set; missing refs and digest migration/heal
-remain single-ref. Single-ref schema 1 plans remain compatible. Older readers
-can read the outer state but do not validate version 2 evidence; older executors
-cannot apply multi-ref plans. Validate version 2 evidence strictly only in scope
+remain single-ref. Single-ref schema 1 plans remain compatible. Joint plan/apply
+requires 0.53.25; 0.53.22 is the lowest tested state reader/writer afterwards and
+does not validate version 2 evidence. Older versions are unverified, and older
+executors cannot apply multi-ref plans. Validate version 2 evidence strictly only in scope
 `repair-evidence-set:v2`; under any other scope inherited evidence is inert
 history, never an authorization proof. Children written by older backfill
 writers remain readable. Current writers remove or replace inherited set

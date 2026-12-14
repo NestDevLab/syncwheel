@@ -2,6 +2,7 @@
 
 import copy
 import json
+import subprocess
 import unittest
 import uuid
 from unittest import mock
@@ -64,7 +65,7 @@ class MultiRefRepairTest(unittest.TestCase):
         fixture = self.fixture(count=3, drift_count=2)
         module, repo, refs = fixture['module'], fixture['repo'], fixture['refs'][:2]
         for ref in refs:
-            with self.assertRaisesRegex(module.SyncwheelError, 'non-target managed refs') as error:
+            with self.assertRaisesRegex(module.SyncwheelError, 'drifted managed refs') as error:
                 self.plan(fixture, [ref])
             for drifted in refs:
                 self.assertIn(drifted, str(error.exception))
@@ -122,10 +123,11 @@ class MultiRefRepairTest(unittest.TestCase):
 
     def test_multi_ref_repair_three_drifted_two_named_lists_all_three(self):
         fixture = self.fixture(count=3)
-        with self.assertRaisesRegex(fixture['module'].SyncwheelError, 'non-target managed refs') as error:
+        with self.assertRaisesRegex(fixture['module'].SyncwheelError, 'drifted managed refs') as error:
             self.plan(fixture, fixture['refs'][:2])
         for ref in fixture['refs']:
             self.assertIn(ref, str(error.exception))
+        self.assertIn('; name all of them with --ref', str(error.exception))
         self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
 
     def test_multi_ref_repair_aligned_duplicates_backends_and_missing_are_refused(self):
@@ -346,15 +348,132 @@ class MultiRefRepairTest(unittest.TestCase):
                         if phase == 'after':
                             test.advance(fixture, fixture['refs'][-1], local=False)
                         return result
-                with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted'):
+                with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted') as error:
                     module.apply_coordination_repair_plan(repo, fixture['manifest'], plan, ConcurrentBackend())
                 tip, child = self.coordination.remote_state(fixture['origin'])
                 if phase == 'before':
                     self.assertEqual(tip, fixture['parent_tip'])
                 else:
+                    self.assert_recovery_message(error.exception, tip)
                     self.assertEqual(child['parent_state'], fixture['parent_tip'])
                     for ref, observed in fixture['observed'].items():
                         self.assertEqual(child['managed_refs'][ref], observed)
+
+    def push_rival_state(self, fixture, parent_tip, parent):
+        module, repo = fixture['module'], fixture['repo']
+        rival = copy.deepcopy(parent)
+        rival.update(parent_state=parent_tip, publication_id=str(uuid.uuid4()),
+                     publication_scope='fixture-rival', changed_refs={})
+        rival.pop('repair_evidence', None)
+        tip = module.create_coordination_state_commit(repo, rival, parent_tip)
+        state_ref = module.coordination_state_ref(module.coordination_config(fixture['manifest']))
+        self.coordination.git(repo, 'push', '--no-verify', 'origin', tip + ':' + state_ref)
+        return tip
+
+    def assert_recovery_message(self, error, child_tip):
+        self.assertIn(child_tip, str(error))
+        self.assertIn('run syncwheel handoff, then plan again', str(error))
+
+    def test_multi_ref_repair_state_lease_preserves_rival_between_check_and_push(self):
+        fixture = self.fixture('last-state-lease')
+        module, repo = fixture['module'], fixture['repo']
+        plan = self.plan(fixture)
+        push = module.run_authorized_push
+        recorded = {}
+        def race(root, command, *args, **kwargs):
+            recorded['child'] = command[-1].split(':', 1)[0]
+            recorded['rival'] = self.push_rival_state(fixture, fixture['parent_tip'], fixture['parent'])
+            return push(root, command, *args, **kwargs)
+        with mock.patch.object(module, 'run_authorized_push', side_effect=race):
+            with self.assertRaisesRegex(module.SyncwheelError, 'another writer won') as error:
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['rival'])
+        self.assertIn('nothing was recorded', str(error.exception))
+        self.assertNotIn('unknown', str(error.exception))
+        self.assert_recovery_message(error.exception, recorded['child'])
+
+    def test_multi_ref_repair_uncertain_or_landed_errors_name_child_and_recovery(self):
+        for phase in ('lost-reply', 'lost-reply-rival', 'later-state', 'postflight'):
+            with self.subTest(phase=phase):
+                fixture = self.fixture('after-push-' + phase)
+                module, repo = fixture['module'], fixture['repo']
+                plan = self.plan(fixture)
+                push, tips = module.run_authorized_push, module.remote_ref_tips
+                recorded = {}
+                def inspect(*args, **kwargs):
+                    if phase == 'lost-reply' and recorded.get('landed'):
+                        raise module.SyncwheelError('fixture remote inspection unavailable')
+                    return tips(*args, **kwargs)
+                def publish(root, command, *args, **kwargs):
+                    recorded['child'] = command[-1].split(':', 1)[0]
+                    result = push(root, command, *args, **kwargs)
+                    self.assertEqual(result.returncode, 0)
+                    recorded['landed'] = True
+                    if phase in ('later-state', 'lost-reply-rival'):
+                        tip, state = self.coordination.remote_state(fixture['origin'])
+                        recorded['rival'] = self.push_rival_state(fixture, tip, state)
+                    if phase in ('lost-reply', 'lost-reply-rival'):
+                        return subprocess.CompletedProcess(
+                            command, 1, '', 'remote: unrelated request rejected\nfixture connection reset'
+                        )
+                    return result
+                backend = module.FastForwardStateCasCoordinationRepairBackend()
+                with mock.patch.object(module, 'run_authorized_push', side_effect=publish), \
+                        mock.patch.object(module, 'remote_ref_tips', side_effect=inspect):
+                    if phase == 'postflight':
+                        backend.postflight = mock.Mock(side_effect=module.SyncwheelError('fixture postflight failed'))
+                    with self.assertRaises(module.SyncwheelError) as error:
+                        module.apply_coordination_repair_plan(repo, fixture['manifest'], plan, backend)
+                self.assert_recovery_message(error.exception, recorded['child'])
+                if phase == 'lost-reply-rival':
+                    self.assertIn('outcome is unknown', str(error.exception))
+                    self.assertNotIn('nothing was recorded', str(error.exception))
+                actual = self.coordination.remote_state(fixture['origin'])[0]
+                self.assertEqual(actual, recorded.get('rival', recorded['child']))
+
+    def test_multi_ref_repair_planning_guards_inactive_unowned_and_foreign_refs(self):
+        for guard in ('inactive', 'unowned', 'foreign'):
+            with self.subTest(guard=guard):
+                fixture = self.fixture('planning-' + guard)
+                module, repo, refs = fixture['module'], fixture['repo'], fixture['refs']
+                config = module.coordination_config(fixture['manifest'])
+                selected = list(refs)
+                expected = {'inactive': 'requires an active managed ref',
+                            'unowned': 'refuses unowned ref',
+                            'foreign': 'already owned by another coordination domain'}[guard]
+                if guard == 'unowned':
+                    selected[-1] = 'refs/heads/not-owned'
+                else:
+                    state = copy.deepcopy(fixture['parent'])
+                    state.update(publication_id=str(uuid.uuid4()), parent_state=fixture['parent_tip'])
+                    destination = module.coordination_state_ref(config)
+                    if guard == 'inactive':
+                        state['manifest']['stacks'] = [stack for stack in state['manifest']['stacks'] if stack['id'] != 'selected']
+                        state['manifest']['integration']['stacks'] = [stack for stack in state['manifest']['integration']['stacks'] if stack != 'selected']
+                    else:
+                        state.update(coordination_id='foreign', parent_state=None, claims={},
+                                     managed_refs={refs[-1]: fixture['parent']['managed_refs'][refs[-1]]})
+                        destination = 'refs/heads/syncwheel/state/foreign'
+                    tip = module.create_coordination_state_commit(repo, state, state['parent_state'])
+                    self.coordination.git(repo, 'push', '--no-verify', 'origin', tip + ':' + destination)
+                before = self.coordination.git(repo, 'ls-remote', '--refs', 'origin').stdout
+                with mock.patch.object(module, 'run_authorized_push') as push:
+                    with self.assertRaisesRegex(module.SyncwheelError, expected):
+                        self.plan(fixture, selected)
+                    push.assert_not_called()
+                self.assertEqual(self.coordination.git(repo, 'ls-remote', '--refs', 'origin').stdout, before)
+
+    def test_multi_ref_repair_cli_ref_must_match_reviewed_plan(self):
+        fixture = self.fixture('apply-ref-mismatch')
+        repo = fixture['repo']
+        plan = self.plan(fixture)
+        path = self.coordination.tmp / 'reviewed-ref-plan.json'
+        path.write_text(json.dumps(plan))
+        result = self.coordination.run_cli(repo, 'coordination', 'repair', '--apply',
+            '--plan-file', str(path), '--freeze-backend', 'fast-forward-state-cas',
+            '--ref', fixture['refs'][0], expected=2)
+        self.assertIn('--ref does not match the reviewed repair plan', result.stderr)
+        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
 
     def test_multi_ref_repair_allows_claims_backfill_without_inheriting_evidence(self):
         fixture = self.fixture('multi-claims-backfill')
