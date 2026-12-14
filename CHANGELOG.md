@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.25 - 2026-12-14
+
+- Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Upgrade coordinating writers too: current claims backfill removes inherited set evidence and validates its child before publishing; older backfill writers can publish a successor rejected by supporting readers.
+
 ## 0.53.23 - 2026-12-14
 
 - Add explicit journal realignment for snapshots published elsewhere whose exact content is already present or superseded in remote journal history. Refuse unique snapshots, save uncommitted files as private binary patches and a backup ref, then align under the managed ref guard without pushing.
