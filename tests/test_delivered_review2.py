@@ -923,7 +923,7 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
         (self.process / 'root').symlink_to(self.worktree)
         real = processes.os.readlink
         def deny(path, *args, **kwargs):
-            if str(path).endswith('/cwd'):
+            if str(path) == str(self.process / 'cwd'):
                 raise PermissionError('fixture')
             return real(path, *args, **kwargs)
         with mock.patch.object(processes.os, 'readlink', side_effect=deny):
@@ -935,7 +935,7 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
         import syncwheel_retire_copy as processes
         original = processes.os.readlink
         def deny(path, *args, **kwargs):
-            if str(path).endswith('/cwd'):
+            if str(path) == str(self.process / 'cwd'):
                 raise PermissionError('fixture')
             return original(path, *args, **kwargs)
         with mock.patch.object(processes.os, 'readlink', side_effect=deny):
@@ -954,12 +954,19 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
         real = processes.os.readlink
         for suffix in ('/cwd', '/root', '/fd/0'):
             def deny(path, *args, **kwargs):
-                if str(path).endswith(suffix): raise FileNotFoundError('descriptor vanished while owner is alive')
+                if str(path) == str(self.process / suffix.lstrip('/')):
+                    raise FileNotFoundError('descriptor vanished while owner is alive')
                 return real(path, *args, **kwargs)
             with mock.patch.object(processes.os, 'readlink', side_effect=deny):
                 self.assertIsNone(self.inspect()['code'])
                 self.assertEqual(self.inspect()['unreadable'], set())
-        with mock.patch.object(processes.os, 'scandir', side_effect=PermissionError('unreadable descriptors')):
+        real_scandir = processes.os.scandir
+        def deny_descriptors(path, *args, **kwargs):
+            if str(path) == str(self.process / 'fd'):
+                raise PermissionError('unreadable descriptors')
+            return real_scandir(path, *args, **kwargs)
+        with mock.patch.object(processes.os, 'scandir', side_effect=deny_descriptors):
+            self.assertEqual(list(self.proc.iterdir()), [self.process])
             self.assertIsNone(self.inspect()['code'])
             self.assertEqual(self.inspect()['unreadable'], {123})
 
