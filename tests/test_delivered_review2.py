@@ -662,6 +662,145 @@ class RetirementReviewTest(unittest.TestCase):
         self.assertEqual(self.retire()['failures'], [])
 
 
+    def test_review4_writes_during_final_scan_survive_plain_and_forced_removal(self):
+        c = self.case
+        for submodule in (False, True):
+            with self.subTest(submodule=submodule):
+                path = c.worktree('last-window-' + str(submodule))
+                if submodule:
+                    c.submodule(path)
+                c.merge(path)
+                plan = c.engine.plan(False)
+                force, scans = False, 0
+                real = c.engine.append_retirement_event
+                def event(kind, payload, key):
+                    nonlocal force
+                    if key.endswith(':force-removal'):
+                        force = True
+                    return real(kind, payload, key)
+                name = 'late-untracked' if submodule else 'late.secret'
+                def scan(folder):
+                    nonlocal scans
+                    scans += 1
+                    if not submodule or force:
+                        (path / name).write_text('preserve the final writer')
+                    return {'code': None}
+                with mock.patch.object(retirement, 'require_no_visible_lane_users', side_effect=scan), \
+                     mock.patch.object(c.engine, 'append_retirement_event', side_effect=event):
+                    result = self.retire(plan)
+                self.assertEqual(result['retired'], [])
+                self.assertEqual(result['failures'][0]['code'], 'dirty' if submodule else 'ignored_content')
+                self.assertEqual((path / name).read_text(), 'preserve the final writer')
+                self.assertEqual(scans, 2 if submodule else 1)
+
+    def test_review4_plan_batches_processes_and_apply_scans_only_before_removal(self):
+        c = self.case
+        paths = []
+        for name in ('one', 'two', 'three'):
+            path = c.worktree(name); c.merge(path); paths.append(str(path))
+        with mock.patch.object(retirement, 'inspect_retirement_users', side_effect=lambda folders: {
+                str(folder): {'code': None} for folder in folders}) as batch, \
+             mock.patch.object(retirement, 'require_no_visible_lane_users', return_value={'code': None}) as scan:
+            plan = c.engine.plan(False)
+            self.assertEqual(batch.call_count, 1)
+            self.assertEqual(set(batch.call_args.args[0]), set(paths))
+            self.assertEqual(scan.call_count, 0)
+            result = self.retire(plan)
+            self.assertEqual(result['failures'], [])
+            self.assertEqual(len(result['retired']), 3)
+            self.assertEqual(batch.call_count, 1)
+            self.assertEqual(scan.call_count, 3)
+
+    def test_review4_ref_event_gap_recovers_only_tips_and_prints_every_ref(self):
+        c = self.case
+        path = c.worktree()
+        c.g(path, 'checkout', '-q', '--detach', env=OLD)
+        commits = []
+        for number in range(2):
+            (path / 'experiment').write_text(str(number))
+            c.g(path, 'add', 'experiment'); c.g(path, 'commit', '-qm', 'experiment ' + str(number), env=OLD)
+            commits.append(c.g(path, 'rev-parse', 'HEAD'))
+        c.g(path, 'checkout', '-q', path.name, env=OLD); c.merge(path)
+        real = c.engine.append_retirement_event
+        def interrupt(kind, payload, key):
+            if kind == retirement.REFLOG_ANCHORED:
+                raise KeyboardInterrupt('between ref creation and event')
+            return real(kind, payload, key)
+        with mock.patch.object(c.engine, 'append_retirement_event', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt): self.retire()
+        pending = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        prefix = 'refs/syncwheel/recovery/delivered-reflog/' + pending['operation'] + '/'
+        refs = c.g(c.repo, 'for-each-ref', '--format=%(refname)', prefix).splitlines()
+        self.assertEqual(refs, [prefix + commits[-1]])
+        output = io.StringIO()
+        args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False,
+                               apply=True, delivered=True, lanes=None, json=False)
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(api.command_gc(args), 0)
+        terminal = [e['payload'] for e in api.load_ledger_events(c.repo, c.manifest_path)
+                    if e['type'] == retirement.TERMINAL][-1]
+        self.assertEqual(terminal['reflog_recovery_refs'], {commits[-1]: refs[0]})
+        self.assertIn('recovery ref: ' + refs[0], output.getvalue())
+        c.g(c.repo, 'merge-base', '--is-ancestor', commits[0], refs[0])
+
+    def test_review4_every_error_releases_own_lock_and_held_apply_cleans_stale_token(self):
+        c = self.case
+        path = c.worktree(detached=True); c.merge(path)
+        with mock.patch.object(c.engine.service, 'ensure_governed_worktree_recovery_ref', side_effect=api.SyncwheelError('anchor failed')):
+            self.assertTrue(self.retire()['failures'])
+        self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+        real, calls = c.engine.prove_local, 0
+        def bad_proof(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise api.SyncwheelError('second proof failed')
+            return real(*args, **kwargs)
+        plan = c.engine.plan(False)
+        with mock.patch.object(c.engine, 'prove_local', side_effect=bad_proof):
+            self.assertTrue(self.retire(plan)['failures'])
+        self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+        intent = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        # Model the durable state left by SIGKILL, which cannot run finally.
+        c.g(c.repo, 'worktree', 'lock', '--reason', intent['lock'], str(path))
+        (path / 'precious').write_text('keep')
+        before = c.snapshot()
+        plan = c.engine.plan(False)
+        self.assertEqual(c.snapshot(), before)
+        result = self.retire(plan)
+        self.assertEqual(result['retired'], [])
+        self.assertEqual(result['unlocked_pending'][0]['operation'], intent['operation'])
+        self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+        self.assertEqual((path / 'precious').read_text(), 'keep')
+        c.g(c.repo, 'worktree', 'lock', '--reason', 'syncwheel-delivered:foreign', str(path))
+        self.retire(c.engine.plan(False))
+        self.assertIn('locked syncwheel-delivered:foreign', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+
+    def test_review4_strict_utf8_text_escapes_undecodable_gc_and_status_paths(self):
+        import os
+        c = self.case
+        path = c.worktree('encoded', path=Path(os.fsdecode(os.fsencode(c.repo / 'var/syncwheel') + b'/caf\xe9')))
+        c.merge(path); c.lane(path)
+        (path / 'precious').write_text('keep')
+        raw_output, raw_errors = io.BytesIO(), io.BytesIO()
+        stdout = io.TextIOWrapper(raw_output, encoding='utf-8', errors='strict', write_through=True)
+        stderr = io.TextIOWrapper(raw_errors, encoding='utf-8', errors='strict', write_through=True)
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                for apply in (False, True):
+                    args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False,
+                                           apply=apply, delivered=True, lanes=None, json=False)
+                    self.assertEqual(api.command_gc(args), 0)
+                args = api.build_parser().parse_args(['status', '--repo', str(c.repo)])
+                api.command_status(args)
+                api.emit_governed_worktree_warnings(c.repo, c.manifest, manifest_path=c.manifest_path)
+            self.assertIn('caf\\udce9', raw_output.getvalue().decode('utf-8'))
+            self.assertIn('caf\\udce9', raw_errors.getvalue().decode('utf-8'))
+        finally:
+            stdout.detach(); stderr.detach()
+        self.assertEqual((path / 'precious').read_text(), 'keep')
+
+
 class ForgeBatchReviewTest(unittest.TestCase):
     def graph(self):
         sha = 'a' * 40
@@ -763,6 +902,21 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
             link.unlink()
             if previous is not None: link.symlink_to(previous)
 
+    def test_review4_batch_matches_component_boundaries_and_multiple_roots(self):
+        import syncwheel_retire_copy as processes
+        other = self.root / 'other'
+        other.mkdir()
+        (self.process / 'cwd').unlink()
+        (self.process / 'cwd').symlink_to(str(self.worktree) + '-neighbor')
+        (self.process / 'fd/1').symlink_to(other / 'open-file')
+        result = processes.inspect_lane_users_many([self.worktree, other], self.proc)
+        self.assertIsNone(result[str(self.worktree)]['code'])
+        self.assertEqual(result[str(other)]['code'], 'visible_process')
+        (self.process / 'cwd').unlink()
+        (self.process / 'cwd').symlink_to(self.worktree / 'nested')
+        result = processes.inspect_lane_users_many([self.worktree, other], self.proc)
+        self.assertTrue(all(item['code'] == 'visible_process' for item in result.values()))
+
     def test_denied_cwd_does_not_hide_a_positive_root_match(self):
         import syncwheel_retire_copy as processes
         (self.process / 'root').unlink()
@@ -816,7 +970,8 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
         args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False, apply=False,
                                delivered=True, lanes=None, json=False)
         output = io.StringIO()
-        with mock.patch.object(retirement, 'require_no_visible_lane_users', return_value={'code': None, 'unreadable_others': {999}}), \
+        with mock.patch.object(retirement, 'inspect_retirement_users', side_effect=lambda paths: {
+                str(path): {'code': None, 'unreadable_others': {999}} for path in paths}), \
              contextlib.redirect_stdout(output):
             api.command_gc(args)
         self.assertEqual(output.getvalue().count('visibility limited:'), 1)

@@ -57,6 +57,10 @@ class DeliveredTest(unittest.TestCase):
                                          return_value={'code': None, 'unreadable_others': set()})
         process_view.start()
         self.addCleanup(process_view.stop)
+        batch_view = mock.patch.object(delivered, 'inspect_retirement_users', side_effect=lambda paths: {
+            str(path): {'code': None, 'unreadable_others': set()} for path in paths})
+        batch_view.start()
+        self.addCleanup(batch_view.stop)
         self.engine = delivered.DeliveredWorktrees(api, self.repo, self.manifest, self.manifest_path)
         self.forge = mock.patch.object(api, 'github_adapter_request', side_effect=AssertionError('unexpected forge read'))
         self.forge.start()
@@ -220,7 +224,8 @@ class DeliveredTest(unittest.TestCase):
         self.g(self.repo, 'worktree', 'lock', '--reason', 'foreign', str(path))
         self.assert_hold(path, 'worktree_locked')
         self.g(self.repo, 'worktree', 'unlock', str(path))
-        with mock.patch.object(delivered, 'require_no_visible_lane_users', side_effect=api.SyncwheelError('busy')):
+        with mock.patch.object(delivered, 'inspect_retirement_users', side_effect=lambda paths: {
+                str(path): {'code': 'visible_process', 'remedy': 'busy'} for path in paths}):
             self.assert_hold(path, 'visible_process')
 
     def test_live_foreign_owner_and_unverified_owner_lease_independent_of_expiry_policy(self):
@@ -327,6 +332,7 @@ import syncwheel as api
 from syncwheel_delivered import DeliveredWorktrees
 import syncwheel_delivered as retirement
 retirement.require_no_visible_lane_users = lambda path: {'code': None, 'unreadable_others': set()}
+retirement.inspect_retirement_users = lambda paths: {str(path): {'code': None, 'unreadable_others': set()} for path in paths}
 root, stage = Path(sys.argv[1]), sys.argv[2]
 def crash(name):
     if name == 'delivered_' + stage:
@@ -409,7 +415,7 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         self.assertEqual((self.repo / 'base').read_bytes(), base)
 
     def cli(self, *args):
-        bootstrap = "import sys,runpy; from pathlib import Path; script=sys.argv.pop(1); sys.path.insert(0,str(Path(script).parent)); import syncwheel_delivered as d; d.require_no_visible_lane_users=lambda path: {'code':None,'unreadable_others':set()}; sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"
+        bootstrap = "import sys,runpy; from pathlib import Path; script=sys.argv.pop(1); sys.path.insert(0,str(Path(script).parent)); import syncwheel_delivered as d; d.require_no_visible_lane_users=lambda path: {'code':None,'unreadable_others':set()}; d.inspect_retirement_users=lambda paths: {str(path): {'code':None,'unreadable_others':set()} for path in paths}; sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"
         result = subprocess.run([sys.executable, '-c', bootstrap, str(Path(api.__file__)), *args, '--repo', str(self.repo)],
                                 cwd=self.tmp, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -598,7 +604,8 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         path = self.worktree()
         with mock.patch.object(self.engine, 'local_probe', side_effect=AssertionError('unexpected probe')), \
              mock.patch.object(delivered, 'content_hold', side_effect=AssertionError('unexpected content scan')), \
-             mock.patch.object(delivered, 'require_no_visible_lane_users', side_effect=AssertionError('unexpected process scan')):
+             mock.patch.object(delivered, 'require_no_visible_lane_users', side_effect=AssertionError('unexpected process scan')), \
+             mock.patch.object(delivered, 'inspect_retirement_users', side_effect=AssertionError('unexpected batch process scan')):
             plan = self.engine.plan(False)
         self.assertIn(str(path), [item['path'] for item in plan['unknown']])
         self.assertEqual(plan['held'], [])

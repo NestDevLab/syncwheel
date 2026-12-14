@@ -14,7 +14,10 @@ import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
-from syncwheel_retire_copy import inspect_lane_users as require_no_visible_lane_users
+from syncwheel_retire_copy import (
+    inspect_lane_users as require_no_visible_lane_users,
+    inspect_lane_users_many as inspect_retirement_users,
+)
 
 SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 CACHES = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules'}
@@ -105,8 +108,8 @@ def reflog_recovery(path, *, kept_branch=True):
     if kept_branch and branch.startswith('refs/heads/'):
         common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
         kept = reflog_tips(common / 'logs' / branch)
-    extra = git(path, 'rev-list', *sorted(tips), '--not', '--all', 'HEAD', *sorted(kept))
-    return extra.stdout.splitlines()
+    extra = git(path, 'rev-list', '--children', *sorted(tips), '--not', '--all', 'HEAD', *sorted(kept))
+    return [fields[0] for line in extra.stdout.splitlines() if len(fields := line.split()) == 1]
 
 
 def nested_repository_hold(path, approved):
@@ -251,6 +254,8 @@ class DeliveredWorktrees:
         self.unreadable_others = set()
         self.unreadable_processes = set()
         self.legacy_pending = set()
+        self.planning_processes = None
+        self.defer_process_proof = False
 
     def records(self):
         try:
@@ -261,9 +266,28 @@ class DeliveredWorktrees:
             raise ObservationUnknown('Git worktree enumeration is unavailable')
         return records
 
-    def process_proof(self, path):
+    @contextlib.contextmanager
+    def planning_process_checks(self, paths):
+        self.planning_processes = inspect_retirement_users(paths) if paths else {}
         try:
-            result = require_no_visible_lane_users(path)
+            yield
+        finally:
+            self.planning_processes = None
+
+    @contextlib.contextmanager
+    def deferred_process_checks(self):
+        self.defer_process_proof = True
+        try:
+            yield
+        finally:
+            self.defer_process_proof = False
+
+    def process_proof(self, path, *, fresh=False):
+        if self.defer_process_proof and not fresh:
+            return None
+        try:
+            result = (require_no_visible_lane_users(path) if fresh or self.planning_processes is None
+                      else self.planning_processes[os.path.realpath(os.fspath(path))])
         except SyncwheelError as exc:
             return hold('visible_process', str(exc))
         self.unreadable_others.update(result.get('unreadable_others', set()))
@@ -518,6 +542,7 @@ class DeliveredWorktrees:
                         evidence.extend(deliveries)
                     except SyncwheelError:
                         section['forge_evidence'] = 'unknown (forge observation failed)'
+        proven = []
         with observed_targets(self.root, targets, fetch) as observations:
             for record in selected:
                 path = str(Path(record['path']).resolve())
@@ -561,19 +586,37 @@ class DeliveredWorktrees:
                     item['delivery'] = proof
                     if same_operation:
                         item['admin'] = intent.get('admin')
-                    failure = self.prove_local(item, lane, desk, registry, self.owned_lock(intent, path))
-                    if failure:
-                        section['held'].append({**item, **failure})
-                    else:
-                        section['candidates'].append(item)
+                    proven.append((item, lane, desk, intent))
                 except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
                     code = 'worktree_list_unknown' if isinstance(exc, ObservationUnknown) else 'planning_unavailable'
                     section['held'].append({'path': path, **hold(code, f'restore readable worktree evidence and preview again: {exc}')})
                     section['protected_branches'].append(record.get('branch'))
                     affected = lanes.get(path) or lane_branches.get(record.get('branch'))
                     section['protected_lanes'].append(affected.get('id') if affected else None)
+        paths_to_scan = [item['path'] for item, _, _, _ in proven
+                         if item['path'] != str(Path(records[0]['path']).resolve())]
+        paths_to_scan.extend(item['path'] for item in completed)
+        verified_completed = []
+        with self.planning_process_checks(paths_to_scan):
+            for item, lane, desk, intent in proven:
+                try:
+                    failure = self.prove_local(item, lane, desk, registry, self.owned_lock(intent, item['path']))
+                except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+                    failure = hold('planning_unavailable', f'restore readable worktree evidence and preview again: {exc}')
+                section['held' if failure else 'candidates'].append({**item, **(failure or {})})
+            for item in completed:
+                lane, desk = lanes.get(item['path']), desks.get(item['path'])
+                failure = self.prove_local(item, lane, desk, registry)
+                if failure:
+                    section['held'].append({**item, **failure})
+                else:
+                    verified_completed.append(item)
         section['protected_lanes'].extend(i.get('lane') for i in completed)
         section['protected_branches'].extend(i.get('branch') for i in completed)
+        completed = verified_completed
+        section['held_pending'] = [intent for path, intent in pending.items()
+                                   if any(item['path'] == path and item.get('same_operation')
+                                          for item in section['held'])]
         section['process_visibility'] = {'unreadable_other_users': len(self.unreadable_others),
                                                    'unreadable_processes': len(self.unreadable_processes)}
         section['completed'] = completed
@@ -633,8 +676,7 @@ class DeliveredWorktrees:
                 continue
             item = {**terminal, 'folder_absent': True, 'same_operation': True}
             if self.matches_intent(item, terminal) and terminal.get('generation') == identity(lane) and terminal.get('desk_generation') == identity(desk):
-                if not self.prove_local(item, lane, desk, registry):
-                    result.append(item)
+                result.append(item)
         return result
 
     def checkpoint(self, stage):
@@ -649,26 +691,46 @@ class DeliveredWorktrees:
         if (not current or current.get('HEAD') != item['head']
                 or current.get('branch') != item.get('branch') or current.get('locked')):
             return hold('registration_mismatch', 'restore the unchanged, unlocked worktree registration and preview again')
+        usage = self.process_proof(item['path'], fresh=True)
+        if usage:
+            return usage
+        ignored = ignored_hold(item['path'])
+        if ignored:
+            return ignored
         status = git(item['path'], 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
         if status.stdout:
             return hold('dirty', 'preserve changes written immediately before removal')
-        ignored = ignored_hold(item['path'])
-        return ignored or self.process_proof(item['path'])
+        return None
 
     def release_owned_retirement_lock(self, item, intent):
-        record = next((r for r in self.records() if str(Path(r['path']).resolve()) == item['path']), {})
-        if record.get('locked') == intent['lock']:
+        token = self.owned_lock(intent, item['path'])
+        if token and token.startswith('syncwheel-delivered:'):
             git(self.root, 'worktree', 'unlock', item['path'])
+            return True
+        return False
 
     def anchor_retirement_reflog(self, item, intent):
         try:
             refs = intent.setdefault('reflog_recovery_refs', {})
-            for commit in item.get('reflog_commits', []):
-                ref = 'refs/syncwheel/recovery/delivered-reflog/' + intent['operation'] + '/' + commit
+            prefix = 'refs/syncwheel/recovery/delivered-reflog/' + intent['operation'] + '/'
+            observed = git(self.root, 'for-each-ref', '--format=%(refname) %(objectname)', prefix).stdout
+            recovered = dict(refs)
+            for line in observed.splitlines():
+                ref, actual = line.split(' ', 1)
+                commit = ref[len(prefix):]
+                if not SHA.fullmatch(commit) or actual != commit:
+                    raise SyncwheelError('reflog recovery ref changed; restore the recorded commit before retrying')
+                recovered[commit] = ref
+            for commit in item.get('reflog_commits', intent.get('reflog_commits', [])):
+                ref = prefix + commit
                 self.service.ensure_governed_worktree_recovery_ref(ref, commit)
-                self.append_retirement_event(REFLOG_ANCHORED, {
-                    'path': item['path'], 'operation': intent['operation'], 'head': commit, 'ref': ref,
-                }, intent['operation'] + ':reflog:' + commit)
+                recovered[commit] = ref
+            for commit, ref in recovered.items():
+                self.service.verify_governed_worktree_recovery_ref(ref, commit)
+                if refs.get(commit) != ref:
+                    self.append_retirement_event(REFLOG_ANCHORED, {
+                        'path': item['path'], 'operation': intent['operation'], 'head': commit, 'ref': ref,
+                    }, intent['operation'] + ':reflog:' + commit)
                 refs[commit] = ref
         except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
             return hold('head_reflog_recovery_required', f'preserve reflog-only commits before retirement: {exc}')
@@ -677,7 +739,6 @@ class DeliveredWorktrees:
     def remove_folder(self, item, intent, lane, desk, registry):
         failure = self.anchor_retirement_reflog(item, intent)
         if failure:
-            self.release_owned_retirement_lock(item, intent)
             return failure
         for force in (False, True):
             record = next((r for r in self.records() if str(Path(r['path']).resolve()) == item['path']), None)
@@ -690,9 +751,9 @@ class DeliveredWorktrees:
                 failure = self.prove_local(item, lane, desk, registry, intent['lock'])
                 if not failure:
                     failure = self.anchor_retirement_reflog(item, intent)
-                self.release_owned_retirement_lock(item, intent)
                 if failure:
                     return failure
+                self.release_owned_retirement_lock(item, intent)
             removal = {'force': force, 'reasons': ['submodules'] if force else [], 'owned_lock_released': True}
             intent['removal'] = removal
             self.append_retirement_event(REMOVAL_PREPARED, {
@@ -715,7 +776,8 @@ class DeliveredWorktrees:
         return hold('retirement_failed', 'inspect the retained worktree before retrying')
 
     def retire_delivered_worktrees(self, section, lanes=None, fetch=True):
-        results, failures = [], []
+        results, failures, unlocked = [], [], []
+        held_pending = [i for i in section.get('held_pending', []) if not lanes or i.get('lane') in lanes]
         candidates = {c['path']: c for c in section['candidates'] if not lanes or c['lane'] in lanes}
         for pending in section.get('pending', []):
             if (not lanes or pending.get('lane') in lanes) and pending['path'] not in candidates:
@@ -725,15 +787,22 @@ class DeliveredWorktrees:
             if item['folder_absent'] and os.path.lexists(item['path']):
                 return {'retired': [], 'failures': [{'path': item['path'], **hold('folder_reappeared', 'preview the reappeared folder before any write')}]}
         completed = [i for i in section.get('completed', []) if not lanes or i.get('lane') in lanes]
-        if not candidates and not completed:
+        if not candidates and not completed and not held_pending:
             return {'retired': [], 'failures': []}
-        with self.service.governed_worktree_registry_lock():
+        with self.deferred_process_checks(), self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             persist = self.service.governed_worktree_registry_cas_persister(registry)
+            for intent in held_pending:
+                try:
+                    if self.release_owned_retirement_lock(intent, intent):
+                        unlocked.append({'path': intent['path'], 'operation': intent['operation']})
+                except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+                    failures.append({'path': intent['path'], **hold('lock_release_failed', str(exc))})
             for terminal in completed:
                 lane = next((l for l in registry['lanes'] if l['id'] == terminal.get('lane')), None)
                 desk = next((d for d in registry.get('desks', []) if d['path'] == terminal['path']), None)
-                if self.prove_local(terminal, lane, desk, registry):
+                if (self.prove_local(terminal, lane, desk, registry)
+                        or self.process_proof(terminal['path'], fresh=True)):
                     continue
                 if lane:
                     registry['lanes'].remove(lane)
@@ -742,6 +811,7 @@ class DeliveredWorktrees:
                 persist()
                 results.append(terminal)
             for path, item in sorted(candidates.items()):
+                intent = previous = None
                 try:
                     events, _, _ = self.evidence_context(False)
                     previous = self.pending(events).get(path)
@@ -789,11 +859,16 @@ class DeliveredWorktrees:
                     self.checkpoint('before_remove')
                     failure = self.prove_local(item, lane, desk, registry, intent.get('lock'))
                     if failure:
-                        if not absent:
-                            self.release_owned_retirement_lock(item, intent)
                         failures.append({'path': path, **failure})
                         continue
-                    if not absent:
+                    if absent:
+                        failure = self.anchor_retirement_reflog(item, intent)
+                        if not failure:
+                            failure = self.process_proof(path, fresh=True)
+                        if failure:
+                            failures.append({'path': path, **failure})
+                            continue
+                    else:
                         failure = self.remove_folder(item, intent, lane, desk, registry)
                         if failure:
                             failures.append({'path': path, **failure})
@@ -829,6 +904,13 @@ class DeliveredWorktrees:
                         code = 'worktree_list_unknown'
                         remedy = 'restore Git worktree enumeration before retrying'
                     failures.append({'path': path, 'code': code, 'remedy': remedy})
-        return {'retired': results, 'failures': failures,
+                finally:
+                    cleanup = intent or previous
+                    if cleanup:
+                        try:
+                            self.release_owned_retirement_lock(item, cleanup)
+                        except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+                            failures.append({'path': path, **hold('lock_release_failed', str(exc))})
+        return {'retired': results, 'failures': failures, 'unlocked_pending': unlocked,
                 'process_visibility': {'unreadable_other_users': len(self.unreadable_others),
                                                    'unreadable_processes': len(self.unreadable_processes)}}

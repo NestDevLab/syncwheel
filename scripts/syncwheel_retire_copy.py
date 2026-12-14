@@ -692,22 +692,45 @@ def require_no_visible_lane_users(path):
 
 
 def inspect_lane_users(path, proc_root=Path('/proc')):
-    """Check visible process use; denied observations limit visibility, not safety."""
-    path = Path(path).resolve()
+    root = os.path.realpath(os.fspath(path))
+    return inspect_lane_users_many([root], proc_root)[root]
+
+
+def inspect_lane_users_many(paths, proc_root=Path('/proc')):
+    """Scan once, matching filesystem path strings on component boundaries."""
+    roots = tuple(dict.fromkeys(os.path.realpath(os.fspath(path)) for path in paths))
     unreadable, others = set(), set()
+    results = {root: {'code': None, 'remedy': None, 'unreadable': unreadable,
+                      'unreadable_others': others} for root in roots}
+    if not roots:
+        return results
+    prefixes = {root: root.rstrip('/') + '/' for root in roots}
+    common = os.path.commonpath(roots)
+    common_prefix = common.rstrip('/') + '/'
+    unknown = None
     seen = False
 
-    def result(code=None, remedy=None):
-        return {'code': code, 'remedy': remedy, 'unreadable': unreadable, 'unreadable_others': others}
+    def finish():
+        reason = unknown or (None if seen else 'restore a usable /proc process inventory before retirement')
+        for result in results.values():
+            if reason and result['code'] is None:
+                result.update(code='in_use_unknown', remedy=reason)
+        return results
 
-    def using(target):
+    def mark(target, remedy):
         target = target.removesuffix(' (deleted)')
-        return target.startswith('/') and Path(target).is_relative_to(path)
+        if target != common and not target.startswith(common_prefix):
+            return False
+        for root, result in results.items():
+            if target == root or target.startswith(prefixes[root]):
+                result.update(code='visible_process', remedy=remedy)
+        return all(result['code'] == 'visible_process' for result in results.values())
 
     try:
         processes = list(proc_root.iterdir())
     except OSError:
-        return result('in_use_unknown', 'restore readable /proc process visibility before retirement')
+        unknown = 'restore readable /proc process visibility before retirement'
+        return finish()
     for process in processes:
         if not process.name.isdecimal():
             continue
@@ -720,7 +743,8 @@ def inspect_lane_users(path, proc_root=Path('/proc')):
             unreadable.add(int(process.name))
             continue
         except OSError:
-            return result('in_use_unknown', 'restore a usable /proc process inventory before retirement')
+            unknown = 'restore a usable /proc process inventory before retirement'
+            continue
 
         def observe(read):
             try:
@@ -736,16 +760,16 @@ def inspect_lane_users(path, proc_root=Path('/proc')):
         try:
             for name in ('cwd', 'root'):
                 target = observe(lambda: os.readlink(process / name))
-                if target and using(target):
-                    return result('visible_process', f'stop process {process.name} using the worktree first')
+                if target and mark(target, f'stop process {process.name} using the worktree first'):
+                    return finish()
             descriptors = observe(lambda: os.scandir(process / 'fd'))
             if descriptors is not None:
                 # Keep scandir's own descriptor open while inspecting this process.
                 with descriptors:
                     for descriptor in descriptors:
                         target = observe(lambda: os.readlink(descriptor.path))
-                        if target and using(target):
-                            return result('visible_process', f'close process {process.name} worktree descriptors first')
+                        if target and mark(target, f'close process {process.name} worktree descriptors first'):
+                            return finish()
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
@@ -753,10 +777,8 @@ def inspect_lane_users(path, proc_root=Path('/proc')):
             if foreign:
                 others.add(int(process.name))
         except OSError:
-            return result('in_use_unknown', f'restore inspection of process {process.name} before retirement')
-    if not seen:
-        return result('in_use_unknown', 'restore a usable /proc process inventory before retirement')
-    return result()
+            unknown = f'restore inspection of process {process.name} before retirement'
+    return finish()
 
 
 def git_mode(mode):

@@ -649,8 +649,8 @@ class GovernedWorktrees:
                 continue
             label = lane['id'] or lane['branch'] or lane['path']
             lines.append(
-                f"governed worktree {label}: {lane['code']}; {lane['remedy']}"
-                + (f"; delivery hint: {lane['delivery_hint']['remedy']}" if lane.get('delivery_hint') else '')
+                f"governed worktree {label}: {lane['code']}; {lane['remedy']}".encode('utf-8', 'backslashreplace').decode('utf-8')
+                + (f"; delivery hint: {lane['delivery_hint']['remedy']}".encode('utf-8', 'backslashreplace').decode('utf-8') if lane.get('delivery_hint') else '')
             )
         return lines
 

@@ -10455,6 +10455,11 @@ def coordination_gc_preview(repo_root, manifest, fetch):
                                 observed_remote_tips=tips)
 
 
+def print_path_safe(*values, **kwargs):
+    """Keep diagnostic text valid even on a strict UTF-8 output stream."""
+    print(*(str(value).encode('utf-8', 'backslashreplace').decode('utf-8') for value in values), **kwargs)
+
+
 def command_gc(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
@@ -10467,11 +10472,11 @@ def command_gc(args):
     only_delivered = journal or getattr(args, 'delivered', False)
     governed_candidates = [] if only_delivered else governed_worktree_cleanup_candidates(repo_root, manifest)
     delivered_ids = set(delivered['protected_lanes'])
-    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []))
+    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []))
     governed_candidates = [c for c in governed_candidates if c['id'] not in delivered_ids]
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     if named_lanes:
-        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', [])}
+        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', [])}
         refused = set(named_lanes) - eligible
         if refused:
             diagnostics = {lane['id']: lane for lane in governed_worktree_diagnostics(
@@ -10482,7 +10487,7 @@ def command_gc(args):
                                  + ', '.join(labels)
                                  + '; inspect them with syncwheel status, or use worktree release <lane>')
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
-        for category in ('candidates', 'held', 'unknown', 'pending', 'completed'):
+        for category in ('candidates', 'held', 'unknown', 'pending', 'completed', 'held_pending'):
             delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
     delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
@@ -10511,25 +10516,33 @@ def command_gc(args):
     plan['governed_worktree_reaped'] = governed_result['reaped']
     plan['governed_worktree_failures'] = governed_result['failures']
     if args.json:
-        print(json.dumps(plan, indent=2))
+        print_path_safe(json.dumps(plan, indent=2))
     else:
-        print('gc: delivered_worktrees (' + delivered['forge_evidence'] + ')')
+        print_path_safe('gc: delivered_worktrees (' + delivered['forge_evidence'] + ')')
         visibility = plan['delivered_worktrees'].get('process_visibility', {})
         if visibility.get('unreadable_processes'):
-            print(f"gc: visibility limited: {visibility['unreadable_processes']} process(es) could not be inspected")
+            print_path_safe(f"gc: visibility limited: {visibility['unreadable_processes']} process(es) could not be inspected")
         for category in ('candidates', 'held', 'unknown'):
-            print(f"  {category}: {len(delivered[category])}")
+            print_path_safe(f"  {category}: {len(delivered[category])}")
             for item in delivered[category]:
-                print(f"    {item['path']}: {item.get('code', 'delivered')}; "
+                print_path_safe(f"    {item['path']}: {item.get('code', 'delivered')}; "
                       + item.get('remedy', 'gc --apply --delivered retains the branch'))
         for lane in governed_candidates:
-            print(f"gc: governed lane {lane['id']} [{lane['code']}] ({lane['path']})")
+            print_path_safe(f"gc: governed lane {lane['id']} [{lane['code']}] ({lane['path']})")
         for candidate in plan['candidates']:
-            print(f"gc: {candidate['type']} {candidate.get('branch') or candidate.get('path')}")
-        print(f"gc: retired {len(delivered_result['retired'])} delivered worktree(s); "
+            print_path_safe(f"gc: {candidate['type']} {candidate.get('branch') or candidate.get('path')}")
+        print_path_safe(f"gc: retired {len(delivered_result['retired'])} delivered worktree(s); "
               f"reaped {len(governed_result['reaped'])} governed lane(s)")
+        for item in delivered_result['retired']:
+            refs = set((item.get('reflog_recovery_refs') or {}).values())
+            if item.get('recovery_ref'):
+                refs.add(item['recovery_ref'])
+            for ref in sorted(refs):
+                print_path_safe(f'  recovery ref: {ref}')
+        for item in delivered_result.get('unlocked_pending', []):
+            print_path_safe(f"gc: released own pending lock: {item['path']}")
         if not args.apply:
-            print('gc: dry-run; pass --apply to retire eligible local artifacts')
+            print_path_safe('gc: dry-run; pass --apply to retire eligible local artifacts')
     return 1 if governed_result['failures'] or delivered_result['failures'] else 0
 
 
@@ -13704,51 +13717,51 @@ def command_status(args):
             repo_root, manifest, manifest_path,
         )
     if args.json:
-        print(json.dumps(output, indent=2))
+        print_path_safe(json.dumps(output, indent=2))
         primary = output['validation']['details'].get('primary_checkout') if manifest else None
         return 1 if primary and not primary['compliant'] else 0
-    print(f"repo: {snapshot['repo_root']}")
-    print(f"current_branch: {snapshot['current_branch']}")
-    print(f"canonical_remote_head: {snapshot['canonical_remote_head'] or 'unknown'}")
-    print(f"manifest: {manifest_path if manifest else 'missing'}")
+    print_path_safe(f"repo: {snapshot['repo_root']}")
+    print_path_safe(f"current_branch: {snapshot['current_branch']}")
+    print_path_safe(f"canonical_remote_head: {snapshot['canonical_remote_head'] or 'unknown'}")
+    print_path_safe(f"manifest: {manifest_path if manifest else 'missing'}")
     if manifest:
-        print(f"authority: {format_authority_policy(output['authority'])}")
-        print(f"authority_source: {output['authority_provenance']['source']}")
-    print('\nremotes:')
+        print_path_safe(f"authority: {format_authority_policy(output['authority'])}")
+        print_path_safe(f"authority_source: {output['authority_provenance']['source']}")
+    print_path_safe('\nremotes:')
     for line in snapshot['remotes']:
-        print(f'  - {line}')
-    print('\nworktrees:')
+        print_path_safe(f'  - {line}')
+    print_path_safe('\nworktrees:')
     for worktree in snapshot['worktrees']:
         branch = worktree.get('branch', 'DETACHED')
-        print(f"  - {worktree.get('path')} ({branch})")
+        print_path_safe(f"  - {worktree.get('path')} ({branch})")
     if manifest:
         governed = output['governed_worktrees']['lanes']
-        print('\ngoverned worktrees:')
+        print_path_safe('\ngoverned worktrees:')
         if not governed:
-            print('  - none')
+            print_path_safe('  - none')
         for lane in governed:
             detail = f" ({lane['code']})" if lane['code'] else ''
-            print(f"  - {lane['id'] or lane['branch']}: state={lane['state']}{detail}")
+            print_path_safe(f"  - {lane['id'] or lane['branch']}: state={lane['state']}{detail}")
             if lane.get('delivery_hint'):
-                print(f"    delivery: {lane['delivery_hint']['remedy']}")
-    print('\nstashes:')
+                print_path_safe(f"    delivery: {lane['delivery_hint']['remedy']}")
+    print_path_safe('\nstashes:')
     if snapshot['stashes']:
         for line in snapshot['stashes']:
-            print(f'  - {line}')
+            print_path_safe(f'  - {line}')
     else:
-        print('  - none')
+        print_path_safe('  - none')
     if manifest:
         validation = output['validation']
-        print('\nmanifest validation:')
+        print_path_safe('\nmanifest validation:')
         if validation['errors']:
             for line in validation['errors']:
-                print(f'  - ERROR: {line}')
+                print_path_safe(f'  - ERROR: {line}')
         if validation['warnings']:
             for line in validation['warnings']:
-                print(f'  - WARN: {line}')
+                print_path_safe(f'  - WARN: {line}')
         if not validation['errors'] and not validation['warnings']:
-            print('  - OK')
-        print('\nstack state:')
+            print_path_safe('  - OK')
+        print_path_safe('\nstack state:')
         for item in validation['details']['stacks']:
             summary = []
             summary.append('branch=present' if item['branch_exists'] else 'branch=missing')
@@ -13758,10 +13771,10 @@ def command_status(args):
                 summary.append(f"missing_from_integration={len(item['missing_from_integration'])}")
             if item['missing_commits']:
                 summary.append(f"missing_commits={len(item['missing_commits'])}")
-            print(f"  - {item['id']}: {', '.join(summary)}")
-        print('\nchannel state:')
+            print_path_safe(f"  - {item['id']}: {', '.join(summary)}")
+        print_path_safe('\nchannel state:')
         if not validation['details']['channels']:
-            print('  - none')
+            print_path_safe('  - none')
         for item in validation['details']['channels']:
             summary = [
                 'branch=present' if item['branch_exists'] else 'branch=missing',
@@ -13772,8 +13785,8 @@ def command_status(args):
                 summary.append('base_drifted=yes')
             if item['expired']:
                 summary.append('expired=yes')
-            print(f"  - {item['id']}: {', '.join(summary)}")
-        print('\nplan:')
+            print_path_safe(f"  - {item['id']}: {', '.join(summary)}")
+        print_path_safe('\nplan:')
         if output['plan']:
             for action in output['plan']:
                 line = action['type']
@@ -13781,9 +13794,9 @@ def command_status(args):
                     line += f" stack={action['stack']}"
                 if 'branch' in action:
                     line += f" branch={action['branch']}"
-                print(f'  - {line}')
+                print_path_safe(f'  - {line}')
         else:
-            print('  - no actions needed')
+            print_path_safe('  - no actions needed')
     primary = output['validation']['details'].get('primary_checkout') if manifest else None
     return 1 if primary and not primary['compliant'] else 0
 
