@@ -73,7 +73,14 @@ def ignored_inventory(path, git, observation=None):
             return len(relative) == 1 or relative[1] == 'client'
         if relative[0] == '.pnpm':
             return (len(relative) == 1 or relative == ('.pnpm', 'lock.yaml')
+                    or relative[1] == 'node_modules'
                     or '/'.join((*parts[:index + 2], relative[1], 'node_modules')) in entries)
+        if re.fullmatch(r'\.pnpm-workspace-state.*\.json', relative[0]) and len(relative) == 1:
+            try:
+                json.loads((path / '/'.join(parts)).read_text())
+                return True
+            except (ValueError, UnicodeError):
+                return False
         if relative[0] in INSTALLER_METADATA and len(relative) == 1:
             return True
         if len(relative) == 1 and relative[0].startswith('@'):
@@ -115,7 +122,7 @@ def ignored_inventory(path, git, observation=None):
         if cache == '.pytest_cache':
             valid = len(relative) == 3 and relative[:2] == ('v', 'cache') and relative[2] in {'nodeids', 'lastfailed', 'stepwise'}
         elif cache == '.mypy_cache':
-            if len(relative) == 2 and re.fullmatch(r'\d+\.\d+', relative[0]) and relative[1] == 'cache.db':
+            if len(relative) == 2 and re.fullmatch(r'\d+\.\d+', relative[0]) and re.fullmatch(r'cache(?:\.\d+)?\.db', relative[1]):
                 with (path / name).open('rb') as stream:
                     return stream.read(16) == b'SQLite format 3\0'
             valid = bool(re.fullmatch(r'\d+\.\d+', relative[0])) and relative[-1].endswith(('.data.json', '.meta.json', '@plugins_snapshot.json'))
@@ -137,7 +144,7 @@ def ignored_inventory(path, git, observation=None):
         index = next((i for i, part in enumerate(parts) if part in CACHES), None)
         mode = entries[name][2]
         known_mypy_database = (index is not None and parts[index] == '.mypy_cache'
-                               and len(parts[index + 1:]) == 2 and parts[-1] == 'cache.db')
+                               and len(parts[index + 1:]) == 2 and re.fullmatch(r'cache(?:\.\d+)?\.db', parts[-1]))
         root = str(Path(*parts[:index + 1])) if index is not None else name
         stamps = [entries[root + '/' + marker][4] for marker in INSTALLER_METADATA
                   if regular(root + '/' + marker)] if index is not None and parts[index] == 'node_modules' else []

@@ -7297,6 +7297,9 @@ def retirement_grace_days(root):
 
 
 class _DeliveredApi:
+    def restoration_lease_seconds(self):
+        return GOVERNED_WORKTREE_DEFAULT_LEASE_SECONDS
+
     def retirement_grace_days(self, root):
         return retirement_grace_days(root)
 
@@ -7344,9 +7347,15 @@ def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, wo
     try:
         events = load_ledger_events(repo_root, manifest_path)
         evidence = receipt_evidence(events)
-        owned = {intent[key] for intent in DeliveredWorktrees.pending(events).values()
-                 for key in ('path', 'destination', 'delete_path') if intent.get(key)}
-        diagnostics[:] = [row for row in diagnostics if row['path'] not in owned]
+        from syncwheel_restored import same_subject
+        pending = list(DeliveredWorktrees.pending(events).values())
+        def is_pending(row):
+            lane = next((lane for lane in registry['lanes'] if lane['id'] == row.get('id')), None)
+            if any(same_subject(op.get('saved_lane'), lane) for op in pending):
+                return True
+            record = next((record for record in worktrees if record['path'] == row['path']), {})
+            return any(record.get('locked') == op.get('lock') for op in pending)
+        diagnostics[:] = [row for row in diagnostics if not is_pending(row)]
     except SyncwheelError:
         return
     if not evidence:
@@ -10776,6 +10785,8 @@ def delivered_branch_exclusions(repo_root, manifest, manifest_path):
     stacks = {s['branch']: s for s in manifest.get('stacks', [])}
     base = manifest.get('defaults', {}).get('base_branch')
     kept.update(i['branch'] for i in DeliveredWorktrees.pending(events).values() if i.get('branch'))
+    from syncwheel_restored import restored_subjects
+    kept.update(op['branch'] for op in restored_subjects(events) if op.get('branch'))
     return kept | {branch for line in tips.splitlines() for branch, tip in [line.split(' ', 1)]
             if any(e.get('head') == tip and e.get('base') == (stacks.get(branch, {}).get('target_branch') or base)
                    for e in evidence)}
@@ -10838,7 +10849,8 @@ def command_gc(args):
     grace = getattr(args, 'grace_days', None)
     if grace is not None and not getattr(args, 'delivered', False):
         raise SyncwheelError('--grace-days requires explicit --delivered')
-    delivered = engine.plan(fetch=args.fetch, grace_days=grace, inspect_retired=bool(getattr(args, 'delivered', False) and not args.apply))
+    delivered = engine.plan(fetch=args.fetch, grace_days=grace, inspect_retired=bool(getattr(args, 'delivered', False) and not args.apply),
+                            selected_lanes=(getattr(args, 'lanes', None) or []) if getattr(args, 'delivered', False) else ())
     journal = manifest.get('repository_mode') == 'journal'
     only_delivered = journal or getattr(args, 'delivered', False)
     governed_candidates = [] if only_delivered else governed_worktree_cleanup_candidates(repo_root, manifest)
@@ -10847,7 +10859,7 @@ def command_gc(args):
     governed_candidates = [c for c in governed_candidates if c['id'] not in delivered_ids]
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     if named_lanes:
-        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []) + delivered.get('moved_pending', [])}
+        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {c.get('restored_selection') for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []) + delivered.get('moved_pending', [])}
         refused = set(named_lanes) - eligible
         if refused:
             diagnostics = {lane['id']: lane for lane in governed_worktree_diagnostics(
@@ -10859,7 +10871,7 @@ def command_gc(args):
                                  + '; inspect them with syncwheel status, or use worktree release <lane>')
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
         for category in ('candidates', 'held', 'unknown', 'pending', 'completed', 'held_pending'):
-            delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
+            delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes or c.get('restored_selection') in named_lanes]
     delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch, delete_retired=bool(getattr(args, 'delivered', False))) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
         reconcile_governed_worktrees(repo_root, manifest, manifest_path,
@@ -10903,9 +10915,9 @@ def command_gc(args):
                 print_path_safe('    ' + operation['remedy'])
             for cache in operation.get('ignored_inventory', []):
                 print_path_safe(f"    cache {cache['path']}: {cache['files']} files, {cache['bytes']} bytes; newer files: {', '.join(cache.get('newer_files', [])) or 'none'}")
-        for category in ('candidates', 'held', 'unknown'):
-            print_path_safe(f"  {category}: {len(delivered[category])}")
-            for item in delivered[category]:
+        for category in ('candidates', 'held', 'unknown', 'kept'):
+            print_path_safe(f"  {category}: {len(delivered.get(category, []))}")
+            for item in delivered.get(category, []):
                 print_path_safe(f"    {item['path']}: {item.get('code', 'delivered')}; "
                       + item.get('remedy', 'gc --apply --delivered retains the branch'))
                 for cache in item.get('ignored_inventory', []):
@@ -13305,6 +13317,8 @@ def command_worktree_list(args):
         print(f"    path: {lane.get('path')}")
         if lane.get('code') and lane.get('remedy'):
             print(f"    remedy: {lane['remedy']}")
+        if lane.get('restored_keep'):
+            print_path_safe('    kept after restore; release: ' + lane['restored_keep'])
         if lane.get('delivery_hint'):
             print(f"    delivery: {lane['delivery_hint']['remedy']}")
     return 0
@@ -13747,6 +13761,8 @@ def command_worktree_release(args):
                 f"governed worktree lane {lane_id!r} must retry its original --reason "
                 f'{pending_event_reason!r}'
             )
+        if args.apply:
+            _delivered_worktrees(repo_root, manifest, manifest_path).release_restored(lane)
         status = governed_worktree_lane_status(repo_root, manifest, lane)
         if args.apply and status.get('path_moved'):
             lane['path'] = status['path']

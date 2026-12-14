@@ -705,27 +705,24 @@ def process_mounts(path):
                 for line in stream if len(fields := line.split()) >= 7 and '-' in fields]
 
 
+def mount_coordinate(path, mounts):
+    matches = [(len(point), index, device, source, point) for index, (device, source, point) in enumerate(mounts)
+               if path == point or path.startswith(point.rstrip('/') + '/')]
+    if not matches:
+        return None
+    _, _, device, source, point = max(matches)
+    return device, os.path.normpath(source.rstrip('/') + '/' + os.path.relpath(path, point))
+
+
 def namespace_mount_users(roots, own_mounts, mounts):
     exposed = set()
     for root in roots:
-        available = Path(root)
-        while not available.exists() and available != available.parent:
-            available = available.parent
-        info = available.stat()
-        device = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
-        containing = [(origin, point) for dev, origin, point in own_mounts
-                      if dev == device and (root == point or root.startswith(point.rstrip('/') + '/'))]
-        if not containing:
+        coordinate = mount_coordinate(root, own_mounts)
+        if coordinate is None:
             raise OSError('host mount coordinates unavailable')
-        origin, point = max(containing, key=lambda mount: len(mount[1]))
-        physical = os.path.normpath(origin.rstrip('/') + '/' + os.path.relpath(root, point))
+        device, physical = coordinate
         for dev, source, target in mounts:
-            # Sharing a normal root filesystem is not use of every path in it.
-            # Specific bind mounts retain access even after the host rename.
-            if dev != device or (source == '/' and target == '/'):
-                continue
-            if (source == physical or source.startswith(physical.rstrip('/') + '/')
-                    or physical.startswith(source.rstrip('/') + '/')):
+            if dev == device and (source == physical or source.startswith(physical.rstrip('/') + '/')):
                 exposed.add(root)
     return exposed
 
@@ -756,8 +753,23 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
                 result.update(code='in_use_unknown', remedy=reason)
         return results
 
-    def mark(target, remedy):
-        target = target.removesuffix(' (deleted)')
+    process_mount_table = None
+
+    def mark(target, remedy, mapped_device=None):
+        nonlocal unknown
+        target = target.removesuffix(' (deleted)').removeprefix('(unreachable)')
+        if not target.startswith('/'):
+            return False
+        if process_mount_table is not None:
+            translated = mount_coordinate(target, process_mount_table)
+            for root, result in results.items():
+                host = mount_coordinate(root, own_mounts)
+                if host and translated and (mapped_device is None or mapped_device == host[0]) and host[0] == translated[0] and (translated[1] == host[1] or translated[1].startswith(host[1].rstrip('/') + '/')):
+                    result.update(code='visible_process', remedy=remedy)
+                elif host and translated is None and (mapped_device == host[0] if mapped_device is not None else any(dev == host[0] for dev, _, _ in process_mount_table)):
+                    if result['code'] is None:
+                        result.update(code='in_use_unknown', remedy='translate process ' + process.name + ' filesystem path before retirement')
+            return all(result['code'] == 'visible_process' for result in results.values())
         if target != common and not target.startswith(common_prefix):
             return False
         for root, result in results.items():
@@ -774,6 +786,7 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
         if not process.name.isdecimal():
             continue
         seen = True
+        process_mount_table = None
         try:
             foreign = process.stat().st_uid != os.geteuid()
         except (FileNotFoundError, ProcessLookupError):
@@ -804,6 +817,7 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
                     if own_mounts is None:
                         unknown = 'restore host mount visibility before retirement'
                     else:
+                        process_mount_table = mounts
                         for root in namespace_mount_users(roots, own_mounts, mounts):
                             results[root].update(code='visible_process', remedy=f'stop process {process.name} whose mount namespace exposes the worktree')
                         if all(result['code'] == 'visible_process' for result in results.values()):
@@ -814,11 +828,11 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
                     return finish()
             def mapped_names():
                 with (process / 'maps').open(errors='surrogateescape') as stream:
-                    return [line.rstrip('\n').split(None, 5)[5] for line in stream
-                            if len(line.rstrip('\n').split(None, 5)) == 6]
-            for mapped in observe(mapped_names) or ():
+                    return [(fields[5], ':'.join(str(int(part, 16)) for part in fields[3].split(':')))
+                            for line in stream if len(fields := line.rstrip('\n').split(None, 5)) == 6]
+            for mapped, mapped_device in observe(mapped_names) or ():
                 target = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), os.fsencode(mapped)))
-                if mark(target, f'unmap process {process.name} worktree files first'):
+                if mark(target, f'unmap process {process.name} worktree files first', mapped_device):
                     return finish()
             descriptors = observe(lambda: os.scandir(process / 'fd'))
             if descriptors is not None:

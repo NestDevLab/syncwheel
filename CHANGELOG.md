@@ -2,6 +2,15 @@
 
 ## 0.54.0
 
+- Retain restored lanes/desks/plain worktrees until explicitly named release,
+  independently of their renewed lease, working state or branch tip. Match lane
+  generations and desk identities rather than hiding new subjects at old paths.
+- Move proven administration into private custody before resumable removal;
+  verify lock and gitdir as well as identity, preserving reused registrations.
+- Check process-only filters, ident and encoding; tolerate normal administration
+  refreshes, historical editor messages, sparse absences, numbered mypy caches
+  and ordinary pnpm metadata. Translate parent mounts using actual process use.
+
 - Store stat snapshots once in private, digest-bound files instead of repeating
   them in ledger events. Keep restore independent of snapshots and clean terminal
   leftovers on retry. Recheck stats after the final rename while still restorable.
