@@ -98,7 +98,8 @@ Ignored caches allowed for regeneration are `__pycache__`, `*.pyc`, `.pytest_cac
 
 Initialized submodules are checked recursively: no local changes, valuable ignored
 files, stashes or operations, and every local ref and HEAD reachable from
-remote-tracking refs. Otherwise `submodule_recovery_required` retains the worktree.
+remote-tracking refs, including annotated tag objects. Otherwise
+`submodule_recovery_required` retains the worktree.
 The full proof is repeated under the retirement lock immediately before Git's
 forced worktree removal. Detached HEAD first receives a local recovery ref.
 

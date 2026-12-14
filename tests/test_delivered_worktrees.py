@@ -568,6 +568,9 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         (self.tmp / 'module-excludes').write_text('private.secret\n')
         (child / 'private.secret').write_text('keep')
         self.assert_hold(path, 'submodule_recovery_required')
+        (child / 'private.secret').unlink()
+        self.g(child, 'tag', '-a', 'private-note', '-m', 'unpublished annotation')
+        self.assert_hold(path, 'submodule_recovery_required')
 
 
     def register_desk(self, path):

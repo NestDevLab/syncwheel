@@ -90,7 +90,7 @@ def submodule_hold(path, checked=None):
             local = [ref for ref in refs if not ref.startswith('refs/remotes/')]
             remote = [ref for ref in refs if ref.startswith('refs/remotes/')]
             for ref in ['HEAD', *local]:
-                if not remote or git(child, 'rev-list', ref, '--not', *remote).stdout.strip():
+                if not remote or git(child, 'rev-list', '--objects', ref, '--not', *remote).stdout.strip():
                     raise SyncwheelError('submodule has unpublished refs')
             if submodule_hold(child, checked):
                 raise SyncwheelError('nested submodule has local state')
