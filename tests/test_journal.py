@@ -533,6 +533,37 @@ class JournalModeTest(unittest.TestCase):
         self.assertEqual((self.repo / 'ignored.txt').read_text(), 'created during backup\n')
         self.assertFalse((self.repo / '.git/index.lock').exists())
 
+    def test_realign_rolls_back_remote_files_matching_ignore_rules(self):
+        _first, head, _tip = self.realign_fixture()
+        self.publish_from_other_clone({'ignored.txt': 'remote\n'})
+        with (self.repo / '.git/info/exclude').open('a') as handle:
+            handle.write('ignored.txt\n')
+        (self.repo / 'notes.txt').write_text('local working bytes\n')
+        (self.repo / 'untracked.txt').write_text('keep\n')
+        index = (self.repo / '.git/index').read_bytes()
+        module = self.load_module()
+        manifest, _ = module.load_manifest(self.repo)
+        real_git, real_replace = module.git, os.replace
+        for failure in ('ref', 'index'):
+            def reject_ref(repo_root, *args, **kwargs):
+                if failure == 'ref' and args[:2] == ('update-ref', 'refs/heads/journal'):
+                    return subprocess.CompletedProcess([], 1, '', 'injected ref rejection')
+                return real_git(repo_root, *args, **kwargs)
+            def reject_index(source, target):
+                if failure == 'index' and Path(source).name == 'index.lock' and Path(target).name == 'index':
+                    raise OSError('injected index installation failure')
+                return real_replace(source, target)
+            with self.subTest(failure=failure), mock.patch.object(module, 'git', side_effect=reject_ref), \
+                    mock.patch.object(os, 'replace', side_effect=reject_index):
+                with self.assertRaisesRegex(module.SyncwheelError, 'ref lease lost|index alignment failed'):
+                    module.journal_realign(self.repo, manifest, apply=True)
+            self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+            self.assertEqual((self.repo / '.git/index').read_bytes(), index)
+            self.assertEqual((self.repo / 'notes.txt').read_text(), 'local working bytes\n')
+            self.assertEqual((self.repo / 'untracked.txt').read_text(), 'keep\n')
+            self.assertFalse((self.repo / 'ignored.txt').exists())
+            self.assertFalse((self.repo / '.git/index.lock').exists())
+
     def test_realign_ref_rejection_restores_dirty_files_and_index(self):
         _first, head, _remote_tip = self.realign_fixture()
         (self.repo / 'notes.txt').write_text('staged\n')

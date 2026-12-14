@@ -607,12 +607,12 @@ class JournalWorkflow:
             # Git may overwrite ignored paths during checkout. Check explicit
             # file/directory overlaps under both transaction locks before moving.
             if checkout_before:
-                self.realign_ignored_obstructions(source, after)
+                self.realign_ignored_obstructions(source, after, index_env=env)
             self.repository.command(repo_root, 'read-tree', '-m', '-u', source, after, env=env)
             moved = self.repository.command(repo_root, 'update-ref', f'refs/heads/{branch}', after, before, check=False)
             if moved.returncode:
                 if checkout_before:
-                    self.realign_ignored_obstructions(after, source)
+                    self.realign_ignored_obstructions(after, source, index_env=env)
                 self.repository.command(repo_root, 'read-tree', '-m', '-u', after, source, env=env)
                 raise SyncwheelError('journal recovery ref lease lost; checkout restored: ' + moved.stderr.strip())
             try:
@@ -624,7 +624,7 @@ class JournalWorkflow:
                 if rolled_back.returncode:
                     raise SyncwheelError('journal recovery index alignment and ref rollback failed; STOP') from exc
                 if checkout_before:
-                    self.realign_ignored_obstructions(after, source)
+                    self.realign_ignored_obstructions(after, source, index_env=env)
                 self.repository.command(repo_root, 'read-tree', '-m', '-u', after, source, env=env)
                 raise SyncwheelError('journal recovery index alignment failed; branch rolled back') from exc
 
@@ -726,15 +726,24 @@ class JournalWorkflow:
         content, _fingerprint, mode = self.repository.read_file(target, target.lstat().st_size)
         return content, mode
 
-    def realign_ignored_obstructions(self, before, after):
+    def realign_ignored_obstructions(self, before, after, index_env=None):
         root = self.repository.root
         changed = [path for path in self.repository.output_bytes(
             root, 'diff', '--name-only', '--no-renames', '--ignore-submodules=none',
             '-z', before, after,
         ).split(b'\0') if path]
-        ignored = self.repository.output_bytes(
-            root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z',
-        ).split(b'\0')
+        # During checkout/rollback the private index describes the files Git
+        # just materialized; the unchanged real index still describes the old head.
+        environment = self.repository.environment(authorize=False)
+        environment.update(index_env or {})
+        listed = self.repository.binary(
+            ['git', 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
+            cwd=root, capture_output=True, env=environment,
+        )
+        if listed.returncode:
+            raise SyncwheelError('journal realign could not inspect ignored paths: '
+                                 + listed.stderr.decode(errors='replace'))
+        ignored = listed.stdout.split(b'\0')
         conflicts = sorted({path.decode() for path in ignored if path and any(
             path == target or path.startswith(target + b'/') or target.startswith(path + b'/')
             for target in changed
