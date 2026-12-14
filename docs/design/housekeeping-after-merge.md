@@ -62,175 +62,95 @@ source documentation before changing repository state.
 
 ## Delivered worktree retirement (0.54)
 
-Preview `syncwheel gc --delivered` and apply with `syncwheel gc --apply --delivered`.
-Without `--delivered`, explicit `gc --apply` also processes the existing expired-lane,
-tombstone and backup categories. `--lane <id>` selects exactly the named governed
-lanes; it never cleans other lanes or artifacts. JSON and text always expose
-`delivered_worktrees.candidates`, `held`, and `unknown`. A preview writes no
-repository state. Coordination cleanup previews fetch state into a disposable repository, or use
-local state refs with `--no-fetch`;
-delivery ancestry is checked against a freshly fetched target in a disposable
-Git repository, without updating the source clone's refs or objects.
+Preview `syncwheel gc --delivered`; apply `syncwheel gc --apply --delivered`.
+`--lane <id>` selects named lanes. Local branches and remote refs stay; no push
+is performed. Version 0.54 does not automatically close stacks after merge.
+Journal gc is restricted to delivered worktrees and never edits journal content
+or the manifest. `--no-fetch` uses local receipts and refs only; ordinary preview
+fetches delivery targets into a disposable repository without changing local refs.
 
-Delivery requires an exact merged PR head, its delivery base, and the merge
-commit reachable from the updated target. A successful local merge receipt and
-its prepared plan, or a bounded GitHub adapter observation, supply that evidence.
-The last worktree HEAD reflog entry must precede or equal `mergedAt`. Ancestry
-alone, a PR merged into an intermediate branch, a fresh lane at the base, and a
-worktree opened or moved to an old delivered head after its merge are insufficient.
-`--no-fetch` reads only local receipts and refs, never the forge, and reports that
-limitation. Diagnostics compare local receipt heads with recorded worktree heads or lane
-branch tips and suggest a `gc --delivered` preview. They do not run the full
-delivery, content, submodule or process proof. Worktrees without matching delivery
-evidence are `unknown` and receive no local safety probes; `held` means a
-delivery match was found but retirement was refused. Missing desks without
-delivery evidence are also held, because their registry records need recovery.
+### Set aside first
 
-Eligible paths are registered worktrees within the current Syncwheel root, plus
-governed lanes whose exact recorded path and branch match Git registration under
-the primary checkout (including an old root). Other paths are reported and held.
-Primary/current checkouts, foreign locks, local changes, untracked or valuable
-ignored files, Git operations, visible processes, live foreign owners, stack locks
-and active coordination leases prevent removal. Unknown/remote owners remain
-protected until their recorded lease timestamp passes, even with `expiry: off`.
-Ignored caches allowed for regeneration are `__pycache__`, `*.pyc`, `.pytest_cache`,
-`.mypy_cache`, `.ruff_cache`, and `node_modules`.
+Delivery needs the exact merged PR head and base, with its merge reachable from
+the updated delivery target. Successful local merge receipts remain usable when
+the forge is unavailable. Ancestry alone is insufficient. Foreign owners/locks,
+active coordination, process use, tracked or untracked changes reported by Git,
+Git operations in progress and initialized submodules hold phase 1.
 
-Every initialized submodule, and any non-empty per-worktree `modules/` directory,
-is held as `submodule_recovery_required`, including deinitialized submodules.
-Preserve their administration outside this worktree before retrying. Uninitialized
-submodules with no local data are allowed through the proof; Git can still refuse
-the atomic move or subsequent repair. Worktree-specific refs and configuration are held too.
-Detached HEAD first receives a local recovery ref. Removal never uses force.
+No ignored-content inventory, configuration, pseudoref, stash or reflog proof is
+needed in phase 1. The entire folder and Git administration stay intact. Before
+moving, verify writable directories and record an intent. Keep the own lock
+throughout an atomic no-replace rename and `git worktree repair`, under the same
+declared root in a private random directory (mode 0700). The location must already
+be ignored by the primary checkout; otherwise refuse. Repeat the cheap checks,
+detach HEAD at the same commit, record stat fingerprints and time, then close the
+exact lane/desk registry record with CAS. Nothing is deleted in this run, even
+with `--grace-days 0`. No copies or administration reconstruction are used.
 
-Retirement removes only the directory and its Git registration. Local branches
-and remote refs stay; no push is performed. Delivered lanes take precedence over
-expired-lane cleanup. Local intent and terminal ledger events make interruption
-recovery idempotent and bind it to the lane generation, head, branch, PR and merge
-commit. Terminal events record reason `delivered` and `branch_kept: true`.
-Retry the same `gc` selection after interruption; held entries name their remedy.
+The meaningful lock reason starts with `syncwheel-retired:` and includes the
+restore command. Native prune, including `--expire now`, skips locked worktrees.
+Diagnostics recognise pending operations instead of classifying them as foreign,
+expired or missing. `worktree list` shows each operation's ID, state, date, bytes,
+delete-after date and restore command, also as JSON. A recreated original path
+is reported and never overwritten.
 
-Journal repositories allow `gc`, restricted to this delivered section regardless
-of flags. It does not write the manifest, change journal content, delete branches
-or backups, or run coordination/tombstone cleanup. Other journal command
-restrictions remain in force. Merge-time automatic settlement is separate work;
-this release does not automatically close a stack after merging its PR.
+### Restore before deletion
 
-## Missing folders and registered desks
+`syncwheel worktree restore-retired <id>` previews; add `--apply` to restore.
+This works from every pre-deletion stage: rename back, repair registration,
+reattach the recorded branch only if its tip is unchanged and it is not checked
+out elsewhere, then release the own lock. Otherwise retain detached HEAD and
+report `reattached: false`. Refuse an occupied original path. Preserve the current
+files, index, administration and shared stash; undo only this operation's own
+HEAD/reflog changes. External changes, including expiration by Git GC, are not
+rewound or reconstructed. No recovery refs or reflog anchors are created.
 
-A governed lane whose folder and Git registration are already absent can retire
-its record while keeping its branch. Its local branch tip must be the exact
-merged PR head, with the same base and merge ancestry proof. Its `created_at`
-must precede the merge instead of relying on the removed HEAD reflog. The path's
-parent must exist; a moved, locked or prunable registration for its path or branch
-holds the lane. Foreign owner and coordination protections still apply with
-expiry disabled. A reappeared folder stops apply before any retirement write.
-The receipt records `folder_already_absent: true`.
+### Delete only in a later explicit run
 
-Registered replay desks retire their records together with their folders.
-Present desks require exact path, branch, Git administration and recorded inode
-identities. Missing desks require both path and administration absent, a present
-parent, no registration for the branch or path, no overlapping lane, and no
-pending desk release. They have no creation timestamp, so record-only retirement
-does not impose the lane timestamp rule. A pending `stack release-desk` must be
-resumed through that command. Local branches and earlier recovery receipts/refs
-remain unchanged. The shared desk lifecycle registry lock, CAS and local ledger
-make every checkpoint resumable, including after folder removal.
+Only `gc --apply --delivered` can delete a previously set-aside folder. Plain gc,
+automatic preflights and other commands never start or resume deletion. There is
+no timer. The `worktree policy` preference `retirement_grace_days` defaults to 7
+and must be positive. `--grace-days N` overrides it for one explicit delivered gc;
+only that option accepts 0. Clock rollback cannot qualify an operation.
 
-A run reads merge facts and updated delivery targets once, before taking the
-registry lock. Immediately before each removal it repeats only local proofs.
-Deinitialized submodule data remaining under the worktree administration's
-`modules/` is always held, even without an initialized checkout. Worktree-local
-`refs/worktree/*` and `refs/bisect/*` must be preserved before retirement.
+After the grace period, preview lists what will be deleted now. One strict
+content check, only in phase 2, compares the recorded folder/admin stat data
+(device, inode, mode, size, mtime and ctime), without hashing every file. Any
+change holds, names changed paths and prints restore instructions. Process and
+lock checks run again. Unknown administration entries, unique pseudoref/reflog
+objects, worktree refs/configuration, nested repositories, hidden index edits,
+initialized submodules and valuable ignored files hold. Custom clean filters
+must leave exactly the working bytes a checkout would write. `FETCH_HEAD` alone
+never holds; sparse-checkout configuration keys are harmless. Unrelated Git
+locks do not block every worktree.
 
-Plain `gc --apply` retains startup adoption/preflight/manifest-recovery checks,
-registry recovery from the ledger and stale-lock pruning, excluding delivered
-lanes from legacy reap. Delivered-only and journal apply own only their local
-retirement lifecycle. All previews remain write-free. Journal admission always
-excludes Syncwheel ledger metadata, even without a configured journal exclusion.
+Recognised caches include Python bytecode/tool caches and installed packages,
+including nested node_modules, shipped fixtures, yarn state, modern mypy SQLite
+caches, Vite and Prisma client output. Group nested caches under their top root.
+Private-looking names (including credentials, secrets, npmrc/envrc and key
+backups) hold even inside packages. Files newer than installer metadata are
+listed, but age alone does not hold: fresh-install qualification has not yet
+established a zero-false-positive rule. Symlinks are not traversed.
 
-## Operation identity and observation limits
+Record deletion started before renaming to `proven-deleting`. Delete without a
+timeout, then remove the matching administration directory. Interrupted deletion
+only moves forward on the next explicit delivered apply; it can never restore
+partial content. This path executes no Git inside the partially deleted folder,
+including when its `.git` pointer has already disappeared. Missing administration
+before deletion holds and preserves the folder. No forced Git removal is used.
 
-An unfinished intent binds the exact head, branch, lane generation, desk
-generation and Git administration directory. A changed binding starts a new
-operation and recovery anchor; a completed terminal is never a resumable intent.
-Terminal replay only finishes matching registry metadata after folder removal.
-It cannot adopt a new worktree or a reopened lane on the same path. Creation time
-is waived only for the same operation and lane generation. Immutable merge facts
-recorded with an intent remain evidence, independent of lifecycle completion.
+### Missing folders, ownership and observation limits
 
-Only active lanes without pending legacy cleanup intents can use delivered
-retirement. Finish an interrupted legacy release through its original lifecycle.
-The optional `delivery_hint` is advisory and never replaces lane health codes or
-remedies. Default delivery targets use `canonical_remote`, as stacks do. A live
-lane on a different PR head branch is held until its lease timestamp expires.
+A missing delivered lane or registered desk can close just its exact record when
+its folder and administration are absent; retain the branch. A lane must predate
+the merge. A remaining administration registration requires restoring the folder
+and repairing it, or inspecting native prune's dry run, rather than pretending
+that record-only closure completed. Pending desk releases retain their original
+recovery command. Unrelated expired lanes, registries and branches stay intact.
 
-Any unproven nested `.git` entry holds, including inside ignored dependency and
-cache directories. A bare repository signature (`HEAD`, `objects`, `refs`) is
-also checked there. Worktree-specific `refs/rewritten/*`, as well as worktree and
-bisect refs, must be preserved. Commits reachable only from the worktree HEAD
-reflog are anchored automatically before removal, using only the tips of that
-commit graph, and recorded in
-`reflog_recovery_refs` in the durable receipt. Resume also enumerates the exact
-operation prefix, recovering a ref created just before its event was interrupted.
-Text output lists every recovery ref. Commits already retained by the
-kept branch's own reflog need no extra anchor, including amended or rebased
-predecessors. Anchoring failures hold. Submodule administration always holds retirement; its side-branch reflogs can contain the only copy of local work. A failed Git
-worktree enumeration is unknown, never evidence that a folder is unregistered.
-
-Process checks cover cwd, root, open file descriptors and memory-mapped files. Planning scans `/proc`
-once for all delivery-matched subjects, using path strings with component
-boundaries. Apply scans freshly at the original and moved paths, or once for record-only
-closure, without repeating scans in intermediate full proofs. Permission-denied
-observations for any user do not hold; their distinct process count is reported
-once per run as `process_visibility.unreadable_processes` and in text. The
-existing `unreadable_other_users` field counts its foreign-user subset. A process
-or descriptor that disappears during the scan is skipped. A positive match
-holds, and an unusable `/proc` holds as `in_use_unknown`. Limited visibility is
-not proof that inaccessible processes are inactive.
-
-Ignored content is enumerated and proven, not accepted from its ancestor's name.
-Python bytecode needs a compiled header; standalone `.pyc` needs adjacent source.
-Tool caches must have recognised layouts. Dependencies need package manifests
-(including scoped/pnpm packages), package-manager metadata, `.bin` or `.cache`.
-Loose files and non-package folders hold. Environment/private-key/keystore/database/
-dump names hold even in packages; environment templates are allowed. Symlinks are
-inventoried and removed as links, without traversing targets. Text/JSON previews
-list every cache root with counts and bytes. Intent and receipt retain digests;
-any inventory difference after the move holds.
-
-A successful local merge receipt with its prepared plan and a merge commit
-reachable from the fetched target still qualifies if GitHub observation fails.
-Without that receipt, failed forge observation keeps the worktree.
-
-Before moving, repeat all local proofs and durably record original path, random
-destination and operation. Keep the exact own lock throughout one atomic rename
-without replacing an existing destination (also during rollback),
-into a user-only sibling directory on the same filesystem, then use
-`git worktree repair` to update registration. Verify token and administration
-identity before and after the move. Locked administration survives native prune,
-including `--expire now`, during a half-completed rename. A rename error retains
-the original folder. No copies, forced moves or administration rebuilds are used.
-At the destination, scan processes first, including memory mappings; report
-`process_visibility.scan_seconds` and the extra destination scans separately as
-`process_visibility.moved_scan_seconds`. Then repeat HEAD/branch, HEAD reflog, status,
-fresh index/hidden edits, stash, operations, nested repositories, submodules and
-ignored inventory. Only unchanged evidence permits releasing the own lock immediately before plain
-`git worktree remove`; a newly acquired foreign lock is never overridden.
-On changed or unreadable evidence, atomically rename back and repair under the
-same lock, then hold. If the original reappears,
-touch neither folder and report both locations. A late attached commit also holds.
-
-An interrupted move is a pending retirement alias, not a foreign worktree.
-`gc`, status and worktree diagnostics report both paths and the explicit resume
-command. Only `gc --apply --delivered` restores it (using `worktree repair` after
-a half-completed native rename); preview again after restoration. Plain gc and
-automatic preflights never move or remove pending aliases. Unknown or partially
-removed folders require recovery, never a recursive-delete fallback. If administration is missing,
-hold explicitly and preserve the folder for recovery; never recreate administration
-from an earlier copy. Relative `.git` pointers must repair successfully or the
-folder returns to its original location.
-
-The proofs are sequential. A process that cannot be inspected, or a program that
-discovers and writes at the new private path, is not covered. No filesystem-wide
-atomic snapshot or cross-user visibility is claimed.
+Process checks cover cwd, root, descriptors, mappings and foreign mount namespace
+aliases exposing this folder, a parent or child. Ordinary shared host-root mounts
+do not hold by themselves. Positive use or unusable proc data holds. Disappearing
+processes/descriptors are skipped; permission-denied observations are counted as
+limited visibility. Sequential proofs are not a filesystem-wide snapshot or
+proof that inaccessible processes are inactive.

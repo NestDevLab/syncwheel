@@ -2,44 +2,20 @@
 
 ## 0.54.0
 
-- Retain every initialized submodule and non-empty submodule administration; remove
-  the forced retirement retry. Inventory recognised generated ignored files and
-  preserve loose/private-looking content, including inside packages.
-- Rename atomically under the own lock into a private sibling directory and repair
-  registration before re-proving retirement; retain administration across prune,
-  scan mapped files, retain late attached/detached work, restore on changed proof,
-  and expose both paths for interrupted moves. Local merge receipts and a reachable
-  fetched target remain sufficient when GitHub is unavailable.
-
-- Add exact-PR delivered worktree retirement through `gc`, preserving branches and
-  remote refs across ordinary, active-active and journal repositories.
-- Report delivered candidates, holds and unknown evidence in JSON and text;
-  support delivered-only and named-lane apply, local-only evidence, old roots,
-  detached recovery, conservative submodule holds and resumable local receipts.
-- Keep previews free of repository writes and unrelated expired lanes untouched.
-- Reserve Syncwheel ledger metadata from journal admission even when journal
-  excludes are empty (behaviour change).
-- Bind intent replay to exact operation identities; preserve nested repositories,
-  worktree-local refs and reflog-only commits, retain original health gates, and
-  isolate forge batch misses and per-worktree failures.
-- Recover delivered lanes and registered desks with already absent folders; keep
-  branches, desk recovery evidence and journal content intact. Match delivery
-  evidence before local probes and reuse immutable forge/target observations.
-
-- Preserve branch-kept receipts across later gc runs. Sync/publish no longer
-  delete old tombstoned branches that have a merge receipt (behaviour change).
-- Anchor worktree-only reflog commits, retain branch reflog history, tolerate
-  denied process visibility, and isolate lossless path observations and failures.
-
-- Batch planning process scans and use path-component string checks. Put each
-  fresh apply scan before the final ignored-file/status checks; recover reflog
-  tip receipts after interrupted ref creation, release only owned locks on
-  refusal, and escape undecodable diagnostic paths.
-
-- Repeat mutable local proofs after process scans, retaining nested repositories,
-  hidden edits and new reflog-only work.
-  Isolate completed-record failures and release matching own locks on unknown
-  delivery retries; share diagnostic text escaping.
+- Set exactly delivered worktrees aside intact under an owned lock, retaining
+  branches and remote refs; close matching lane/desk records. Add preview-first
+  `worktree restore-retired` and list operation IDs, dates, bytes and restore steps.
+- Delete only in a later explicit delivered gc after a configurable grace period
+  and one strict stat/content proof. Resume interrupted deletion forward without
+  running Git inside partial folders. No automatic deletion or timer.
+- Keep phase 1 proofs limited to delivery, ownership, processes, Git status,
+  operations and initialized submodules. Remove immediate deletion and reflog
+  anchoring; retain private content and complete administration for restoration.
+- Tighten phase 2 administration, filtered bytes and namespace process checks;
+  recognise modern Python/JavaScript caches and report newer package files.
+- Support missing delivered lanes/desks, local receipts during forge failure,
+  delivered-only journal gc and write-free previews. Preserve branch-kept receipts
+  across subsequent gc runs. Reserve ledger metadata from journal admission.
 
 ## 0.53.25 - 2026-12-14
 

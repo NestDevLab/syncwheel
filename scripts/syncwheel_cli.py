@@ -30,6 +30,23 @@ from syncwheel_manifest import (
 )
 
 
+def nonnegative_days(value):
+    try:
+        result = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected a nonnegative number of days')
+    if result < 0:
+        raise argparse.ArgumentTypeError('expected a nonnegative number of days')
+    return result
+
+
+def positive_days(value):
+    result = nonnegative_days(value)
+    if result == 0:
+        raise argparse.ArgumentTypeError('zero is allowed only as gc --grace-days 0')
+    return result
+
+
 def worktree_policy_field(value):
     fields = tuple(field.replace('_', '-') for field in POLICY_VALUES)
     if value not in fields:
@@ -64,13 +81,13 @@ def add_worktree_policy_parser(parent, commands, *, scope, common=None, name='wo
             if execution:
                 parser.add_argument('--preset', choices=tuple(PRESETS))
             for field, values in fields.items():
-                parser.add_argument('--' + field.replace('_', '-'), choices=values)
+                parser.add_argument('--' + field.replace('_', '-'), **({'type': positive_days} if values is None else {'choices': values}))
         if action == 'clear':
             # Python 3.11 applies choices to the empty list for nargs='*'.
             # Validate each supplied field instead, preserving clear-all.
             parser.add_argument('fields', nargs='*', type=(execution_policy_field if execution else worktree_policy_field), metavar='FIELD',
                                 help=('preference field or preset; omit to clear this scope' if execution else
-                                      'expiry or writer-exclusivity; omit to clear both'))
+                                      'worktree preference field; omit to clear all'))
         if action not in {'status', 'release-status'}:
             parser.add_argument('-a', '--apply', action='store_true')
 
@@ -596,6 +613,7 @@ def build_parser(commands, version):
         parents=[common],
     )
     gc_p.add_argument('-F', '--no-fetch', dest='fetch', action='store_false')
+    gc_p.add_argument('--grace-days', type=nonnegative_days, help='override the deferred retirement wait for this explicit delivered run only')
     gc_p.add_argument('--delivered', action='store_true', help='apply only branch-preserving delivered worktree retirement')
     gc_p.add_argument('-a', '--apply', action='store_true')
     gc_p.add_argument('-j', '--json', action='store_true')
@@ -625,6 +643,12 @@ def build_parser(commands, version):
     worktree_list_p.add_argument('-P', '--problems', action='store_true', help='show only lanes that need attention')
     worktree_list_p.add_argument('-j', '--json', action='store_true')
     worktree_list_p.set_defaults(func=commands['command_worktree_list'])
+
+    restore_p = worktree_sub.add_parser('restore-retired', parents=[common], help='preview or restore a complete folder set aside by delivered retirement')
+    restore_p.add_argument('retired_id')
+    restore_p.add_argument('--apply', action='store_true')
+    restore_p.add_argument('--json', action='store_true')
+    restore_p.set_defaults(func=commands['command_worktree_restore_retired'])
 
     worktree_release_p = worktree_sub.add_parser('release', parents=[common])
     worktree_release_p.add_argument('lane')
@@ -1396,6 +1420,7 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_stack_land'],
         commands['command_stack_merge_pr'],
         commands['command_worktree_release'],
+        commands['command_worktree_restore_retired'],
         commands['command_gc'],
     ), mutates='apply', manifest_mutates='apply')
     register((commands['command_worktree_retire_copy'],), mutates='apply')

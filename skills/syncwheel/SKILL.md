@@ -386,23 +386,19 @@ syncwheel gc --lane <lane>
 syncwheel gc --apply --lane <lane>
 ```
 
-For delivered worktrees, preview `syncwheel gc --delivered`, then use
-`syncwheel gc --apply --delivered` (optionally `--lane <id>`). This path keeps
-local branches and all remote refs, creates local recovery refs for detached
-heads, and never pushes. It works with expiry disabled, without coordination,
-and for plain stack desks. Journal `gc` is restricted to delivered retirement.
-Exact merged PR head/base, merge ancestry on the updated delivery target, and
-HEAD reflog timing are required. `--no-fetch` uses only local receipts and refs.
-Read every `held` or `unknown` code and remedy; never substitute plain ancestry.
-Status hints use cheap local receipt/head matches in `delivery_hint`; they only
-suggest a preview and never replace health codes or remedies.
-Missing delivered lanes can close their records when created before the merge;
-registered desks can retire present or absent folders through exact identity and
-registry proofs. Keep any pending desk release with `stack release-desk`.
-Journal admission excludes ledger metadata even without configured exclusions.
-Initialized submodules and non-empty worktree modules administration always hold. Retry interrupted
-retirement with the same selection; intent/terminal receipts preserve recovery.
-See [the full safety contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+Delivered worktrees use two phases. Preview `gc --delivered`; apply
+`gc --apply --delivered` to set the complete folder and administration aside,
+registered and locked, while retaining branches and remote refs. Restore with
+`worktree restore-retired <id>` (preview) and `--apply`. `worktree list` shows IDs,
+dates, bytes, delete-after dates and restore commands, also as JSON.
+
+Only a later explicit delivered apply can delete, after the grace period (7 days
+by default; positive `worktree policy` preference `retirement_grace_days`).
+`--grace-days 0` shortens the wait but bypasses no check and never deletes a folder
+first set aside in the same run. Strict content checks run only in phase 2;
+changed or private-looking content holds with restore instructions. Plain gc
+and automatic preflights never delete set-aside folders. There is no timer.
+Read [the full contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
 
 ## Locate the CLI
 
@@ -964,27 +960,10 @@ complete source delivery, unsupported-recovery stops and agent-resource drift.
 It preserves repository approval and managed-state controls; the native-maintenance
 exception remains in its existing reference.
 
-Delivered retirement binds unfinished intents to exact heads, branches,
-generations and Git administration. Never reuse a completed terminal to retire a
-reopened path. Preserve nested repositories, worktree-local rewritten refs and
-HEAD-reflog-only commits with durable recovery refs unless the kept branch's
-reflog already retains them. Submodule reflogs need external recovery. Permission
-denied for any user's process is reported once per run as limited visibility;
-disappearing process/descriptor observations are skipped. Positive use and an
-unusable `/proc` hold cleanup. Never force delivered removal. Preserve remaining
-unregistered folders for explicit recovery; never recursively delete them.
-
-Preview lists recognised cache inventories with counts and bytes. Preserve loose
-ignored files and private-looking names even inside real packages; templates are
-allowed. Symlinks are not traversed. Intent and receipt bind the inventory digest.
-Apply records a random destination inside a private sibling directory on the same
-filesystem, then renames atomically and repairs registration under the exact own
-lock. Keep it until immediately before plain Git removal; never override a
-foreign lock. Missing administration holds without rebuilding. Scan the moved folder first, including mapped
-files, and repeat every local proof. Changed/unreadable evidence moves back and
-holds; a reappeared original keeps both folders untouched. Interrupted operations
-report both paths and resume only via explicit `gc --apply --delivered`, restoring
-before a new preview. Plain gc and automatic preflights leave moved aliases alone.
-Report scan overhead. A local merge receipt plus reachable fetched target still
-qualifies during GitHub failure; without a receipt, retain the worktree. A process
-that cannot be inspected or discovers the private new path is not covered.
+Delivered retirement preserves the complete folder and administration in phase 1.
+Never force removal, create reflog anchors, or run strict content proofs there.
+Only explicit delivered gc can start phase 2 after its grace and strict proof.
+Keep the own lock throughout rename/repair. Before deletion, restore using the
+printed ID; after deletion starts, finish forward only. Never run Git inside a
+partially deleted folder or reconstruct missing administration. Report limited
+process visibility honestly; there is no filesystem-wide snapshot guarantee.

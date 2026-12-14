@@ -10,13 +10,13 @@ import sys
 
 from syncwheel_errors import SyncwheelError
 from syncwheel_policy import (
-    POLICY_KEY, WORKTREE_FIELDS, FIELD_VALUES, DEFAULT_PREFERENCES,
+    POLICY_KEY, WORKTREE_FIELDS, FIELD_VALUES, DEFAULT_PREFERENCES, NUMERIC_FIELDS,
     configuration_values, resolve_preferences,
 )
 
 
-POLICY_VALUES = {field: tuple(reversed(FIELD_VALUES[field])) for field in WORKTREE_FIELDS}
-DEFAULT_POLICY = {field: DEFAULT_PREFERENCES[field] for field in WORKTREE_FIELDS}
+POLICY_VALUES = {field: None if field in NUMERIC_FIELDS else tuple(reversed(FIELD_VALUES[field])) for field in WORKTREE_FIELDS}
+DEFAULT_POLICY = {field: DEFAULT_PREFERENCES.get(field, NUMERIC_FIELDS.get(field)) for field in WORKTREE_FIELDS}
 LANE_POLICY_KEY = 'lane_worktree_policies'
 
 

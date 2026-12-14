@@ -528,7 +528,7 @@ class GovernedWorktrees:
         from syncwheel_delivered import DeliveredWorktrees, moved_retirement_present
         pending = retirement_intents if retirement_intents is not None else DeliveredWorktrees.pending(
             self.ledger.load_ledger_events(self.repository.root, manifest_path))
-        intent = pending.get(str(Path(lane['path']).resolve(strict=False)))
+        intent = next((operation for operation in pending.values() if operation['path'] == str(Path(lane['path']).resolve(strict=False))), None)
         return intent if intent and moved_retirement_present(intent) else None
 
     def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None, retirement_intents=None):
@@ -559,7 +559,7 @@ class GovernedWorktrees:
         retirement = self.delivered_retirement_for_lane(lane, manifest_path, retirement_intents=retirement_intents)
         if retirement:
             status.update(path=str(registered_path), moved_path=retirement['destination'], code='retirement_moved',
-                          remedy=f"original: {registered_path}; moved: {retirement['destination']}; preserve both locations and resume with gc --apply --delivered")
+                          remedy=f"original: {registered_path}; moved: {retirement['destination']}; preserve both locations; syncwheel worktree restore-retired {retirement['operation']} --apply, or gc --apply --delivered to continue")
             return status
         if path_moved:
             status['registered_path'] = str(registered_path)

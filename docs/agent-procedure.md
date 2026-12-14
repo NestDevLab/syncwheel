@@ -46,11 +46,13 @@ otherwise it names the conflicting paths, the other stack involved, or Git's own
 first error line, with the desk rebuild command.
 
 After merging, inspect `gc --delivered` and apply `gc --apply --delivered` to
-retire exactly proved delivered folders while keeping their branches. Add
+set exactly proved delivered folders aside while keeping their branches.
+Use the printed restore command before deletion; only a later explicit delivered
+apply after the grace period and strict proof can delete them. Add
 `--lane <id>` to select named lanes only. A missing delivered lane or registered desk may retire only its record; its
 branch remains. A status hint is only an invitation to preview gc. Read
 held/unknown remedies before retrying;
-do not replace missing PR or reflog evidence with plain ancestry. `--no-fetch`
+do not replace missing PR evidence with plain ancestry. `--no-fetch`
 uses local evidence only. Journal repositories support this delivered-only `gc`
 without changing the journal or manifest. See
 [retirement safety and recovery](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).

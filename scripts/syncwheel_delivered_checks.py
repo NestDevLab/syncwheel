@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 
 
 OID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
@@ -141,4 +142,18 @@ def checkout_bytes_hold(path, git):
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
             if stream.read() != expected.stdout:
                 return refusal('filtered_working_bytes', 'restore and preserve bytes omitted by the clean filter: ' + name)
+    return None
+
+
+def working_tree_hold(path):
+    """Use a fresh index so hidden index flags cannot conceal working edits."""
+    with tempfile.TemporaryDirectory(prefix='syncwheel-retired-index-') as directory:
+        environment = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_INDEX_FILE': str(Path(directory) / 'index')}
+        for arguments in (['read-tree', '--no-sparse-checkout', 'HEAD'],
+                          ['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', 'HEAD', '--']):
+            result = subprocess.run(['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null',
+                                     '-c', 'core.fsmonitor=false', '-c', 'core.filemode=true', *arguments],
+                                    cwd=path, env=environment, capture_output=True, timeout=60)
+            if result.returncode:
+                return refusal('hidden_working_edits', 'restore and preserve bytes concealed by index flags')
     return None

@@ -158,43 +158,21 @@ their existing physical, archival and destructive-operation checks.
 
 ## Delivered worktree retirement
 
-`expiry: off` disables expiry-based cleanup, not explicit delivered retirement.
-Preview `gc --delivered`; apply with `gc --apply --delivered`. Add `--lane <id>`
-to select exactly the named governed lanes. Delivered lanes retain their branch
-and take precedence over expired cleanup. Unknown/remote owner leases still
-protect the worktree until their recorded timestamp passes; a live local foreign
-owner always holds it. Worktree diagnostics suggest this command when a local
-receipt head matches, without adding network calls or full retirement probes.
-The full proof belongs to `gc`. A missing lane can close its record when its
-branch is delivered and its creation predates the merge, even with expiry off;
-its branch stays intact. Registered replay desks use the same local registry
-lock and retain pending desk releases for their own recovery command.
+Delivered worktrees use two phases. Preview `gc --delivered`; apply
+`gc --apply --delivered` to set the complete folder and administration aside,
+registered and locked, while retaining branches and remote refs. Restore with
+`worktree restore-retired <id>` (preview) and `--apply`. `worktree list` shows IDs,
+dates, bytes, delete-after dates and restore commands, also as JSON.
 
-See the [delivery proof, safety checks, journal boundary and crash recovery
-contract](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+Only a later explicit delivered apply can delete, after the grace period (7 days
+by default; positive `worktree policy` preference `retirement_grace_days`).
+`--grace-days 0` shortens the wait but bypasses no check and never deletes a folder
+first set aside in the same run. Strict content checks run only in phase 2;
+changed or private-looking content holds with restore instructions. Plain gc
+and automatic preflights never delete set-aside folders. There is no timer.
 
-Delivery hints appear in a separate `delivery_hint` field. They do not replace
-health codes, recovery remedies or admission gates. A lane on a different merged
-PR head branch remains held while its lease is valid, independently of expiry
-policy. Reopened lane generations cannot inherit an older cleanup's timestamp
-exception. Permission-denied process observations for any user are counted as
-limited visibility without holding cleanup. Disappearing processes/descriptors
-are skipped; a positive match or unusable `/proc` holds. Reflog-only commits are
-anchored before removal unless the kept branch's reflog already retains them;
-submodule reflogs require external recovery. Later gc runs retain branches
-covered by branch-kept receipts even after their worktree records are gone.
+Expiry does not disable delivered retirement. Foreign owners and locks still
+protect lanes. Missing delivered lanes and registered desks may close only their
+exact records when both folder and administration are absent.
 
-Delivered planning scans processes once for all matched paths. Apply repeats the
-original proofs, records a private move intent, renames atomically under its own lock, repairs registration, and scans
-again at the destination (including memory-mapped files) before repeating every
-local proof. Cache inventories include counts, sizes and digests in previews,
-intent and receipt; changes hold. Initialized submodules and non-empty native
-`modules/` administration always hold. No forced removal is available.
-
-Changed/unreadable evidence moves back and holds under the same lock. Native prune skips locked administration throughout
-the rename/repair. Missing administration is held without rebuilding. A reappeared original path keeps
-both folders untouched. Interrupted moves report both locations; only explicit
-`gc --apply --delivered` restores them, followed by another preview. Plain gc and
-automatic preflights retain moved aliases. Local merge receipts and a reachable
-fetched target still qualify during GitHub failure; without a receipt, keep it.
-A process that cannot be inspected or discovers the private new path is not covered.
+See the [full contract](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).

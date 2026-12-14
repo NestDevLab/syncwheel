@@ -7291,7 +7291,14 @@ def governed_worktree_lane_status(repo_root, manifest, lane, now=None, manifest_
     )
 
 
+def retirement_grace_days(root):
+    return effective_worktree_policy(root, current_context=False)['retirement_grace_days']
+
+
 class _DeliveredApi:
+    def retirement_grace_days(self, root):
+        return retirement_grace_days(root)
+
     def _governed_worktrees(self, root):
         return _governed_worktrees(root)
 
@@ -7336,16 +7343,9 @@ def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, wo
     try:
         events = load_ledger_events(repo_root, manifest_path)
         evidence = receipt_evidence(events)
-        for intent in DeliveredWorktrees.pending(events).values():
-            destination = intent.get('destination')
-            if not moved_retirement_present(intent):
-                continue
-            diagnostics[:] = [d for d in diagnostics if d['path'] != destination]
-            entry = next((d for d in diagnostics if d['path'] == intent['path']), None)
-            if entry is None:
-                entry = {'id': intent.get('lane'), 'path': intent['path'], 'branch': intent.get('branch'), 'state': 'pending'}
-                diagnostics.append(entry)
-            entry.update(code='retirement_moved', remedy=f"original: {intent['path']}; moved: {destination}; preserve both locations and resume with gc --apply --delivered")
+        owned = {intent[key] for intent in DeliveredWorktrees.pending(events).values()
+                 for key in ('path', 'destination', 'delete_path') if intent.get(key)}
+        diagnostics[:] = [row for row in diagnostics if row['path'] not in owned]
     except SyncwheelError:
         return
     if not evidence:
@@ -7366,6 +7366,24 @@ def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, wo
                 e.get('head') == recorded[lane['branch']] and e.get('base') == base for e in evidence):
             lane['delivery_hint'] = {'code': 'delivery_candidate', 'remedy': (f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; "
                               'gc verifies the full delivery and local safety proof before retirement')}
+
+
+def retired_worktree_list(repo_root, manifest, manifest_path):
+    engine = _delivered_worktrees(repo_root, manifest, manifest_path)
+    return [engine.retired_view(operation, engine.grace_days()) for operation in
+            engine.pending(load_ledger_events(repo_root, manifest_path)).values()]
+
+
+def command_worktree_restore_retired(args):
+    repo_root = resolve_repo_root(args.repo)
+    manifest, path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
+    result = _delivered_worktrees(repo_root, manifest, path).restore_retired(args.retired_id, apply=args.apply)
+    if args.json:
+        print_path_safe(json.dumps(result, indent=2))
+    else:
+        print_path_safe(f"{result['operation']}: {result.get('state')}; original: {result['path']}; set aside: {result['destination']}")
+        print_path_safe('restored; branch ' + ('reattached' if result.get('reattached') else 'left detached') if args.apply else result['restore_command'] + ' --apply')
+    return 0
 
 
 def governed_worktree_diagnostics(repo_root, manifest, manifest_path=None):
@@ -10604,7 +10622,10 @@ def command_gc(args):
     engine: DeliveredWorktrees = _delivered_worktrees(repo_root, manifest, manifest_path)
     if args.apply:
         _manifest_storage.load_repaired_ledger_events(repo_root, manifest_path)
-    delivered = engine.plan(fetch=args.fetch)
+    grace = getattr(args, 'grace_days', None)
+    if grace is not None and not getattr(args, 'delivered', False):
+        raise SyncwheelError('--grace-days requires explicit --delivered')
+    delivered = engine.plan(fetch=args.fetch, grace_days=grace, inspect_retired=bool(getattr(args, 'delivered', False) and not args.apply))
     journal = manifest.get('repository_mode') == 'journal'
     only_delivered = journal or getattr(args, 'delivered', False)
     governed_candidates = [] if only_delivered else governed_worktree_cleanup_candidates(repo_root, manifest)
@@ -10626,7 +10647,7 @@ def command_gc(args):
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
         for category in ('candidates', 'held', 'unknown', 'pending', 'completed', 'held_pending'):
             delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
-    delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch, recover_moved=bool(getattr(args, 'delivered', False))) if args.apply else {'retired': [], 'failures': []}
+    delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch, delete_retired=bool(getattr(args, 'delivered', False))) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
         reconcile_governed_worktrees(repo_root, manifest, manifest_path,
                                     candidate_ids={c['id'] for c in governed_candidates} if named_lanes else None,
@@ -10661,6 +10682,14 @@ def command_gc(args):
             print_path_safe(f"gc: moved process scan time: {visibility['moved_scan_seconds']:.6f}s")
         if visibility.get('unreadable_processes'):
             print_path_safe(f"gc: visibility limited: {visibility['unreadable_processes']} process(es) could not be inspected")
+        for operation in delivered.get('set_aside', []) + delivered_result.get('newly_set_aside', []):
+            print_path_safe(f"  set aside {operation['operation']}: {operation['state']}; {operation.get('bytes', 0)} bytes; since {operation.get('set_aside_at')}; delete after {operation.get('delete_after')}; delete now: {operation.get('will_delete', False)}; {operation['restore_command']}")
+            if operation.get('original_reappeared'):
+                print_path_safe('    original path reappeared; restore will refuse it')
+            if operation.get('remedy'):
+                print_path_safe('    ' + operation['remedy'])
+            for cache in operation.get('ignored_inventory', []):
+                print_path_safe(f"    cache {cache['path']}: {cache['files']} files, {cache['bytes']} bytes; newer files: {', '.join(cache.get('newer_files', [])) or 'none'}")
         for category in ('candidates', 'held', 'unknown'):
             print_path_safe(f"  {category}: {len(delivered[category])}")
             for item in delivered[category]:
@@ -10672,18 +10701,10 @@ def command_gc(args):
             print_path_safe(f"gc: governed lane {lane['id']} [{lane['code']}] ({lane['path']})")
         for candidate in plan['candidates']:
             print_path_safe(f"gc: {candidate['type']} {candidate.get('branch') or candidate.get('path')}")
-        print_path_safe(f"gc: retired {len(delivered_result['retired'])} delivered worktree(s); "
+        print_path_safe(f"gc: set aside {len(delivered_result['retired'])}; deleted {len(delivered_result.get('deleted', []))} delivered worktree(s); "
               f"reaped {len(governed_result['reaped'])} governed lane(s)")
-        for item in delivered_result['retired']:
-            refs = set((item.get('reflog_recovery_refs') or {}).values())
-            if item.get('recovery_ref'):
-                refs.add(item['recovery_ref'])
-            for ref in sorted(refs):
-                print_path_safe(f'  recovery ref: {ref}')
         for failure in delivered_result.get('failures', []):
             print_path_safe(f"gc: {failure['path']}: {failure['code']}; {failure['remedy']}")
-        for item in delivered_result.get('unlocked_pending', []):
-            print_path_safe(f"gc: released own pending lock: {item['path']}")
         if not args.apply:
             print_path_safe('gc: dry-run; pass --apply to retire eligible local artifacts')
     return 1 if governed_result['failures'] or delivered_result['failures'] else 0
@@ -13048,11 +13069,15 @@ def command_worktree_list(args):
     if args.json:
         print(json.dumps({
             'registryPath': diagnostics['registry_path'],
+            'retired': retired_worktree_list(repo_root, manifest, manifest_path),
             'lanes': lanes,
             'desks': desks if not args.problems else [],
             'counts': governed_worktree_problem_counts(diagnostics['lanes']),
         }, indent=2, sort_keys=True))
         return 0
+    for operation in retired_worktree_list(repo_root, manifest, manifest_path):
+        print_path_safe(f"{operation['operation']}  state={operation['state']}  since={operation.get('set_aside_at')}  bytes={operation.get('bytes', 0)}  delete-after={operation.get('delete_after')}")
+        print_path_safe(f"    original: {operation['path']}; saved: {operation.get('delete_path') or operation['destination']}; {operation['restore_command']}")
     for desk in desks if not args.problems else ():
         print(f"{desk['stack']}  kind=replay-desk  branch={desk['branch']}")
         print(f"    path: {desk['path']}")
@@ -13857,6 +13882,7 @@ def command_status(args):
         output['validation'] = validation
         output['plan'] = build_plan(repo_root, manifest, validation)
         output['governed_worktrees'] = governed_worktree_diagnostics(repo_root, manifest, manifest_path)
+        output['retired_worktrees'] = retired_worktree_list(repo_root, manifest, manifest_path)
         if _READONLY_DIAGNOSTICS.get():
             emit_governed_worktree_warnings(
                 repo_root, manifest, args.json, manifest_path, lanes=output['governed_worktrees']['lanes'],
@@ -13883,6 +13909,8 @@ def command_status(args):
         branch = worktree.get('branch', 'DETACHED')
         print_path_safe(f"  - {worktree.get('path')} ({branch})")
     if manifest:
+        for operation in output['retired_worktrees']:
+            print_path_safe(f"set aside: {operation['operation']} ({operation['state']}); {operation['restore_command']}")
         governed = output['governed_worktrees']['lanes']
         print_path_safe('\ngoverned worktrees:')
         if not governed:
@@ -21868,7 +21896,7 @@ def governed_worktree_preflight(args):
         # explicit mode must not clean up either related or unrelated lanes.
         emit_governed_worktree_warnings(repo_root, manifest, json_mode=bool(getattr(args, 'json', False)), manifest_path=manifest_path)
         return
-    if args.func in {command_worktree_open, command_worktree_list}:
+    if args.func in {command_worktree_open, command_worktree_list, command_worktree_restore_retired}:
         # Open checks its own target and registry under the lock, and list is
         # the detailed view of the same diagnostics. Recovery of unrelated
         # lanes belongs to explicit release and gc commands.
@@ -22370,17 +22398,17 @@ def main():
     # Retire-copy owns its explicit, locally journaled writes. Standard
     # startup reconciliation, hooks, and implicit ref authorizations stay off.
     readonly_diagnostics = (
-        args.func == command_worktree_list
+        args.func in {command_worktree_list, command_worktree_restore_retired}
         or retire_copy or recover_stack
         or (args.func in {command_status, command_check} and not args.fetch)
         or (desk_release and not args.apply)
     )
     try:
-        if args.func == command_gc:
+        if args.func in {command_gc, command_worktree_restore_retired}:
             args.repo = args.repo or os.environ.get(ENV_REPO)
             selected_root, selected_path = resolve_command_manifest_selection(args)
             selected_manifest, _ = _manifest_storage.load_manifest(selected_root, selected_path)
-            isolated_gc = (not args.apply or args.delivered
+            isolated_gc = (args.func == command_worktree_restore_retired or not args.apply or args.delivered
                            or (selected_manifest and selected_manifest.get('repository_mode') == 'journal'))
             if isolated_gc:
                 SYNCWHEEL_OWNS_REF_MOVES = bool(args.apply)
@@ -22388,7 +22416,7 @@ def main():
                 diagnostic_scope = _READONLY_DIAGNOSTICS.set(not args.apply)
                 authorization_scope = _EXPLICIT_REF_AUTHORIZATION.set(bool(args.apply))
                 try:
-                    return command_gc(args)
+                    return args.func(args)
                 finally:
                     _EXPLICIT_REF_AUTHORIZATION.reset(authorization_scope)
                     _READONLY_DIAGNOSTICS.reset(diagnostic_scope)
@@ -22672,6 +22700,7 @@ def command_handlers():
         'command_use': command_use,
         'command_validate': command_validate,
         'command_worktree_list': command_worktree_list,
+        'command_worktree_restore_retired': command_worktree_restore_retired,
         'command_worktree_lock': command_worktree_lock,
         'command_worktree_open': command_worktree_open,
         'command_worktree_release': command_worktree_release,
