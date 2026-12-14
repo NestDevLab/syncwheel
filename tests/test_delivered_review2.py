@@ -421,9 +421,12 @@ class RetirementReviewTest(unittest.TestCase):
              mock.patch.object(api, 'remote_ref_tips', return_value={'refs/heads/feature': proof['head']}):
             baseline = api.coordination_gc_plan(c.repo, c.manifest, fetch=False, state_info=state)
             self.assertTrue(any(i.get('branch') == backup for i in baseline['candidates']))
-            applied = api.run_coordination_gc(c.repo, c.manifest, apply=True, fetch=False,
-                                               state_info=state, implicit=True, exclude_branches=excluded)
-        self.assertEqual(applied['applied_candidates'], [])
+            self.assertTrue(any(i.get('branch') == 'feature' for i in baseline['candidates']))
+            for implicit in (False, True):
+                with self.subTest(implicit=implicit):
+                    applied = api.run_coordination_gc(c.repo, c.manifest, apply=True, fetch=False,
+                                                       state_info=state, implicit=implicit, exclude_branches=excluded)
+                    self.assertEqual(applied['applied_candidates'], [])
         self.assertTrue(path.exists())
         self.assertEqual(c.g(c.repo, 'show-ref'), before)
         # Captured, immutable forge facts remain usable without turning a terminal into an intent.

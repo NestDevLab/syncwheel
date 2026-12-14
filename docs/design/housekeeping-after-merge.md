@@ -100,8 +100,10 @@ Initialized submodules are checked recursively: no local changes, valuable ignor
 files, stashes or operations, and every local ref and HEAD reachable from
 remote-tracking refs, including annotated tag objects. Otherwise
 `submodule_recovery_required` retains the worktree.
-The full proof is repeated under the retirement lock immediately before Git's
-forced worktree removal. Detached HEAD first receives a local recovery ref.
+The full proof is repeated under the retirement lock before removal; the final
+status and process probe follows immediately before Git removes the worktree.
+Plain removal is preferred; only Git's submodule refusal permits a forced retry
+with another full proof. Detached HEAD first receives a local recovery ref.
 
 Retirement removes only the directory and its Git registration. Local branches
 and remote refs stay; no push is performed. Delivered lanes take precedence over
