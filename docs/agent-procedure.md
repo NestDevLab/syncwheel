@@ -45,6 +45,14 @@ whole stack is proven to be in the base (for example after a squash merge);
 otherwise it names the conflicting paths, the other stack involved, or Git's own
 first error line, with the desk rebuild command.
 
+After merging, inspect `gc --delivered` and apply `gc --apply --delivered` to
+retire exactly proved delivered folders while keeping their branches. Add
+`--lane <id>` to select named lanes only. Read held/unknown remedies before retrying;
+do not replace missing PR or reflog evidence with plain ancestry. `--no-fetch`
+uses local evidence only. Journal repositories support this delivered-only `gc`
+without changing the journal or manifest. See
+[retirement safety and recovery](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+
 For an active-active version 2 or 3 manifest, run `python3 scripts/syncwheel.py
 handoff` before planning a handoff or publication. The diagnostic is read-only;
 use the coordinated `publish`, `stack push`, or `int push` commands rather than

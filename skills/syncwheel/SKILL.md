@@ -350,6 +350,18 @@ syncwheel gc --lane <lane>
 syncwheel gc --apply --lane <lane>
 ```
 
+For delivered worktrees, preview `syncwheel gc --delivered`, then use
+`syncwheel gc --apply --delivered` (optionally `--lane <id>`). This path keeps
+local branches and all remote refs, creates local recovery refs for detached
+heads, and never pushes. It works with expiry disabled, without coordination,
+and for plain stack desks. Journal `gc` is restricted to delivered retirement.
+Exact merged PR head/base, merge ancestry on the updated delivery target, and
+HEAD reflog timing are required. `--no-fetch` uses only local receipts and refs.
+Read every `held` or `unknown` code and remedy; never substitute plain ancestry.
+Submodules need recursive clean-state and published-ref proofs. Retry interrupted
+retirement with the same selection; intent/terminal receipts preserve recovery.
+See [the full safety contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+
 ## Locate the CLI
 
 Syncwheel is available as the PATH `syncwheel` command. Install it with:
@@ -716,7 +728,7 @@ syncwheel gc --apply
 ```
 
 `stack close` never deletes a remote branch. Automatic cleanup after `sync` or
-`publish`, and explicit `gc --apply`, only remove old tombstoned local artifacts
+`publish` only removes old tombstoned local artifacts
 that are clean, unlocked, non-current, and recoverable from the remote state.
 Automatic cleanup is limited to the stacks selected with `--stack` and never
 deletes `backup/*` refs; only an explicit `gc --apply` prunes old backups.

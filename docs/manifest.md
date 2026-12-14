@@ -148,7 +148,10 @@ Journal repositories use this separate contract:
 `branch`, `remote`, the explicit include/exclude lists, and maximum size are
 required. Only the interval defaults, to `30m`. Journal mode forbids
 delivery stack, integration, reconcile, sync, and publish commands; use the
-`journal` command family instead.
+`journal` command family instead. The exception is `gc`, which reports and retires
+proved delivered local worktrees only; it never runs branch, backup, tombstone
+or coordination cleanup or changes journal content. See
+[delivered retirement](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
 
 ## Create manifests with commands
 

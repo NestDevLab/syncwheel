@@ -155,3 +155,16 @@ with expiry disabled, a foreign record's old timestamp cannot release that
 hold. `retire-copy` still requires its current known owner, stopped writers,
 reviewed digest and content/recovery proofs. Explicit release and GC keep all
 their existing physical, archival and destructive-operation checks.
+
+## Delivered worktree retirement
+
+`expiry: off` disables expiry-based cleanup, not explicit delivered retirement.
+Preview `gc --delivered`; apply with `gc --apply --delivered`. Add `--lane <id>`
+to select exactly the named governed lanes. Delivered lanes retain their branch
+and take precedence over expired cleanup. Unknown/remote owner leases still
+protect the worktree until their recorded timestamp passes; a live local foreign
+owner always holds it. Worktree diagnostics suggest this command when local
+receipt evidence is sufficient, without adding network calls.
+
+See the [delivery proof, safety checks, journal boundary and crash recovery
+contract](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
