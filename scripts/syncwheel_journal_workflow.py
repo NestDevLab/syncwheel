@@ -50,7 +50,7 @@ class JournalWorkflow:
 
     def status_entries(self):
         result = self.repository.command(
-            self.repository.root, 'status', '--porcelain=v1', '-z',
+            self.repository.root, '--no-optional-locks', 'status', '--porcelain=v1', '-z',
             '--untracked-files=all', '--ignore-submodules=all', '--no-renames',
         )
         return parse_status_entries(result.stdout)
@@ -102,7 +102,29 @@ class JournalWorkflow:
         finally:
             lock_path.unlink(missing_ok=True)
 
+    def synchronize(self, manifest, apply=False):
+        """Fetch and reconcile unpublished snapshots before recording new work."""
+        plan = self.pull_plan(manifest, allow_diverged=True)
+        if plan['relation'] == 'remote-missing':
+            plan['mode'] = 'apply' if apply else 'plan'
+            return plan
+        if plan['relation'] == 'diverged':
+            recovery = self.recover(manifest, apply=apply)
+            plan.update({'mode': 'apply' if apply else 'plan',
+                         'remote_tip': recovery['remote_tip'],
+                         'changed': recovery['changed'], 'recovery': recovery})
+            return plan
+        return self.pull(manifest, apply=apply, fetch=False)
+
     def snapshot(self, manifest, apply=False, paths=None):
+        # Validate admission before synchronization can move the checkout.
+        self._snapshot(manifest, paths=paths)
+        synchronization = self.synchronize(manifest, apply=apply)
+        result = self._snapshot(manifest, apply=apply, paths=paths)
+        result['pull'] = synchronization
+        return result
+
+    def _snapshot(self, manifest, apply=False, paths=None):
         repo_root = self.repository.root
         journal = manifest['journal']
         branch = journal['branch']
@@ -242,15 +264,16 @@ class JournalWorkflow:
         repo_root = self.repository.root
         journal = manifest['journal']
         branch, remote = journal['branch'], journal['remote']
-        # Another clone may have published since the last run; catching up first
-        # keeps two writers from wedging each other on remote-ahead.
-        pull = self.pull(manifest, apply=apply)
+        # Reuse isolated recovery when remote merges diverge from local snapshots.
+        if not committed_only:
+            self._snapshot(manifest)
+        pull = self.synchronize(manifest, apply=apply)
         expected_parent = pull['remote_tip']
         empty_snapshot = {'mode': 'apply' if apply else 'plan', 'branch': branch,
                           'parent': self.repository.tip(repo_root, 'HEAD'), 'admitted': [],
                           'excluded': [], 'rejected': [], 'commit': None, 'changed': False}
         if not apply:
-            payload = empty_snapshot if committed_only else self.snapshot(manifest, apply=False)
+            payload = empty_snapshot if committed_only else self._snapshot(manifest, apply=False)
             payload.update({'remote': remote, 'expected_remote_tip': expected_parent, 'pull': pull})
             return payload
         local_head = self.repository.command(repo_root, 'rev-parse', 'HEAD').stdout.strip()
@@ -258,14 +281,13 @@ class JournalWorkflow:
             repo_root, 'merge-base', '--is-ancestor', expected_parent, local_head, check=False
         ).returncode != 0:
             raise SyncwheelError('journal local branch diverged from the expected remote parent; STOP')
-        snapshot = empty_snapshot if committed_only else self.snapshot(manifest, apply=True)
+        snapshot = empty_snapshot if committed_only else self._snapshot(manifest, apply=True)
         tip = snapshot['commit'] or local_head
         if tip != expected_parent:
             refspec = f'{tip}:refs/heads/{branch}'
-            lease = f'--force-with-lease=refs/heads/{branch}:{expected_parent or ""}'
             pushed = self.repository.authorized_push(
                 repo_root,
-                ['git', 'push', '--porcelain', lease, remote, refspec],
+                ['git', 'push', '--porcelain', remote, refspec],
                 remote,
                 [f'refs/heads/{branch}'],
                 check=False,
@@ -275,8 +297,9 @@ class JournalWorkflow:
                 if snapshot['commit']:
                     self.unroll_snapshot(branch, snapshot['commit'], snapshot['parent'])
                 raise SyncwheelError(
-                    'journal publish lease lost; local changes are back in the working tree. '
-                    'Retry journal publish --apply, which pulls first'
+                    'journal publish push rejected; remote may have advanced. '
+                    'Any new snapshot was unrolled; existing local commits are retained. '
+                    'Retry journal publish --apply, which reconciles first'
                 )
         snapshot.update({
             'remote': remote, 'expected_remote_tip': expected_parent,
@@ -340,7 +363,7 @@ class JournalWorkflow:
             entries[name.decode()] = (mode, object_id)
         return entries
 
-    def pull_plan(self, manifest, fetch=True):
+    def pull_plan(self, manifest, fetch=True, allow_diverged=False):
         repo_root = self.repository.root
         journal = manifest['journal']
         branch, remote = journal['branch'], journal['remote']
@@ -371,6 +394,9 @@ class JournalWorkflow:
             plan['relation'] = 'ahead'
             return plan
         if self.repository.command(repo_root, 'merge-base', '--is-ancestor', head, remote_tip, check=False).returncode != 0:
+            if allow_diverged:
+                plan['relation'] = 'diverged'
+                return plan
             raise SyncwheelError(
                 f'journal local branch {branch} diverged from {remote}/{branch}; '
                 'STOP without merge, reset, rebase, or force'
@@ -488,9 +514,9 @@ class JournalWorkflow:
         })
         return parked['entries']
 
-    def pull(self, manifest, apply=False, park_conflicts=False):
+    def pull(self, manifest, apply=False, park_conflicts=False, fetch=True):
         repo_root = self.repository.root
-        plan = self.pull_plan(manifest)
+        plan = self.pull_plan(manifest, fetch=fetch)
         if plan['conflicts'] and not (apply and park_conflicts):
             raise self.conflict_error(plan['conflicts'])
         if not apply or plan['relation'] != 'behind':
@@ -546,7 +572,7 @@ class JournalWorkflow:
 
     def recover_clean_paths(self, paths):
         repo_root = self.repository.root
-        status = self.repository.command(repo_root, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+        status = self.repository.command(repo_root, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all',
                      '--ignore-submodules=none', '--no-renames').stdout
         dirty = [entry[3:] for entry in status.split('\0') if entry]
         dirty.extend(path.decode() for path in self.repository.output_bytes(
@@ -559,17 +585,48 @@ class JournalWorkflow:
         if conflicts:
             raise SyncwheelError('journal recover refuses local changes on replay paths: ' + ', '.join(conflicts))
 
-    def recover_move(self, branch, before, after):
+    def recover_move(self, branch, before, after, checkout_before=None, expected_index=None):
         """Align the checkout without discarding edits, then CAS through the owned ref guard."""
         repo_root = self.repository.root
         if self.repository.current_branch(repo_root) != branch or self.repository.tip(repo_root, 'HEAD') != before:
             raise SyncwheelError('journal branch changed during recovery; STOP')
-        # Two-tree checkout refuses dirty overlaps and untracked obstructions itself.
-        self.repository.command(repo_root, 'read-tree', '-m', '-u', before, after)
-        moved = self.repository.command(repo_root, 'update-ref', f'refs/heads/{branch}', after, before, check=False)
-        if moved.returncode:
-            self.repository.command(repo_root, 'read-tree', '-m', '-u', after, before)
-            raise SyncwheelError('journal recovery ref lease lost; checkout restored: ' + moved.stderr.strip())
+        with self.index_lock() as (index_path, index_lock):
+            if expected_index is not None and index_path.read_bytes() != expected_index:
+                raise SyncwheelError('journal index changed before realignment; retry')
+            env = {'GIT_INDEX_FILE': str(index_lock)}
+            source = checkout_before or before
+            if checkout_before:
+                self.repository.command(repo_root, 'read-tree', checkout_before, env=env)
+            # Snapshot indexes can have empty stat caches. Refresh a private copy
+            # only after replay succeeds, preserving real index bytes on refusal.
+            refreshed = self.repository.command(
+                repo_root, 'update-index', '-q', '--refresh', env=env, check=False,
+            )
+            if refreshed.returncode not in (0, 1):
+                raise SyncwheelError('journal recovery index refresh failed: ' + refreshed.stderr.strip())
+            # Git may overwrite ignored paths during checkout. Check explicit
+            # file/directory overlaps under both transaction locks before moving.
+            if checkout_before:
+                self.realign_ignored_obstructions(source, after, index_env=env)
+            self.repository.command(repo_root, 'read-tree', '-m', '-u', source, after, env=env)
+            moved = self.repository.command(repo_root, 'update-ref', f'refs/heads/{branch}', after, before, check=False)
+            if moved.returncode:
+                if checkout_before:
+                    self.realign_ignored_obstructions(after, source, index_env=env)
+                self.repository.command(repo_root, 'read-tree', '-m', '-u', after, source, env=env)
+                raise SyncwheelError('journal recovery ref lease lost; checkout restored: ' + moved.stderr.strip())
+            try:
+                os.replace(index_lock, index_path)
+            except OSError as exc:
+                rolled_back = self.repository.command(
+                    repo_root, 'update-ref', f'refs/heads/{branch}', before, after, check=False,
+                )
+                if rolled_back.returncode:
+                    raise SyncwheelError('journal recovery index alignment and ref rollback failed; STOP') from exc
+                if checkout_before:
+                    self.realign_ignored_obstructions(after, source, index_env=env)
+                self.repository.command(repo_root, 'read-tree', '-m', '-u', after, source, env=env)
+                raise SyncwheelError('journal recovery index alignment failed; branch rolled back') from exc
 
     def prefix_absorbed(self, first, last, tip):
         """Whether the net change of the snapshots ``first``..``last`` is already on ``tip``.
@@ -590,6 +647,217 @@ class JournalWorkflow:
             ).split(b'\0') if path}
 
         return not changed_paths(f'{first}^', last) & changed_paths(last, tip)
+
+    def fetch_recovery_refs(self):
+        repo_root = self.repository.root
+        # Fetch all advertised remote refs, including tags and other branches: a local
+        # snapshot published on another ref must never be rewritten.
+        self.repository.command(repo_root, 'fetch', '--quiet', '--all', '--tags')
+        published_tips = []
+        for name in self.repository.command(repo_root, 'remote').stdout.splitlines():
+            advertised = self.repository.command(repo_root, 'ls-remote', '--refs', name).stdout.splitlines()
+            refs = [line.split()[1] for line in advertised]
+            if refs:
+                self.repository.command(repo_root, 'fetch', '--quiet', '--no-tags', name, *refs)
+            for line in advertised:
+                object_id = line.split()[0]
+                peeled = self.repository.command(repo_root, 'rev-parse', '--verify', object_id + '^{commit}', check=False)
+                if peeled.returncode == 0:
+                    published_tips.append((line.split()[1], peeled.stdout.strip()))
+        return published_tips
+
+    def realign_proof(self, head, tip, published_tips):
+        """Prove every snapshot postimage occurs in the remote journal history."""
+        root = self.repository.root
+        commits = self.repository.command(root, 'rev-list', '--reverse', '--topo-order',
+                                          f'{tip}..{head}').stdout.splitlines()
+        if not commits:
+            raise SyncwheelError('journal realign requires local snapshots; use journal pull')
+        published = {}
+        changes = {}
+        for commit in commits:
+            if len(self.repository.command(root, 'rev-list', '--parents', '-n', '1', commit).stdout.split()) != 2:
+                raise SyncwheelError(f'journal realign requires single-parent snapshots: {commit}')
+            paths = [path.decode() for path in self.repository.output_bytes(
+                root, 'diff-tree', '--no-commit-id', '--name-only', '--no-renames',
+                '--ignore-submodules=none', '-z', '-r', commit,
+            ).split(b'\0') if path]
+            changes[commit] = self.pull_tree_entries(commit, paths)
+            refs = [ref for ref, target in published_tips if self.repository.command(
+                root, 'merge-base', '--is-ancestor', commit, target, check=False,
+            ).returncode == 0]
+            if refs:
+                published[commit] = refs
+        if not published:
+            raise SyncwheelError('journal realign requires snapshots published on another remote ref; use journal recover')
+        base = self.repository.command(root, 'merge-base', head, tip).stdout.strip()
+        history = self.repository.command(root, 'rev-list', '--topo-order',
+                                          f'{base}..{tip}').stdout.splitlines() + [base]
+        paths = sorted({path for entries in changes.values() for path in entries})
+        equivalents = {path: {} for path in paths}
+        for revision in history:
+            for path, entry in self.pull_tree_entries(revision, paths).items():
+                equivalents[path].setdefault(entry, revision)
+        unique = []
+        verified = {}
+        for commit, entries in changes.items():
+            missing = sorted(path for path, entry in entries.items() if entry not in equivalents[path])
+            if missing:
+                unique.append(commit + ': ' + ', '.join(missing))
+            else:
+                verified[commit] = {path: equivalents[path][entry] for path, entry in entries.items()}
+        if unique:
+            raise SyncwheelError('journal realign refuses snapshots with unique content: ' + '; '.join(unique))
+        return {'commits': commits, 'published': published, 'equivalent_remote_revisions': verified}
+
+    def realign_entry(self, relative):
+        """Capture raw working bytes without following symlinks out of the tree."""
+        root = self.repository.root
+        target = root / relative
+        for parent in target.parents:
+            if parent == root:
+                break
+            if parent.is_symlink():
+                raise SyncwheelError(f'journal realign refuses symlink parent: {relative}')
+        if not os.path.lexists(target):
+            return None
+        if target.is_symlink():
+            return os.fsencode(os.readlink(target)), '120000'
+        content, _fingerprint, mode = self.repository.read_file(target, target.lstat().st_size)
+        return content, mode
+
+    def realign_ignored_obstructions(self, before, after, index_env=None):
+        root = self.repository.root
+        changed = [path for path in self.repository.output_bytes(
+            root, 'diff', '--name-only', '--no-renames', '--ignore-submodules=none',
+            '-z', before, after,
+        ).split(b'\0') if path]
+        # During checkout/rollback the private index describes the files Git
+        # just materialized; the unchanged real index still describes the old head.
+        environment = self.repository.environment(authorize=False)
+        environment.update(index_env or {})
+        listed = self.repository.binary(
+            ['git', 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
+            cwd=root, capture_output=True, env=environment,
+        )
+        if listed.returncode:
+            raise SyncwheelError('journal realign could not inspect ignored paths: '
+                                 + listed.stderr.decode(errors='replace'))
+        ignored = listed.stdout.split(b'\0')
+        conflicts = sorted({path.decode() for path in ignored if path and any(
+            path == target or path.startswith(target + b'/') or target.startswith(path + b'/')
+            for target in changed
+        )})
+        if conflicts:
+            raise SyncwheelError('journal realign refuses ignored obstruction: ' + ', '.join(conflicts))
+
+    def realign_status(self):
+        return parse_status_entries(self.repository.command(
+            self.repository.root, '--no-optional-locks', 'status', '--porcelain=v1', '-z',
+            '--untracked-files=all', '--ignore-submodules=none', '--no-renames',
+        ).stdout)
+
+    def realign(self, manifest, apply=False):
+        root = self.repository.root
+        branch, remote = manifest['journal']['branch'], manifest['journal']['remote']
+        if self.repository.current_branch(root) != branch:
+            raise SyncwheelError('journal realign requires the journal branch checked out')
+        published_tips = self.fetch_recovery_refs()
+        tip = self.remote_tip(remote, branch)
+        if tip is None:
+            raise SyncwheelError('journal realign requires an existing remote journal branch')
+        head = self.repository.tip(root, 'HEAD')
+        result = {'mode': 'apply' if apply else 'plan', 'operation': 'journal-realign',
+                  'branch': branch, 'before': head, 'after': tip, 'changed': False}
+        if head == tip:
+            return result
+        result.update(self.realign_proof(head, tip, published_tips))
+        self.realign_ignored_obstructions(head, tip)
+        if self.repository.command(root, 'ls-files', '-u').stdout:
+            raise SyncwheelError('journal realign refuses an unmerged index')
+        flags = self.repository.output_bytes(root, 'ls-files', '-v', '-z').split(b'\0')
+        if any(entry and (entry[:1].islower() or entry[:1] == b'S') for entry in flags):
+            raise SyncwheelError('journal realign refuses sparse or assume-unchanged index entries')
+        entries = self.realign_status()
+        captured = {entry['path']: self.realign_entry(entry['path']) for entry in entries}
+        result['saved_paths'] = sorted(captured)
+        if not apply:
+            return result
+        with self.lock():
+            if self.repository.tip(root, 'HEAD') != head or self.remote_tip(remote, branch) != tip:
+                raise SyncwheelError('journal realign head or remote changed; retry')
+            directory = self.repository.common_dir(root) / 'syncwheel' / 'journal-realign'
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            archive = Path(tempfile.mkdtemp(prefix='saved-', dir=directory))
+            archive.chmod(0o700)
+            with self.index_lock() as (index_path, index_lock):
+                if self.realign_status() != entries:
+                    raise SyncwheelError('journal realign working state changed before backup; retry')
+                original_index = index_path.read_bytes()
+                env = {'GIT_INDEX_FILE': str(index_lock)}
+                staged_tree = self.repository.command(root, 'write-tree', env=env).stdout.strip()
+                staged = self.repository.execute(self.repository.identity(root, [
+                    'git', 'commit-tree', staged_tree, '-p', head, '-m', 'journal: realign saved index',
+                ]), cwd=root).stdout.strip()
+                for path, entry in captured.items():
+                    if entry is None:
+                        self.repository.command(root, '--literal-pathspecs', 'update-index', '--force-remove', '--', path, env=env)
+                        continue
+                    content, mode = entry
+                    hashed = self.repository.binary(['git', 'hash-object', '-w', '--stdin'], cwd=root,
+                        input=content, capture_output=True, env=self.repository.environment())
+                    if hashed.returncode:
+                        raise SyncwheelError(hashed.stderr.decode(errors='replace'))
+                    self.repository.command(root, 'update-index', '--add', '--cacheinfo',
+                                            f'{mode},{hashed.stdout.decode().strip()},{path}', env=env)
+                tree = self.repository.command(root, 'write-tree', env=env).stdout.strip()
+                backup = self.repository.execute(self.repository.identity(root, [
+                    'git', 'commit-tree', tree, '-p', head, '-p', staged, '-m', 'journal: realign saved worktree',
+                ]), cwd=root).stdout.strip()
+                # Private binary patches preserve staged/unstaged distinctions,
+                # including untracked files represented as additions in the latter.
+                for name, old, new in (('staged.patch', head, staged), ('unstaged.patch', staged, backup)):
+                    patch = self.repository.output_bytes(root, 'diff', '--binary', '--full-index',
+                        '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', old, new, '--')
+                    with (archive / name).open('xb') as handle:
+                        os.fchmod(handle.fileno(), 0o600)
+                        handle.write(patch)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                with (archive / 'index').open('xb') as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.write(original_index)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            # Refuse edits made during capture before changing any working files.
+            if (self.realign_status() != entries
+                    or any(self.realign_entry(path) != entry for path, entry in captured.items())):
+                raise SyncwheelError('journal realign working files changed during backup; retry')
+            backup_ref = 'refs/backup/syncwheel/journal-realign/' + archive.name
+            self.repository.command(root, 'update-ref', backup_ref, backup, '0' * len(head))
+            result.update({'backup_ref': backup_ref, 'backup_commit': backup,
+                           'archive': str(archive), 'status': 'prepared',
+                           'patches': [str(archive / name) for name in ('staged.patch', 'unstaged.patch')],
+                           'uncommitted_changes': 'archived, not reapplied'})
+            self.repository.write_json(archive / 'receipt.json', result)
+            descriptor = os.open(archive, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            # The captured working tree is the source of the guarded checkout;
+            # the original index stays untouched until the branch transition succeeds.
+            try:
+                if self.remote_tip(remote, branch) != tip:
+                    raise SyncwheelError('journal realign remote changed after backup; retry')
+                self.recover_move(branch, head, tip, checkout_before=backup, expected_index=original_index)
+            except Exception as exc:
+                raise SyncwheelError(
+                    f'journal realign stopped; retained backup {backup_ref} and patches in {archive}: {exc}'
+                ) from exc
+            result.update({'changed': True, 'status': 'complete'})
+            self.repository.write_json(archive / 'receipt.json', result)
+        return result
 
     def recover(self, manifest, apply=False, rollback=None, manifest_path=None):
         repo_root = self.repository.root
@@ -612,20 +880,7 @@ class JournalWorkflow:
                     self.recover_move(branch, before, after)
             return {'mode': 'apply' if apply else 'plan', 'operation': 'rollback',
                     'before': before, 'after': after, 'changed': apply}
-        # Fetch all advertised remote refs, including tags and other branches: a local
-        # snapshot published on another ref must never be rewritten.
-        self.repository.command(repo_root, 'fetch', '--quiet', '--all', '--tags')
-        published_tips = []
-        for name in self.repository.command(repo_root, 'remote').stdout.splitlines():
-            advertised = self.repository.command(repo_root, 'ls-remote', '--refs', name).stdout.splitlines()
-            refs = [line.split()[1] for line in advertised]
-            if refs:
-                self.repository.command(repo_root, 'fetch', '--quiet', '--no-tags', name, *refs)
-            for line in advertised:
-                object_id = line.split()[0]
-                peeled = self.repository.command(repo_root, 'rev-parse', '--verify', object_id + '^{commit}', check=False)
-                if peeled.returncode == 0:
-                    published_tips.append((line.split()[1], peeled.stdout.strip()))
+        published_tips = self.fetch_recovery_refs()
         tip = self.remote_tip(remote, branch)
         if tip is None:
             raise SyncwheelError('journal recovery requires an existing remote branch')
@@ -670,10 +925,30 @@ class JournalWorkflow:
                 raise SyncwheelError(
                     f'journal recovery refuses already-published commit {where}, '
                     'and their change is not on the journal tip, so they cannot be dropped as absorbed '
-                    'and must not be rewritten'
+                    'and must not be rewritten; use journal realign to verify historical content equivalence'
                 )
             plan['absorbed'] = prefix
             commits = commits[len(prefix):]
+        # A delete followed by an add can cherry-pick cleanly even when the
+        # remote deleted the same path. Reject that sequence before replay so
+        # empty deletions cannot turn later additions into remote resurrection.
+        base = self.repository.command(repo_root, 'merge-base', head, tip).stdout.strip()
+        deleted = {path.decode() for path in self.repository.output_bytes(
+            repo_root, 'diff', '--name-only', '--no-renames', '--diff-filter=D',
+            '-z', base, tip,
+        ).split(b'\0') if path}
+        for commit in commits:
+            touched = {path.decode() for path in self.repository.output_bytes(
+                repo_root, 'diff-tree', '--no-commit-id', '--name-only',
+                '--no-renames', '-z', '-r', commit,
+            ).split(b'\0') if path}
+            candidates = sorted(deleted & touched)
+            restored = [path for path, entry in self.pull_tree_entries(commit, candidates).items()
+                        if entry is not None]
+            if restored:
+                raise SyncwheelError(f'journal recovery conflict at {commit}: '
+                                     + ', '.join(restored)
+                                     + '; remote deleted these paths; refusing resurrection')
         paths = {path.decode() for path in self.repository.output_bytes(repo_root, 'diff', '--name-only', '--no-renames', '-z', head, tip).split(b'\0') if path}
         for commit in commits:
             paths.update(path.decode() for path in self.repository.output_bytes(repo_root, 'diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-z', '-r', commit).split(b'\0') if path)
