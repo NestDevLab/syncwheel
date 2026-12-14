@@ -947,6 +947,10 @@ def build_parser(commands, version):
     journal_realign_p = journal_sub.add_parser('realign', parents=[common],
         help='back up uncommitted files and realign snapshots proven present or superseded remotely')
     journal_realign_p.add_argument('--apply', action='store_true')
+    journal_realign_p.add_argument('--accept-superseded', action='append', default=[], metavar='COMMIT',
+        help='explicitly accept one published unproven full commit SHA (repeatable)')
+    journal_realign_p.add_argument('--reason', help='non-empty reason for accepting unproven commits')
+    journal_realign_p.add_argument('--plan-digest', help='exact digest from the realign preview')
     journal_realign_p.set_defaults(func=commands['command_journal_realign'])
     journal_schedule_p = journal_sub.add_parser('schedule', parents=[common])
     journal_schedule_p.add_argument('schedule_command', choices=('install', 'status', 'remove'))
