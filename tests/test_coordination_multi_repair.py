@@ -717,7 +717,7 @@ class MultiRefRepairTest(unittest.TestCase):
 
     def test_repair_unavailable_reason_is_safe_and_chained(self):
         module = self.coordination.load_module()
-        original = module.SyncwheelError('cannot reach https://user:secret@example.invalid/repo\x1b[31m\nnetwork offline\x00\nthird line\nfourth line')
+        original = module.SyncwheelError('fatal: cannot reach https://user:secret@example.invalid/repo\x1b[31m\nnetwork offline\x00\nthird line\nfourth line')
         verification = module.CoordinationRepairVerification(
             self.coordination.tmp, 'origin', 'refs/heads/syncwheel/state/fixture', '2' * 40, {})
         verification.recorded = True
@@ -745,6 +745,16 @@ class MultiRefRepairTest(unittest.TestCase):
         self.assertNotIn('already owned', str(ownership.exception))
         self.assertNotIn('secret', str(ownership.exception))
         self.assertIs(ownership.exception.__cause__, original)
+        with mock.patch.object(verification, 'push_destination_is_separate', return_value=True):
+            for ownership_read in (False, True):
+                unavailable = verification.unavailable(cause=original, ownership=ownership_read)
+                self.assertIn('the push destination accepted the repair', str(unavailable))
+                self.assertIn('fetch remote could not be checked', str(unavailable))
+                self.assertNotIn('fetch remote does not show', str(unavailable))
+            with self.assertRaises(module.SyncwheelError) as absent_fetch:
+                verification.check_state(None)
+            self.assertIn('fetch remote does not show', str(absent_fetch.exception))
+            self.assertIn('state ref is absent', str(absent_fetch.exception))
         action = mock.Mock(side_effect=error)
         args = SimpleNamespace(func=action)
         parser = mock.Mock()
@@ -786,12 +796,72 @@ class MultiRefRepairTest(unittest.TestCase):
                                 mock.patch.object(module, 'remote_ref_tips', side_effect=observe):
                             with self.assertRaises(module.SyncwheelError) as error:
                                 module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
-                        self.assertIn('push destination accepted', str(error.exception))
-                        self.assertIn('fetch remote does not show', str(error.exception))
+                        self.assertIn('the push destination accepted the repair', str(error.exception))
+                        if unreadable:
+                            self.assertIn('fetch remote could not be checked', str(error.exception))
+                            self.assertNotIn('fetch remote does not show', str(error.exception))
+                        else:
+                            self.assertIn('fetch remote does not show', str(error.exception))
                         self.assertNotIn('was recorded', str(error.exception))
                         self.assert_recovery_message(error.exception, recorded['child'], missing=missing)
                         self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
                         self.assertEqual(self.coordination.remote_state(destination)[0], recorded['child'])
+
+    def test_repair_failed_fetch_via_alias_does_not_claim_absence(self):
+        fixture, plan = self.landed_repair_case('same-repository-alias', False)
+        module, repo = fixture['module'], fixture['repo']
+        alias = self.coordination.tmp / 'push-alias.git'
+        alias.symlink_to(fixture['origin'], target_is_directory=True)
+        self.coordination.git(repo, 'config', 'remote.origin.pushurl', str(alias))
+        push, tips = module.run_authorized_push, module.remote_ref_tips
+        recorded = {}
+
+        def transport(root, command, *args, **kwargs):
+            result = push(root, command, *args, **kwargs)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            recorded['child'] = command[-1].split(':', 1)[0]
+            return result
+
+        def observe(*args, **kwargs):
+            if 'child' in recorded:
+                raise module.SyncwheelError('fixture fetch-side read failed')
+            return tips(*args, **kwargs)
+
+        with mock.patch.object(module, 'run_authorized_push', side_effect=transport), \
+                mock.patch.object(module, 'remote_ref_tips', side_effect=observe):
+            with self.assertRaises(module.SyncwheelError) as error:
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        self.assertIn('the push destination accepted the repair', str(error.exception))
+        self.assertIn('fetch remote could not be checked', str(error.exception))
+        self.assertNotIn('fetch remote does not show', str(error.exception))
+        self.assertIn('fixture fetch-side read failed', str(error.exception))
+        self.assert_recovery_message(error.exception, recorded['child'])
+        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['child'])
+        self.assertEqual(self.coordination.remote_state(alias)[0], recorded['child'])
+
+    def test_repair_reason_prefers_errors_over_ssh_notices(self):
+        module = self.coordination.load_module()
+        ssh_output = (
+            '\nWarning: added host key\nSSH notice one\n\nSSH notice two\n'
+            'SSH notice three\nfatal:\tPermission denied for user:token@host.invalid\r\n'
+        )
+        reason = module.coordination_repair_reason(module.SyncwheelError(ssh_output))
+        self.assertIn('fatal: Permission denied', reason)
+        self.assertNotIn('notice', reason)
+        self.assertNotIn('Warning', reason)
+        self.assertNotIn('user:token@host.invalid', reason)
+        self.assertEqual(
+            module.coordination_repair_reason('first\n\nsecond\nthird\nfourth\n'),
+            'second | third | fourth',
+        )
+        self.assertEqual(
+            module.coordination_repair_reason('error: first\nerror: second\nerror: third\nfatal: last'),
+            'error: second | error: third | fatal: last',
+        )
+        self.assertEqual(
+            module.coordination_repair_safe_text('alpha\tbeta\rgamma user:token@host.invalid'),
+            'alpha beta gamma [remote address]',
+        )
 
     def repair_push_case(self, missing):
         module = self.coordination.load_module()

@@ -8329,13 +8329,17 @@ class CoordinationRepairRecoveryError(SyncwheelError):
 def coordination_repair_safe_text(value):
     """Keep remote diagnostics printable and omit complete URLs, including credentials."""
     value = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', str(value))
+    value = value.replace('\t', ' ').replace('\r', ' ')
     value = ''.join(char for char in value if char.isprintable() or char == '\n')
-    return re.sub(r'[a-zA-Z][a-zA-Z0-9+.-]*://\S+', '[remote URL]', value)
+    value = re.sub(r'[a-zA-Z][a-zA-Z0-9+.-]*://\S+', '[remote URL]', value)
+    return re.sub(r'[^\s/@:]+:[^\s/@]*@[^\s/]+', '[remote address]', value)
 
 
 def coordination_repair_reason(error):
     text = coordination_repair_safe_text(error)
-    return ' | '.join(text.splitlines()[:3])[:300] or 'verification failed'
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    errors = [line for line in lines if re.search(r'fatal:|error:|denied', line, re.I)]
+    return ' | '.join((errors or lines)[-3:])[:300] or 'verification failed'
 
 
 def coordination_repair_ownership_states(repo_root, coordination, verification):
@@ -8402,11 +8406,13 @@ class CoordinationRepairVerification:
         except SyncwheelError:
             return False
 
-    def unavailable(self, observed_tip=None, *, cause=None, ownership=False):
+    def unavailable(self, observed_tip=None, *, cause=None, ownership=False, state_absent=False):
         subject = 'ownership' if ownership else 'later state'
         if self.push_destination_is_separate():
-            message = ('coordination repair push destination accepted it; fetch remote does not show it; '
-                       f'{subject} could not be verified')
+            fetch_status = ('fetch remote does not show it' if state_absent
+                            else 'fetch remote could not be checked')
+            message = ('coordination repair: the push destination accepted the repair; '
+                       f'{fetch_status}; {subject} could not be verified')
         elif self.recorded:
             message = f'coordination repair was recorded; {subject} could not be verified'
         else:
@@ -8429,7 +8435,8 @@ class CoordinationRepairVerification:
             if ancestry.returncode not in (0, 1):
                 raise SyncwheelError('state ancestry is unavailable')
         except SyncwheelError as exc:
-            raise self.unavailable(observed_tip, cause=exc, ownership=ownership) from exc
+            raise self.unavailable(observed_tip, cause=exc, ownership=ownership,
+                                   state_absent=observed_tip is None) from exc
         if ancestry.returncode == 0:
             self.recorded = True
             self.fetch_recorded = True
@@ -8437,7 +8444,7 @@ class CoordinationRepairVerification:
                 f'coordination repair was recorded; newer work was published afterwards at {observed_tip}'
             )
         if self.push_destination_is_separate():
-            raise self.error(f'coordination repair push destination accepted it; fetch remote does not show it in current state {observed_tip}')
+            raise self.error(f'coordination repair: the push destination accepted the repair; fetch remote does not show it in current state {observed_tip}')
         message = ('coordination repair was recorded; current state'
                    if self.recorded else 'coordination repair outcome is unknown: current state')
         raise self.error(f'{message} {observed_tip} does not contain our child')
