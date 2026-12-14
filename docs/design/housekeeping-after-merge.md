@@ -73,7 +73,9 @@ fetches delivery targets into a disposable repository without changing local ref
 
 Delivery needs the exact merged PR head and base, with its merge reachable from
 the updated delivery target. Successful local merge receipts remain usable when
-the forge is unavailable. Ancestry alone is insufficient. Foreign owners/locks,
+the forge is unavailable. Ancestry alone is insufficient. A branch other than the PR head branch must
+have commits beyond its recorded lane base or known branch creation tip; an
+unknown start holds, and simply opening a branch at a delivered tip is insufficient. Foreign owners/locks,
 active coordination, process use, tracked or untracked changes reported by Git,
 Git operations in progress and initialized submodules hold phase 1.
 
@@ -110,9 +112,16 @@ reattach the recorded branch only if its tip is unchanged and it is not checked
 out elsewhere, then release the own lock. Otherwise retain detached HEAD and
 report `reattached: false`. Refuse an occupied original path. Preserve the current
 files, index, administration and shared stash; undo only this operation's own
-HEAD/reflog changes. The saved lane lease is preserved, including an expired
-lease. Restore itself runs no expiry cleanup; subsequent ordinary cleanup or
-mutating preflights can still select that lane under the existing expiry policy.
+HEAD/reflog changes. Before unlocking, record durable retention in the lifecycle
+ledger and renew the lane's normal lease for compatibility with older executors.
+The lease is not the retention mechanism: even if it expires again, restored
+lanes, desks and plain worktrees stay protected from expiry, automatic preflights
+and bulk delivered retirement, including after edits, commits or amendments.
+Only an explicitly named `worktree release <lane> --apply` or
+`gc --apply --delivered --lane <lane>` ends retention. For a desk or plain checkout,
+the displayed operation ID can be used as the named gc selector. Previews list
+these subjects as kept and print the applicable release command. Registry
+records are matched by lane generation or desk identity, never just by path.
 External changes, including expiration by Git GC, are not rewound or
 reconstructed. No recovery refs or reflog anchors are created.
 
@@ -167,9 +176,12 @@ and repairing it, or inspecting native prune's dry run, rather than pretending
 that record-only closure completed. Pending desk releases retain their original
 recovery command. Unrelated expired lanes, registries and branches stay intact.
 
-Process checks cover cwd, root, descriptors, mappings and foreign mount namespace
-aliases exposing this folder, a parent or child. Ordinary shared host-root mounts
-do not hold by themselves. Positive use or unusable proc data holds. Disappearing
+Process checks cover cwd, root, descriptors and mappings. A foreign namespace's
+direct bind of this folder or a child holds. A bind of a parent is only visibility:
+translate actual process paths through its mount table into device/path pairs
+and hold on real matches. Readable process paths that cannot be translated reliably hold cleanup;
+unknown translation is never proof of absence. Ordinary shared host-root mounts do not
+hold by themselves. Positive use or unusable proc data holds. Disappearing
 processes/descriptors are skipped; permission-denied observations are counted as
 limited visibility. Sequential proofs are not a filesystem-wide snapshot or
 proof that inaccessible processes are inactive.

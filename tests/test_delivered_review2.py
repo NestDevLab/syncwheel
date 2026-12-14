@@ -250,7 +250,7 @@ class RetirementSnapshotReviewTest(unittest.TestCase):
         self.assertFalse(file.is_relative_to(Path(first['admin'])))
         c.engine.restore_retired(first['operation'], apply=True)
         self.assertFalse(file.exists())
-        second = c.aside(grace=0)
+        second = c.aside(grace=0, selected=[first['operation']])
         result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
         self.assertEqual(result['failures'], [], result); self.assertEqual(len(result['deleted']), 1)
         self.assertFalse(snapshot_path(second).exists())
@@ -290,7 +290,7 @@ class RetirementSnapshotReviewTest(unittest.TestCase):
         self.assertTrue(snapshot_path(operation).exists())
         result = c.engine.restore_retired(operation['operation'], apply=True)
         self.assertTrue(result['already_restored']); self.assertFalse(snapshot_path(operation).exists())
-        operation = c.aside(grace=0)
+        operation = c.aside(grace=0, selected=[operation['operation']])
         def stop_deleted(stage):
             if stage == 'delivered_after_deleted': raise RuntimeError('interrupted after durable deletion')
         with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop_deleted):
@@ -306,9 +306,11 @@ class RetirementSnapshotReviewTest(unittest.TestCase):
         restored = json.loads(c.cli('worktree', 'restore-retired', operation['operation'], '--apply', '--json'))
         self.assertTrue(restored['reattached']); self.assertTrue(path.exists())
         saved = api.load_governed_worktree_registry(c.repo)[0]['lanes'][0]
-        self.assertEqual(saved, lane)
+        self.assertGreater(saved['lease_expires_at'], lane['lease_expires_at'])
+        self.assertEqual({key: value for key, value in saved.items() if key != 'lease_expires_at'},
+                         {key: value for key, value in lane.items() if key != 'lease_expires_at'})
         status = api.governed_worktree_lane_status(c.repo, c.manifest, saved)
-        self.assertEqual(status['code'], 'expired')
+        self.assertIsNone(status['code'])
         self.assertTrue(path.exists())
 
 
@@ -791,7 +793,7 @@ class DeferredFingerprintTest(unittest.TestCase):
             info = root.stat(); dev = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
             host = [(dev, '/', '/')]
             self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root), '/workspace')]), {str(root)})
-            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root.parent), '/workspace')]), {str(root)})
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root.parent), '/workspace')]), set())
             self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root / 'child'), '/workspace')]), {str(root)})
             self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/')]), set())
-            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/host')]), {str(root)})
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/host')]), set())

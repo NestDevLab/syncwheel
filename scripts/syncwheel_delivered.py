@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import shlex
 import stat
 import shutil
 import time
@@ -17,6 +18,7 @@ import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
+from syncwheel_restored import RELEASED, kept_lane, kept_subject, release_command, restored_subjects, same_subject
 from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot
 from syncwheel_retire_copy import (
     inspect_lane_users as require_no_visible_lane_users,
@@ -357,6 +359,13 @@ class DeliveredWorktrees:
             expires = parse_coordination_timestamp(lane.get('lease_expires_at'))
             if not expires or expires > datetime.datetime.now(datetime.timezone.utc):
                 return hold('delivery_branch_mismatch', 'keep the live lane on a different PR head branch until its lease expires')
+        if item.get('branch') != item['delivery'].get('headBranch'):
+            start = lane.get('base') if lane else None
+            if not start or not SHA.fullmatch(start):
+                rows = git(self.root, 'reflog', 'show', '--format=%H%x00%gs', 'refs/heads/' + (item.get('branch') or ''), check=False).stdout.splitlines()
+                start = rows[-1].split('\0', 1)[0] if rows and 'Created from' in rows[-1] else None
+            if not start or start == item['head']:
+                return hold('no_own_commits', 'keep the worktree without proven commits beyond its starting point')
         if item['generation'] != identity(lane) or item.get('desk_generation') != identity(desk):
             return hold('lane_generation_changed', 'preview the changed lane or desk generation again')
         if desk:
@@ -377,7 +386,7 @@ class DeliveredWorktrees:
             return hold('branch_changed', 'preserve the moved branch and preview again')
         return None
 
-    def plan(self, fetch=True, *, paths=None, grace_days=None, inspect_retired=False):
+    def plan(self, fetch=True, *, paths=None, grace_days=None, inspect_retired=False, selected_lanes=()):
         days = self.grace_days(grace_days)
         registry, _ = self.service.load_governed_worktree_registry()
         try:
@@ -398,14 +407,31 @@ class DeliveredWorktrees:
         desk_branches = {d['branch']: d for d in registry.get('desks', [])}
         pending = self.pending(events)
         moved_pending = [intent for intent in pending.values() if moved_retirement_present(intent)]
-        moved_paths = {i[key] for i in pending.values() for key in ('path', 'destination', 'delete_path') if i.get(key)}
-        selected = [r for r in self.subject_records(registry, records, pending)
-                    if r['path'] not in moved_paths and (paths is None or r['path'] in paths)]
+        moved_paths = {record['path'] for record in records if any(record.get('locked') == op.get('lock') for op in pending.values())}
+        selected = []; kept = []
+        restored = restored_subjects(events)
+        for record in self.subject_records(registry, records, pending):
+            path = record['path']; lane = lanes.get(path); desk = desks.get(path)
+            if paths is not None and path not in paths:
+                continue
+            matched = next((op for op in pending.values() if (
+                same_subject(op.get('saved_lane'), lane) or same_subject(op.get('saved_desk'), desk, desk=True))), None)
+            if matched or path in moved_paths:
+                continue
+            retained = next((op for op in restored if kept_subject(op, record, lane, desk)), None)
+            if retained and not ((lane and lane['id'] in selected_lanes) or retained['operation'] in selected_lanes):
+                kept.append({'path': path, 'branch': record.get('branch'), 'lane': lane.get('id') if lane else None,
+                             **hold('restored_kept', release_command(retained))})
+            else:
+                selected.append({**record, **({'restored_selection': retained['operation']} if retained else {})})
         targets = {self.target(lanes.get(r['path']) or lane_branches.get(r.get('branch')), r.get('branch')) for r in selected}
         repositories = {target: self.repository_for_remote(target[0], repository) for target in targets}
         section = {'candidates': [], 'held': [], 'unknown': [], 'protected_branches': [], 'protected_lanes': [],
                    'forge_evidence': ('read' if any(repositories.values()) else 'not read (repository identity unavailable)')
                    if fetch else 'not read (--no-fetch; local receipts and refs only)'}
+        section['kept'] = kept
+        section['protected_branches'].extend(item['branch'] for item in kept if item.get('branch'))
+        section['protected_lanes'].extend(item['lane'] for item in kept if item.get('lane'))
         section['moved_pending'] = [self.retired_view(operation, days) for operation in moved_pending]
         section['set_aside'] = []
         for intent in pending.values():
@@ -461,7 +487,8 @@ class DeliveredWorktrees:
                             'lane': lane.get('id') if lane else None, 'generation': identity(lane),
                             'desk': desk, 'desk_generation': identity(desk),
                             'folder_absent': not os.path.lexists(path),
-                            'folder_already_absent': not os.path.lexists(path)}
+                            'folder_already_absent': not os.path.lexists(path),
+                            'restored_selection': record.get('restored_selection')}
                     remote, base = self.target(lane, item['branch'])
                     repo = repositories[(remote, base)]
                     matches = [e for e in evidence if e.get('head') == item['head'] and e.get('base') == base
@@ -519,6 +546,8 @@ class DeliveredWorktrees:
         for event in events:
             payload = event.get('payload') or {}
             operation = payload.get('operation')
+            if event.get('type') == RELEASED and operation in operations:
+                operations[operation]['keep_released'] = True
             if event.get('type') in stages and operation:
                 operations[operation] = {**operations.get(operation, {}), **payload,
                                          'state': 'closed_absent' if payload.get('state') == 'closed_absent' else stages[event['type']]}
@@ -602,6 +631,12 @@ class DeliveredWorktrees:
                     registry[collection].remove(row)
         persist()
 
+    def release_restored(self, lane=None, selection=None):
+        events = self.api.load_ledger_events(self.root, self.manifest_path)
+        for operation in restored_subjects(events):
+            if same_subject(operation.get('saved_lane'), lane) or operation['operation'] == selection:
+                self.append_retirement_event(RELEASED, {'operation': operation['operation']}, operation['operation'] + ':keep-released')
+
     def set_aside(self, item, registry, persist, days):
         from syncwheel_delivered_checks import fingerprint
         operation = dict(item, state=item.get('state', 'preparing'))
@@ -620,6 +655,7 @@ class DeliveredWorktrees:
                 self.append_retirement_event(TERMINAL, terminal, terminal['operation'] + ':closed')
                 self.remove_registration(terminal, registry, persist)
                 return terminal
+            self.release_restored(lane, item.get('restored_selection'))
             fingerprint(item['path'], writable=True)
             key = uuid.uuid4().hex
             records = self.records()
@@ -704,20 +740,37 @@ class DeliveredWorktrees:
         if original.exists() and (present or operation['state'] not in {'preparing', 'restoring'}):
             raise SyncwheelError('original path exists; neither folder was touched')
         for collection, saved in (('lanes', operation.get('saved_lane')), ('desks', operation.get('saved_desk'))):
-            if saved and any(row != saved and row.get('id', row.get('path')) == saved.get('id', saved.get('path'))
+            if saved and any(not same_subject(saved, row, desk=collection == 'desks') and row.get('id', row.get('path')) == saved.get('id', saved.get('path'))
                              for row in registry.get(collection, [])):
                 raise SyncwheelError('registry id was reused; preserve the saved registration')
         info = source.lstat()
         if [info.st_dev, info.st_ino] != operation['checkout_identity']:
             raise SyncwheelError('saved checkout identity changed')
         admin = Path(operation['admin'])
-        if not (admin / 'locked').exists() and source == original and operation['state'] in {'preparing', 'restoring'}:
-            git(self.root, 'worktree', 'lock', '--reason', operation['lock'], str(original))
+        if not admin.exists():
+            raise SyncwheelError('administration is missing; recover its complete directory from backup at '
+                + str(admin) + ', then ' + shlex.join(['git', 'worktree', 'repair', str(source)])
+                + '; then syncwheel worktree restore-retired ' + operation['operation'] + ' --apply')
+        if not (admin / 'locked').exists():
+            info = admin.lstat()
+            if [info.st_dev, info.st_ino] != operation['admin_identity']:
+                raise SyncwheelError('recover the original administration at ' + str(admin)
+                                     + '; then syncwheel worktree restore-retired ' + operation['operation'] + ' --apply')
+            if str(self.service.governed_worktree_admin_dir_for_path(source)) != str(admin):
+                raise SyncwheelError('recover the original .git pointer; then git worktree repair ' + shlex.quote(str(source)))
+            git(self.root, 'worktree', 'repair', str(source))
+            git(self.root, 'worktree', 'lock', '--reason', operation['lock'], str(source))
         self.operation_lock(operation)
         usage = self.process_proof(source, fresh=True)
         if usage:
             raise SyncwheelError(usage['remedy'])
-        self.append_retirement_event(RESTORING, {'operation': operation['operation']}, operation['operation'] + ':restore-intent')
+        restored_lane = operation.get('restored_lane')
+        if operation.get('saved_lane') and not restored_lane:
+            seconds = self.api.restoration_lease_seconds() if hasattr(self.api, 'restoration_lease_seconds') else self.api.GOVERNED_WORKTREE_DEFAULT_LEASE_SECONDS
+            restored_lane = {**operation['saved_lane'], 'lease_expires_at': (self.now() + datetime.timedelta(seconds=seconds)).isoformat()}
+        delta = {'operation': operation['operation'], **({'restored_lane': restored_lane} if restored_lane else {})}
+        self.append_retirement_event(RESTORING, delta, operation['operation'] + ':restore-intent')
+        operation.update(delta)
         self.checkpoint('before_restore_move')
         if source != original:
             self.rename_retirement_folder(source, original)
@@ -741,9 +794,12 @@ class DeliveredWorktrees:
                 with tempfile.NamedTemporaryFile(dir=log.parent, delete=False) as stream:
                     stream.write(kept); stream.flush(); os.fsync(stream.fileno()); temporary = stream.name
                 os.replace(temporary, log)
-        for collection, saved in (('lanes', operation.get('saved_lane')), ('desks', operation.get('saved_desk'))):
-            if saved and saved not in registry.get(collection, []):
-                registry.setdefault(collection, []).append(saved)
+        for collection, saved in (('lanes', restored_lane), ('desks', operation.get('saved_desk'))):
+            if saved:
+                registry[collection] = [row for row in registry.get(collection, [])
+                                        if not same_subject(operation.get('saved_lane') if collection == 'lanes' else saved,
+                                                            row, desk=collection == 'desks')]
+                registry[collection].append(saved)
         persist()
         self.checkpoint('before_restore_unlock')
         git(self.root, 'worktree', 'unlock', str(original))
@@ -874,7 +930,7 @@ class DeliveredWorktrees:
         days = section.get('grace_days', self.grace_days())
         operations = self.operations(self.api.load_ledger_events(self.root, self.manifest_path))
         existing = [operation for operation in operations.values() if operation['state'] not in {'restored', 'deleted', 'closed_absent'}]
-        selected = lambda operation: not lanes or operation.get('lane') in lanes
+        selected = lambda operation: not lanes or operation.get('lane') in lanes or operation.get('restored_selection') in lanes
         with self.deferred_process_checks(), self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             persist = self.service.governed_worktree_registry_cas_persister(registry)

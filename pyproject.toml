@@ -41,6 +41,7 @@ py-modules = [
   "syncwheel_delivered_checks",
   "syncwheel_retired_inventory",
   "syncwheel_retired_snapshot",
+  "syncwheel_restored",
   "syncwheel_worktree_policy",
   "syncwheel_policy",
   "syncwheel_execution_policy",

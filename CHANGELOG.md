@@ -2,6 +2,13 @@
 
 ## 0.54.0
 
+- Retain restored lanes/desks/plain worktrees until explicitly named release,
+  independently of their renewed lease, working state or branch tip. Match lane
+  generations and desk identities rather than hiding new subjects at old paths.
+- Require contributions beyond a known branch starting point unless the branch
+  is the PR head. Translate parent mounts using actual process use and hold when
+  readable paths cannot be translated reliably.
+
 - Store stat snapshots once in private, digest-bound files instead of repeating
   them in ledger events. Keep restore independent of snapshots and clean terminal
   leftovers on retry. Recheck stats after the final rename while still restorable.
