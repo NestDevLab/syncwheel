@@ -8344,18 +8344,23 @@ def coordination_repair_with_recovery(
 def coordination_repair_push(
     repo_root, manifest, command, remote, expected_refs, new_refs, state_ref, label,
 ):
-    """Interpret one complete porcelain result per ref; never infer rejection from a tip."""
+    """Verify landed writes after failed pushes; require complete proof of rejection."""
     child_tip = new_refs[state_ref]
     try:
-        destinations = git(repo_root, 'remote', 'get-url', '--push', '--all', remote, check=False)
-        single_destination = destinations.returncode == 0 and len(destinations.stdout.splitlines()) == 1
         result = run_authorized_push(
             repo_root, command, remote, list(expected_refs), check=False, manifest=manifest,
         )
     except SyncwheelError as exc:
         # Authorization failures occur before the transport starts.
         raise coordination_repair_recovery_error(str(exc)) from exc
+    if result.returncode == 0:
+        return
 
+    try:
+        destinations = git(repo_root, 'remote', 'get-url', '--push', '--all', remote, check=False)
+        single_destination = destinations.returncode == 0 and len(destinations.stdout.splitlines()) == 1
+    except SyncwheelError:
+        single_destination = False
     rows = {ref: [] for ref in expected_refs}
     unexpected = False
     for line in (result.stdout or '').splitlines():
@@ -8368,7 +8373,7 @@ def coordination_repair_push(
         else:
             rows[ref].append((fields[0], fields[2]))
     complete = single_destination and not unexpected and all(len(entries) == 1 for entries in rows.values())
-    if complete and result.returncode != 0 and all(entries[0][0] == '!' for entries in rows.values()):
+    if complete and all(entries[0][0] == '!' for entries in rows.values()):
         lease_rejected = any(
             entries[0][1] == '[rejected] (stale info)' for entries in rows.values()
         )
@@ -8386,9 +8391,11 @@ def coordination_repair_push(
         raise coordination_repair_recovery_error(
             f'coordination repair {label} CAS was rejected without mutation'
         )
-    if complete and result.returncode == 0 and all(
-        entries[0][0] in (' ', '*', '+', '=') for entries in rows.values()
-    ):
+    try:
+        observed = remote_ref_tips(repo_root, remote, list(new_refs))
+    except SyncwheelError:
+        observed = {}
+    if all(observed.get(ref) == tip for ref, tip in new_refs.items()):
         return
     raise coordination_repair_recovery_error(
         f'coordination repair outcome is unknown after {label} CAS push', child_tip,

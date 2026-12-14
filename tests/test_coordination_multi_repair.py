@@ -417,6 +417,66 @@ class MultiRefRepairTest(unittest.TestCase):
         self.assertNotIn('unknown', str(error.exception))
         self.assert_rejection_message(error.exception, recorded['child'])
 
+    def landed_repair_case(self, name, missing):
+        fixture = self.fixture(name, drift_count=0 if missing else 2)
+        if missing:
+            self.coordination.git(fixture['repo'], 'push', '--no-verify', 'origin', ':' + fixture['refs'][0])
+            plan = self.plan(fixture, fixture['refs'][:1], backend='missing-ref-create-cas')
+        else:
+            plan = self.plan(fixture)
+        return fixture, plan
+
+    def test_repair_landed_push_with_lost_reply_is_repaired(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                fixture, plan = self.landed_repair_case('landed-lost-reply-' + str(missing), missing)
+                module, repo = fixture['module'], fixture['repo']
+                push = module.run_authorized_push
+                recorded = {}
+                def lose_reply(root, command, *args, **kwargs):
+                    result = push(root, command, *args, **kwargs)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    recorded['child'] = command[-1].split(':', 1)[0]
+                    return subprocess.CompletedProcess(command, 1, '', 'fixture connection reset')
+                with mock.patch.object(module, 'run_authorized_push', side_effect=lose_reply):
+                    result = module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                self.assertEqual(result['status'], 'repaired')
+                self.assertEqual(result['state_tip'], recorded['child'])
+                self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['child'])
+                if missing:
+                    self.assertEqual(module.remote_ref_tips(repo, 'origin', fixture['refs'][:1]),
+                                     {fixture['refs'][0]: plan['expectedRecordedTip']})
+
+    def test_repair_successful_push_to_two_urls_is_repaired(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                fixture, plan = self.landed_repair_case('two-push-urls-' + str(missing), missing)
+                module, repo = fixture['module'], fixture['repo']
+                second = self.coordination.tmp / ('second-push-url-' + str(missing) + '.git')
+                self.coordination.git(self.coordination.tmp, 'clone', '--bare', str(fixture['origin']), str(second))
+                for destination in (fixture['origin'], second):
+                    self.coordination.git(repo, 'config', '--add', 'remote.origin.pushurl', str(destination))
+                result = module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                self.assertEqual(result['status'], 'repaired')
+                for destination in (fixture['origin'], second):
+                    self.assertEqual(self.coordination.remote_state(destination)[0], result['state_tip'])
+                    if missing:
+                        self.assertEqual(self.coordination.git(destination, 'rev-parse', fixture['refs'][0]).stdout.strip(),
+                                         plan['expectedRecordedTip'])
+
+    def test_repair_exit_zero_does_not_interpret_porcelain(self):
+        for missing in (False, True):
+            for output in ('', 'fixture unusual output', '!\tfixture:unexpected\t[rejected] (stale info)\n'):
+                with self.subTest(missing=missing, output=output):
+                    module, backend, kwargs, expected, new = self.repair_push_case(missing)
+                    result = subprocess.CompletedProcess([], 0, output, '')
+                    module.git.return_value = subprocess.CompletedProcess([], 0, 'fixture-url-a\nfixture-url-b\n', '')
+                    with mock.patch.object(module, 'run_authorized_push', return_value=result), \
+                            mock.patch.object(module, 'remote_ref_tips') as observe:
+                        backend.apply(**kwargs)
+                    observe.assert_not_called()
+                    module.git.assert_not_called()
+
     def repair_push_case(self, missing):
         module = self.coordination.load_module()
         state_ref = 'refs/heads/syncwheel/state/fixture'
@@ -468,7 +528,7 @@ class MultiRefRepairTest(unittest.TestCase):
                     self.assertNotIn('another writer won', str(error.exception))
                     self.assert_rejection_message(error.exception, kwargs['new_state_tip'])
 
-    def test_repair_mixed_or_repeated_push_url_results_are_uncertain(self):
+    def test_repair_failed_mixed_or_repeated_results_without_new_tips_are_uncertain(self):
         for missing in (False, True):
             for shape in ('repeated-rejections', 'mixed', 'repeated-success', 'incomplete', 'partial-atomic',
                           'missing-destination-rejection', 'missing-destination-success'):
@@ -492,14 +552,30 @@ class MultiRefRepairTest(unittest.TestCase):
                         output = success + ''.join(rows[1:])
                     else:
                         output = ''.join(rows[1:])
-                    result = subprocess.CompletedProcess([], 0 if shape in ('repeated-success', 'missing-destination-success') else 1, output, '')
-                    observed = {**expected, kwargs['state_ref']: kwargs['new_state_tip']}
+                    result = subprocess.CompletedProcess([], 1, output, '')
+                    observed = {**expected, kwargs['state_ref']: '3' * 40}
                     with mock.patch.object(module, 'run_authorized_push', return_value=result), \
                             mock.patch.object(module, 'remote_ref_tips', return_value=observed):
                         with self.assertRaisesRegex(module.SyncwheelError, 'outcome is unknown') as error:
                             backend.apply(**kwargs)
                     self.assertIn('child state tip: ' + kwargs['new_state_tip'], str(error.exception))
                     self.assertNotIn('another writer won', str(error.exception))
+                    self.assertNotIn('nothing was recorded', str(error.exception))
+
+    def test_repair_failed_push_requires_every_new_tip_or_stays_uncertain(self):
+        for missing in (False, True):
+            module, backend, kwargs, expected, new = self.repair_push_case(missing)
+            for mismatched in (*new, 'unavailable'):
+                with self.subTest(missing=missing, mismatched=mismatched):
+                    result = subprocess.CompletedProcess([], 1, '', 'fixture connection reset')
+                    observed = {**new, mismatched: expected.get(mismatched)}
+                    with mock.patch.object(module, 'run_authorized_push', return_value=result), \
+                            mock.patch.object(module, 'remote_ref_tips', return_value=observed) as observe:
+                        if mismatched == 'unavailable':
+                            observe.side_effect = module.SyncwheelError('fixture observation unavailable')
+                        with self.assertRaisesRegex(module.SyncwheelError, 'outcome is unknown') as error:
+                            backend.apply(**kwargs)
+                    self.assertIn('child state tip: ' + kwargs['new_state_tip'], str(error.exception))
                     self.assertNotIn('nothing was recorded', str(error.exception))
 
     def test_missing_ref_repair_state_lease_preserves_rival_between_check_and_push(self):

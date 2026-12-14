@@ -320,7 +320,9 @@ For state-only repair, if a push landed or may have landed, the error names its
 child state tip: run `syncwheel handoff`, then plan again. Only one porcelain
 rejection per pushed ref proves that nothing was recorded; seeing the old tip
 alone does not. A proven lease rejection with a rival tip reports another writer
-winning. Mixed or repeated ref results remain uncertain.
+winning. Successful pushes continue to post-verification. After a failed push
+without proof of rejection, matching new tips for every written ref also allow
+post-verification; mismatched or unavailable observations remain uncertain.
 
 A fast-forwarded managed ref and a remotely deleted managed ref cannot currently
 be repaired while both are pending: batch FF refuses missing refs, and scalar

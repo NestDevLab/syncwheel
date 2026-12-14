@@ -327,7 +327,9 @@ Uncertain state-only pushes and failed verification identify the child state
 tip: run `syncwheel handoff`, then plan again. A single porcelain rejection for
 every pushed ref proves nothing was recorded; observing the old tip does not.
 Only an exact stale-lease rejection with a rival tip reports another writer
-winning. Repeated or mixed ref results are uncertain. For missing-ref restore
+winning. Exit code 0 always continues to post-verification. Failed pushes without
+proof of rejection also continue if every written ref has its new tip; mismatched
+or unavailable observations remain uncertain. For missing-ref restore
 after a lost reply, run `syncwheel handoff`, then re-apply the same reviewed plan
 to recover the publication from its operation token.
 
