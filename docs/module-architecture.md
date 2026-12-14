@@ -18,6 +18,7 @@ remain in that facade, where `__file__` still identifies the entry script.
 | `syncwheel_publication` | Atomic publication, source leases, snapshots and reconciliation | Composed state, intent and replay services; Git/storage/projection/ledger ports |
 | `syncwheel_actor_recovery` | Opted-in delivery holds, exact-candidate repeat review and verified PR outcome reconciliation | Independent authority ref; shared Git CAS state; existing forge observation owner |
 | `syncwheel_delivered` | Exact PR delivery proof and branch-preserving local retirement | Governed registry CAS, local ledger, Git observations and bounded forge adapter |
+| `syncwheel_retired_snapshot` | Private stat snapshots outside lifecycle events | Standard library; operation identity and administration path |
 | `syncwheel_journal` | File admission, status decoding, safe content observation | Shared errors; explicit status and reader inputs |
 | `syncwheel_journal_workflow` | Snapshot, publish, pull and recovery sequencing | Journal policy; explicit repository I/O port |
 | `syncwheel_ledger` | Event reduction into lifecycle state | Standard library |

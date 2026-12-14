@@ -83,9 +83,17 @@ moving, verify writable directories and record an intent. Keep the own lock
 throughout an atomic no-replace rename and `git worktree repair`, under the same
 declared root in a private random directory (mode 0700). The location must already
 be ignored by the primary checkout; otherwise refuse. Repeat the cheap checks,
-detach HEAD at the same commit, record stat fingerprints and time, then close the
-exact lane/desk registry record with CAS. Nothing is deleted in this run, even
+detach HEAD at the same commit, record a private stat snapshot and time, then
+close the exact lane/desk registry record with CAS. Nothing is deleted in this run, even
 with `--grace-days 0`. No copies or administration reconstruction are used.
+
+Fingerprints are written once, atomically with file/directory fsync and mode 0600,
+under the common Git directory's `syncwheel/retired-worktrees/<id>.json`. Ledger
+events record only the SHA-256, file count and bytes. Later events contain the ID
+and changed fields, merging with the original intent for recovery. Missing,
+unreadable or digest-mismatched snapshots hold deletion but never prevent restore.
+After restored/deleted receipts the snapshot is removed; retrying the same restore
+or a subsequent apply cleans any terminal leftover after an interruption.
 
 The meaningful lock reason starts with `syncwheel-retired:` and includes the
 restore command. Native prune, including `--expire now`, skips locked worktrees.
@@ -102,8 +110,11 @@ reattach the recorded branch only if its tip is unchanged and it is not checked
 out elsewhere, then release the own lock. Otherwise retain detached HEAD and
 report `reattached: false`. Refuse an occupied original path. Preserve the current
 files, index, administration and shared stash; undo only this operation's own
-HEAD/reflog changes. External changes, including expiration by Git GC, are not
-rewound or reconstructed. No recovery refs or reflog anchors are created.
+HEAD/reflog changes. The saved lane lease is preserved, including an expired
+lease. Restore itself runs no expiry cleanup; subsequent ordinary cleanup or
+mutating preflights can still select that lane under the existing expiry policy.
+External changes, including expiration by Git GC, are not rewound or
+reconstructed. No recovery refs or reflog anchors are created.
 
 ### Delete only in a later explicit run
 
@@ -127,14 +138,22 @@ locks do not block every worktree.
 Recognised caches include Python bytecode/tool caches and installed packages,
 including nested node_modules, shipped fixtures, yarn state, modern mypy SQLite
 caches, Vite and Prisma client output. Group nested caches under their top root.
-Private-looking names (including credentials, secrets, npmrc/envrc and key
-backups) hold even inside packages. Files newer than installer metadata are
-listed, but age alone does not hold: fresh-install qualification has not yet
-established a zero-false-positive rule. Symlinks are not traversed.
+Credential/secret/key-like names inside a real installed package are accepted
+only when the entry is no newer than installer metadata. Newer or unqualified
+entries hold and are named. `.env*`, npmrc/envrc, private `id_*` keys, databases and
+dumps always hold, even when old. Outside packages the existing private-name rules
+remain. Other newer package files are listed; age alone does not hold them.
+Symlinks are not traversed.
 
-Record deletion started before renaming to `proven-deleting`. Delete without a
-timeout, then remove the matching administration directory. Interrupted deletion
-only moves forward on the next explicit delivered apply; it can never restore
+Before the final rename to `proven-deleting`, record a pre-deletion checking
+state. Repeat the cheap stat comparison after the rename, ignoring only the root
+ctime change caused by that rename. Changes hold before any deletion; both a held
+and interrupted checking state can restore from the new path. An interrupted
+checking run requires restore before planning another retirement. Only after this
+pass record deletion started. Delete without a timeout, then remove the matching
+administration directory. A writer after this final observation can still race
+rmtree: no atomic filesystem snapshot or exclusion of arbitrary writers is claimed.
+Interrupted deletion only moves forward on the next explicit delivered apply; it can never restore
 partial content. This path executes no Git inside the partially deleted folder,
 including when its `.git` pointer has already disappeared. Missing administration
 before deletion holds and preserves the folder. No forced Git removal is used.

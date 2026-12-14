@@ -2,6 +2,12 @@
 
 ## 0.54.0
 
+- Store stat snapshots once in private, digest-bound files instead of repeating
+  them in ledger events. Keep restore independent of snapshots and clean terminal
+  leftovers on retry. Recheck stats after the final rename while still restorable.
+- Qualify shipped credential/key-like package content against installer metadata;
+  retain newer/unqualified files and always retain strict private names.
+
 - Set exactly delivered worktrees aside intact under an owned lock, retaining
   branches and remote refs; close matching lane/desk records. Add preview-first
   `worktree restore-retired` and list operation IDs, dates, bytes and restore steps.

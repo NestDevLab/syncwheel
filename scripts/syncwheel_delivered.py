@@ -770,7 +770,8 @@ class DeliveredWorktrees:
             if apply:
                 remove_snapshot(operation)
             return {**self.retired_view(operation, self.grace_days()), 'applied': apply, 'already_restored': True}
-        if os.path.lexists(operation['path']) and (os.path.lexists(operation.get('delete_path') or operation['destination']) or operation['state'] not in {'preparing', 'restoring'}):
+        aliases_present = any(os.path.lexists(operation[key]) for key in ('destination', 'delete_path') if operation.get(key))
+        if os.path.lexists(operation['path']) and (aliases_present or operation['state'] not in {'preparing', 'restoring'}):
             raise SyncwheelError('original path exists; neither folder was touched')
         if not apply:
             return {**self.retired_view(operation, self.grace_days()), 'applied': False}

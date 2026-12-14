@@ -396,7 +396,7 @@ Only a later explicit delivered apply can delete, after the grace period (7 days
 by default; positive `worktree policy` preference `retirement_grace_days`).
 `--grace-days 0` shortens the wait but bypasses no check and never deletes a folder
 first set aside in the same run. Strict content checks run only in phase 2;
-changed or private-looking content holds with restore instructions. Plain gc
+changed or unqualified private-looking content holds with restore instructions. Plain gc
 and automatic preflights never delete set-aside folders. There is no timer.
 Read [the full contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
 
