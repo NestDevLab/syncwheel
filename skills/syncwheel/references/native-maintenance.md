@@ -15,9 +15,9 @@ See the [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/mai
 
 Install the exact merged revision using the package manager or artifact installer
 declared for the target. For agent resources, use the configured distribution
-workspace that already owns the runtime paths. If Agentwheel is that manager,
-use its existing workspace; this skill does not require or install Agentwheel.
-Use native Git for revision capture in this maintenance route, without invoking
+workspace that already owns the runtime paths. Follow that manager's declared
+installation procedure. Use native Git for revision capture in this maintenance
+route, without invoking
 the installed Syncwheel CLI, provider or hooks. Retain reason, journal, CAS and
 commit verification through the selected workflow's documented controls. If it
 cannot preserve a required control, report that gap before installation.
