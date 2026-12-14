@@ -2840,6 +2840,7 @@ def refresh_cached_self_update_status(force=False, settings=None):
         cached
         and cached.get('install_root') == current_install_root
         and cached.get('install_kind') == current_install['kind']
+        and cached.get('current_version') == current_install_version(current_install)
     )
     stale = (
         force
