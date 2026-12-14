@@ -1,5 +1,7 @@
 """Set-aside-only CLI contract and crash recovery in disposable fixtures."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -44,7 +46,7 @@ class RetirementSplitTest(unittest.TestCase):
         before = api.load_ledger_events(c.repo, c.manifest_path)
         registry = api.load_governed_worktree_registry(c.repo)[0]
         with mock.patch.object(Path, 'open', side_effect=AssertionError('listing must not open files')):
-            view = c.engine.retired_view(operation)
+            view = c.engine.sized_retired_view(operation)
         self.assertEqual(view['bytes'], expected)
         self.assertEqual(view['path'], str(path))
         self.assertEqual(view['branch'], 'feature')
@@ -52,8 +54,36 @@ class RetirementSplitTest(unittest.TestCase):
         listed = json.loads(c.cli('worktree', 'list', '--json'))['retired'][0]
         self.assertEqual(listed['bytes'], expected)
         self.assertIn('restore-retired', listed['restore_command'])
+        self.assertEqual(c.engine.restore_retired(operation['operation'])['bytes'], expected)
         self.assertEqual(api.load_ledger_events(c.repo, c.manifest_path), before)
         self.assertEqual(api.load_governed_worktree_registry(c.repo)[0], registry)
+
+    def test_status_and_gc_do_not_enumerate_set_aside_folders_or_report_size(self):
+        c = self.c; path = c.worktree(); c.merge(path)
+        operation = c.aside()
+        destination = Path(operation['destination'])
+        real_iterdir, real_scandir = Path.iterdir, os.scandir
+        def iterdir(path):
+            if path.is_relative_to(destination):
+                self.fail('status/gc must not enumerate the set-aside folder')
+            return real_iterdir(path)
+        def scandir(path='.'):
+            if path is not None and not isinstance(path, int) and Path(os.fsdecode(path)).is_relative_to(destination):
+                self.fail('status/gc must not scan the set-aside folder')
+            return real_scandir(path)
+        args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False, json=True)
+        output = io.StringIO()
+        with mock.patch.object(Path, 'iterdir', iterdir), mock.patch.object(os, 'scandir', side_effect=scandir):
+            with contextlib.redirect_stdout(output):
+                api.command_status(args)
+            status = json.loads(output.getvalue())
+            self.assertEqual(len(status['retired_worktrees']), 1)
+            self.assertNotIn('bytes', status['retired_worktrees'][0])
+            self.assertNotIn('bytes', c.engine.retired_view(dict(operation, bytes=123)))
+            for flags in (('delivered',), ('apply', 'delivered')):
+                rows = c.command_gc(*flags)['delivered_worktrees']['set_aside']
+                self.assertEqual(len(rows), 1)
+                self.assertNotIn('bytes', rows[0])
 
     def test_cleanup_cli_routes_cannot_delete_a_set_aside_folder(self):
         c = self.c; path = c.worktree(); c.merge(path); c.lane(path)

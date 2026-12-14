@@ -88,9 +88,10 @@ may close only its record; keep its branch. Missing administration while a folde
 remains holds explicitly and names repair; nothing is reconstructed.
 
 `worktree list` and `status` list operation ID, original path, branch, set-aside
-time, size and restore command. Size is calculated while listing, using only
-`lstat` and directory enumeration; symlinks are not followed or files read.
-Unreadable sizes are unknown. Listing never changes the ledger or registry.
+time and restore command. Only `worktree list` and restore previews calculate
+size, using `lstat` and directory enumeration; symlinks are not followed or files
+read. Unreadable sizes are unknown. Status, delivered gc and internal views omit
+size and never walk saved folders. Listing never changes the ledger or registry.
 
 `worktree restore-retired <id>` previews; add `--apply` to rename back and repair.
 Refuse an occupied original path. Preserve files, index, administration and stash;

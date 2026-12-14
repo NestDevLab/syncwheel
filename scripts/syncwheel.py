@@ -7371,9 +7371,10 @@ def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, wo
                               'gc verifies the full delivery and local safety proof before retirement')}
 
 
-def retired_worktree_list(repo_root, manifest, manifest_path):
+def retired_worktree_list(repo_root, manifest, manifest_path, *, include_size=False):
     engine = _delivered_worktrees(repo_root, manifest, manifest_path)
-    return [engine.retired_view(operation) for operation in
+    view = engine.sized_retired_view if include_size else engine.retired_view
+    return [view(operation) for operation in
             engine.pending(load_ledger_events(repo_root, manifest_path)).values()]
 
 
@@ -13240,14 +13241,14 @@ def command_worktree_list(args):
     if args.json:
         print(json.dumps({
             'registryPath': diagnostics['registry_path'],
-            'retired': retired_worktree_list(repo_root, manifest, manifest_path),
+            'retired': retired_worktree_list(repo_root, manifest, manifest_path, include_size=True),
             'lanes': lanes,
             'desks': desks if not args.problems else [],
             'counts': governed_worktree_problem_counts(diagnostics['lanes']),
         }, indent=2, sort_keys=True))
         return 0
-    for operation in retired_worktree_list(repo_root, manifest, manifest_path):
-        print_path_safe(f"{operation['operation']}  state={operation['state']}  since={operation.get('set_aside_at')}  bytes={operation.get('bytes', 0)}")
+    for operation in retired_worktree_list(repo_root, manifest, manifest_path, include_size=True):
+        print_path_safe(f"{operation['operation']}  state={operation['state']}  since={operation.get('set_aside_at')}  bytes={operation['bytes']}")
         print_path_safe(f"    original: {operation['path']}; saved: {operation['destination']}; {operation['restore_command']}")
     for desk in desks if not args.problems else ():
         print(f"{desk['stack']}  kind=replay-desk  branch={desk['branch']}")

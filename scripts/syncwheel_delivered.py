@@ -513,7 +513,12 @@ class DeliveredWorktrees:
         return 'syncwheel worktree restore-retired ' + operation['operation']
 
     def retired_view(self, operation):
-        view = {key: value for key, value in operation.items() if key not in {'saved_lane', 'saved_desk'}}
+        view = {key: value for key, value in operation.items() if key not in {'saved_lane', 'saved_desk', 'bytes'}}
+        return {**view, 'restore_command': self.restore_command(operation),
+                'original_reappeared': os.path.lexists(operation['path']) and operation['state'] != 'preparing'}
+
+    def sized_retired_view(self, operation):
+        view = self.retired_view(operation)
         source = Path(operation.get('destination') or operation['path'])
         if operation['state'] in {'preparing', 'restoring', 'restored'} and not os.path.lexists(source):
             source = Path(operation['path'])
@@ -529,8 +534,7 @@ class DeliveredWorktrees:
                     size += info.st_size
         except OSError:
             size = None
-        return {**view, 'bytes': size, 'restore_command': self.restore_command(operation),
-                'original_reappeared': os.path.lexists(operation['path']) and operation['state'] != 'preparing'}
+        return {**view, 'bytes': size}
 
     def operation_failure(self, operation, detail, code='retirement_held'):
         return {'path': operation['path'], 'operation': operation['operation'], **hold(code,
@@ -758,12 +762,13 @@ class DeliveredWorktrees:
         if operation['state'] == 'closed_absent':
             raise SyncwheelError('this folder was already absent; its record is closed')
         if operation['state'] == 'restored':
-            return {**self.retired_view(operation), 'applied': apply, 'already_restored': True}
+            view = self.retired_view(operation) if apply else self.sized_retired_view(operation)
+            return {**view, 'applied': apply, 'already_restored': True}
         aliases_present = os.path.lexists(operation['destination'])
         if os.path.lexists(operation['path']) and (aliases_present or operation['state'] not in {'preparing', 'restoring'}):
             raise SyncwheelError('original path exists; neither folder was touched')
         if not apply:
-            return {**self.retired_view(operation), 'applied': False}
+            return {**self.sized_retired_view(operation), 'applied': False}
         with self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             result = self.restore_operation(operation, registry, self.service.governed_worktree_registry_cas_persister(registry))
