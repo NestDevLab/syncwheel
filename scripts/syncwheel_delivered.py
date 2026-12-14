@@ -165,7 +165,10 @@ def observed_targets(root, targets, fetch):
 
 class DeliveredWorktrees:
     def __init__(self, api, root, manifest, manifest_path):
-        self.api, self.root, self.manifest, self.manifest_path = api, Path(root), manifest, manifest_path
+        self.api = api
+        self.root = Path(root)
+        self.manifest = manifest
+        self.manifest_path = manifest_path
         self.service = api._governed_worktrees(root)
 
     def records(self):
@@ -175,13 +178,12 @@ class DeliveredWorktrees:
         events = self.api.load_ledger_events(self.root, self.manifest_path)
         evidence = receipt_evidence(events)
         repository = (self.api.github_pr_merge_local_profile(self.root).get('github_pr_merge') or {}).get('repository')
-        if not repository:
-            remote, _ = self.target(None)
-            url = git(self.root, 'remote', 'get-url', remote, check=False).stdout.strip()
-            match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?', url)
-            if match:
-                repository = match[1]
         return events, evidence, repository
+
+    def repository_for_remote(self, remote, fallback):
+        url = git(self.root, 'remote', 'get-url', remote, check=False).stdout.strip()
+        match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?', url)
+        return match[1] if match else fallback
 
     def target(self, lane, branch=None):
         if self.manifest.get('repository_mode') == 'journal':
@@ -226,6 +228,10 @@ class DeliveredWorktrees:
             return hold('coordination_lease', 'wait for the active coordination lease to finish')
         stack = lane.get('target') if lane else next((s.get('id') for s in self.manifest.get('stacks', [])
                                                     if s.get('branch') == record.get('branch')), None)
+        if not stack and lane is None:
+            registry, _ = self.service.load_governed_worktree_registry()
+            stack = next((d['stack'] for d in registry.get('desks', [])
+                          if Path(d['path']).resolve() == path), None)
         if stack and stack in (coordination.get('locks') or {}):
             return hold('stack_locked', 'release the stack worktree lock before retirement')
         try:
@@ -240,7 +246,7 @@ class DeliveredWorktrees:
         except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
             return hold('unavailable', f'restore readable Git and worktree state before retirement: {exc}')
 
-    def plan(self, fetch=True):
+    def plan(self, fetch=True, *, paths=None):
         registry, _ = self.service.load_governed_worktree_registry()
         events, evidence, repository = self.evidence_context(fetch)
         records = self.records()
@@ -248,26 +254,35 @@ class DeliveredWorktrees:
         by_branch = {l['branch']: l for l in registry['lanes']}
         pending = self.pending(events)
         pending = {p: v for p, v in pending.items() if not v.get('completed') or any(l['id'] == v.get('lane') for l in registry['lanes'])}
-        selected = [(r, lanes.get(str(Path(r['path']).resolve())) or by_branch.get(r.get('branch'))) for r in records]
+        selected = [(r, lanes.get(str(Path(r['path']).resolve())) or by_branch.get(r.get('branch')))
+                    for r in records if paths is None or str(Path(r['path']).resolve()) in paths]
+        targets = {self.target(l, r.get('branch')) for r, l in selected}
+        repositories = {target: self.repository_for_remote(target[0], repository) for target in targets}
         section = {'candidates': [], 'held': [], 'unknown': [],
                    'protected_branches': [], 'protected_lanes': [],
-                   'forge_evidence': ('read' if repository else 'not read (repository identity unavailable)')
+                   'forge_evidence': ('read' if any(repositories.values()) else 'not read (repository identity unavailable)')
                    if fetch else 'not read (--no-fetch; local receipts and refs only)'}
-        if fetch and repository:
-            shas = sorted({r.get('HEAD') for r, _ in selected if SHA.fullmatch(r.get('HEAD', ''))})
-            for offset in range(0, len(shas), 8):
-                try:
-                    response = self.api.github_adapter_request(self.root, {
-                        'operation': 'delivered_heads', 'repository': repository, 'heads': shas[offset:offset + 8],
-                    })
-                    if responsstr(e.get('repository') or '').casefold() == repository.casefold():
+        if fetch:
+            grouped = {}
+            for record, lane in selected:
+                repo = repositories[self.target(lane, record.get('branch'))]
+                if repo and SHA.fullmatch(record.get('HEAD', '')):
+                    grouped.setdefault(repo, set()).add(record['HEAD'])
+            for repo, heads in sorted(grouped.items()):
+                shas = sorted(heads)
+                for offset in range(0, len(shas), 8):
+                    try:
+                        response = self.api.github_adapter_request(self.root, {
+                            'operation': 'delivered_heads', 'repository': repo, 'heads': shas[offset:offset + 8],
+                        })
+                        if not isinstance(response, dict) or str(response.get('repository') or '').casefold() != repo.casefold():
+                            raise SyncwheelError('forge repository identity mismatch')
                         deliveries = response.get('deliveries')
                         if not isinstance(deliveries, list) or any(not isinstance(e, dict) for e in deliveries):
                             raise SyncwheelError('invalid forge delivery evidence')
                         evidence.extend(deliveries)
-                except SyncwheelError:
-                    section['forge_evidence'] = 'unknown (forge observation failed)'
-        targets = {self.target(l, r.get('branch')) for r, l in selected}
+                    except SyncwheelError:
+                        section['forge_evidence'] = 'unknown (forge observation failed)'
         with observed_targets(self.root, targets, fetch) as observations:
             for record, lane in selected:
                 item = {'path': record['path'], 'head': record.get('HEAD'), 'branch': record.get('branch'),
@@ -283,6 +298,7 @@ class DeliveredWorktrees:
                     section['held'].append({**item, **failure})
                     continue
                 remote, base = self.target(lane, record.get('branch'))
+                repository = repositories[(remote, base)]
                 matches = [e for e in evidence if e.get('head') == item['head'] and e.get('base') == base
                            and (not repository or str(e.get('repository') or '').casefold() == repository.casefold())]
                 proof = None
@@ -332,10 +348,10 @@ class DeliveredWorktrees:
     def checkpoint(self, stage):
         self.api.governed_worktree_cleanup_checkpoint('delivered_' + stage)
 
-    def append(self, kind, payload, key):
+    def append_retirement_event(self, kind, payload, key):
         return self.api.append_ledger_event(self.root, kind, payload, self.manifest_path, idempotency_key=key)
 
-    def apply(self, section, lanes=None, fetch=True):
+    def retire_delivered_worktrees(self, section, lanes=None, fetch=True):
         results, failures = [], []
         paths = {str(Path(c['path']).resolve()) for c in section['candidates'] if not lanes or c['lane'] in lanes}
         paths.update(p['path'] for p in section.get('pending', []) if not lanes or p.get('lane') in lanes)
@@ -353,7 +369,7 @@ class DeliveredWorktrees:
                 records = self.records()
                 record = next((r for r in records if str(Path(r['path']).resolve()) == path), None)
                 if record:
-                    current = next((c for c in self.plan(fetch)['candidates'] if str(Path(c['path']).resolve()) == path), None)
+                    current = next((c for c in self.plan(fetch, paths={path})['candidates'] if str(Path(c['path']).resolve()) == path), None)
                     original = next((c for c in section['candidates'] if str(Path(c['path']).resolve()) == path), None)
                     if not current or (original and (current['head'], current['generation']) != (original['head'], original['generation'])):
                         failures.append({'path': path, **hold('proof_changed', 'inspect the new retirement preview before retrying')})
@@ -361,14 +377,18 @@ class DeliveredWorktrees:
                     if intent and (intent['head'], intent['branch']) != (current['head'], current['branch']):
                         failures.append({'path': path, **hold('proof_changed', 'restore the recorded head and branch before resuming')})
                         continue
+                    admin = self.service.governed_worktree_admin_dir_for_path(path)
+                    if admin is None or (intent and str(admin) != intent['admin']):
+                        failures.append({'path': path, **hold('registration_mismatch', 'restore the recorded worktree administration before resuming')})
+                        continue
                     if not intent:
                         key = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
                         intent = {**current, 'path': path, 'operation': key, 'lock': 'syncwheel-delivered:' + key,
                                   'reason': 'delivered', 'branch_kept': True,
-                                  'admin': str(self.service.governed_worktree_admin_dir_for_path(path))}
+                                  'admin': str(admin)}
                         if not current['branch']:
                             intent['recovery_ref'] = 'refs/syncwheel/recovery/delivered/' + key
-                        self.append(INTENT, intent, key + ':intent')
+                        self.append_retirement_event(INTENT, intent, key + ':intent')
                         self.checkpoint('after_intent')
                     lock = git(self.root, 'worktree', 'lock', '--reason', intent['lock'], path, check=False)
                     refreshed = next((r for r in self.records() if str(Path(r['path']).resolve()) == path), {})
@@ -382,7 +402,7 @@ class DeliveredWorktrees:
                     self.checkpoint('before_remove')
                     failure = self.local_probe(record, lane, intent['lock'])
                     if not failure:
-                        final = next((c for c in self.plan(fetch)['candidates'] if str(Path(c['path']).resolve()) == path), None)
+                        final = next((c for c in self.plan(fetch, paths={path})['candidates'] if str(Path(c['path']).resolve()) == path), None)
                         if not final or final['head'] != intent['head'] or final['generation'] != intent['generation']:
                             failure = hold('proof_changed', 'delivery proof changed immediately before removal')
                     if failure:
@@ -400,9 +420,9 @@ class DeliveredWorktrees:
                 terminal = {**intent, 'pr_number': intent['delivery']['number'],
                             'merge_commit': intent['delivery']['mergeCommit']}
                 if lane:
-                    self.append('governed_worktree_reaped', terminal, intent['operation'] + ':lane-terminal')
+                    self.append_retirement_event('governed_worktree_reaped', terminal, intent['operation'] + ':lane-terminal')
                     self.checkpoint('after_lane_terminal')
-                self.append(TERMINAL, terminal, intent['operation'] + ':terminal')
+                self.append_retirement_event(TERMINAL, terminal, intent['operation'] + ':terminal')
                 self.checkpoint('after_terminal')
                 if lane:
                     registry['lanes'].remove(lane)

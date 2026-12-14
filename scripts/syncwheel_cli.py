@@ -1387,8 +1387,8 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_stack_land'],
         commands['command_stack_merge_pr'],
         commands['command_worktree_release'],
+        commands['command_gc'],
     ), mutates='apply', manifest_mutates='apply')
-    register((commands['command_gc'],), mutates='apply')
     register((commands['command_worktree_retire_copy'],), mutates='apply')
     register((
         commands['command_coordination_claims_backfill'],

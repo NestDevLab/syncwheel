@@ -127,12 +127,12 @@ class DeliveredTest(unittest.TestCase):
                 refs = self.g(self.repo, 'show-ref')
                 plan = self.engine.plan(False)
                 self.candidate(path, plan)
-                outcome = self.engine.apply(plan, fetch=False)
+                outcome = self.engine.retire_delivered_worktrees(plan, fetch=False)
                 self.assertEqual(outcome['failures'], [])
                 self.assertFalse(path.exists())
                 self.assertEqual(self.g(self.repo, 'show-ref'), refs)
                 before = self.snapshot()
-                self.assertEqual(self.engine.apply(self.engine.plan(False), fetch=False)['retired'], [])
+                self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
                 # Acquiring the existing registry lock must not rewrite persistent state.
                 self.assertEqual(self.snapshot(), before)
 
@@ -150,7 +150,7 @@ class DeliveredTest(unittest.TestCase):
         lane = self.lane(path)
         self.manifest['syncwheel_worktree_root'] = 'var/new-root'
         with mock.patch.object(api, 'effective_worktree_policy', return_value={'expiry': 'off'}):
-            result = self.engine.apply(self.engine.plan(False), fetch=False)
+            result = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertEqual(result['failures'], [])
         self.assertFalse(path.exists())
         self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
@@ -162,7 +162,7 @@ class DeliveredTest(unittest.TestCase):
     def test_detached_head_gets_local_recovery_ref(self):
         path = self.worktree(detached=True)
         proof = self.merge(path)
-        result = self.engine.apply(self.engine.plan(False), fetch=False)
+        result = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertFalse(path.exists())
         ref = result['retired'][0]['recovery_ref']
         self.assertEqual(self.g(self.repo, 'rev-parse', ref), proof['head'])
@@ -249,6 +249,24 @@ class DeliveredTest(unittest.TestCase):
         self.assertFalse(self.engine.plan(False)['candidates'])
         self.assertTrue(fresh.exists())
 
+    def test_fresh_lane_at_fast_forwarded_base_is_held_even_when_head_matches_a_merged_pr(self):
+        path = self.worktree()
+        head = self.g(path, 'rev-parse', 'HEAD')
+        self.g(self.repo, 'merge', '--ff-only', head)
+        self.g(self.repo, 'push', '-q', 'origin', 'main')
+        plan = {'operationId': head, 'baseBranch': 'main', 'repository': 'example/project'}
+        api.append_ledger_event(self.repo, 'github_pr_merge_prepared', {'plan': plan}, self.manifest_path)
+        api.append_ledger_event(self.repo, 'github_pr_merge_receipt', {
+            'operationId': head, 'status': 'succeeded', 'pullRequest': {'number': 8},
+            'headSha': head, 'mergeCommit': head,
+            'mergedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}, self.manifest_path)
+        fresh = self.repo / 'var/syncwheel/fresh-base'
+        self.g(self.repo, 'worktree', 'add', '-qb', 'fresh-base', str(fresh), 'origin/main',
+               env={'GIT_COMMITTER_DATE': '2090-01-01T00:00:00Z'})
+        self.lane(fresh)
+        self.assert_hold(fresh, 'head_after_merge')
+        self.candidate(path)
+
     def test_head_moved_after_merge_or_missing_reflog_holds(self):
         path = self.worktree()
         self.merge(path)
@@ -289,12 +307,42 @@ class DeliveredTest(unittest.TestCase):
                         raise RuntimeError('simulated process death')
                 with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=crash):
                     with self.assertRaisesRegex(RuntimeError, 'simulated'):
-                        self.engine.apply(self.engine.plan(False), fetch=False)
-                outcome = self.engine.apply(self.engine.plan(False), fetch=False)
+                        self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
+                outcome = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
                 self.assertEqual(outcome['failures'], [])
                 self.assertFalse(path.exists())
                 self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
-                self.assertEqual(self.engine.apply(self.engine.plan(False), fetch=False)['retired'], [])
+                self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
+
+    def test_sigkill_resume_at_each_checkpoint_converges(self):
+        code = """
+import json, os, signal, sys
+from pathlib import Path
+import syncwheel as api
+from syncwheel_delivered import DeliveredWorktrees
+root, stage = Path(sys.argv[1]), sys.argv[2]
+def crash(name):
+    if name == 'delivered_' + stage:
+        os.kill(os.getpid(), signal.SIGKILL)
+api.governed_worktree_cleanup_checkpoint = crash
+path = root / '.syncwheel/manifest.json'
+engine = DeliveredWorktrees(api, root, json.loads(path.read_text()), path)
+engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
+"""
+        for stage in ('after_intent', 'after_lock', 'after_recovery_anchor', 'before_remove',
+                      'after_remove', 'after_lane_terminal', 'after_terminal', 'after_registry'):
+            with self.subTest(stage=stage):
+                path = self.worktree('killed-' + stage)
+                self.merge(path)
+                self.lane(path)
+                result = subprocess.run([sys.executable, '-c', code, str(self.repo), stage],
+                                        cwd=self.tmp, capture_output=True, text=True,
+                                        env={**os.environ, 'PYTHONPATH': str(Path(api.__file__).parent)}, timeout=60)
+                self.assertEqual(result.returncode, -9, result.stderr)
+                resumed = json.loads(self.cli('gc', '--apply', '--delivered', '--no-fetch', '--json'))
+                self.assertEqual(resumed['delivered_worktrees']['failures'], [])
+                self.assertFalse(path.exists())
+                self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
 
     def test_final_probe_protects_new_bytes(self):
         path = self.worktree()
@@ -303,7 +351,7 @@ class DeliveredTest(unittest.TestCase):
             if stage == 'delivered_before_remove':
                 (path / 'private.secret').write_text('keep')
         with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=write):
-            result = self.engine.apply(self.engine.plan(False), fetch=False)
+            result = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertEqual(result['failures'][0]['code'], 'ignored_content')
         self.assertEqual((path / 'private.secret').read_text(), 'keep')
 
@@ -315,7 +363,7 @@ class DeliveredTest(unittest.TestCase):
         registry, _ = api.load_governed_worktree_registry(self.repo)
         registry['lanes'][0]['owner'] = 'changed'
         api.save_governed_worktree_registry(self.repo, registry)
-        outcome = self.engine.apply(plan, fetch=False)
+        outcome = self.engine.retire_delivered_worktrees(plan, fetch=False)
         self.assertTrue(outcome['failures'])
         self.assertTrue(path.exists())
 
@@ -408,7 +456,7 @@ class DeliveredTest(unittest.TestCase):
         self.merge(path)
         self.manifest.update(version=2, coordination={'mode': 'active-active'})
         with mock.patch.object(api, 'read_remote_coordination_state', side_effect=AssertionError('unneeded state read')):
-            result = self.engine.apply(self.engine.plan(False), fetch=False)
+            result = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertEqual(len(result['retired']), 1)
         self.assertFalse(path.exists())
 
@@ -418,6 +466,41 @@ class DeliveredTest(unittest.TestCase):
         self.g(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
         self.assertFalse(self.engine.plan(False)['candidates'])
         self.assertTrue(path.exists())
+
+    def test_forge_identity_comes_from_the_delivery_remote(self):
+        path = self.worktree()
+        proof = self.merge(path)
+        self.g(self.repo, 'remote', 'set-url', 'origin', 'https://github.com/destination/project.git')
+        self.assertEqual(self.engine.repository_for_remote('origin', 'wrong/project'), 'destination/project')
+        self.assertFalse(self.engine.plan(False)['candidates'])
+        proof['repository'] = 'destination/project'
+        @contextlib.contextmanager
+        def targets(*args):
+            yield {('origin', 'main'): (self.repo, 'refs/remotes/origin/main')}
+        with mock.patch.object(delivered, 'observed_targets', targets), \
+             mock.patch.object(api, 'github_adapter_request', return_value={
+                 'repository': 'destination/project', 'deliveries': [proof]}) as adapter:
+            self.candidate(path, self.engine.plan(True))
+        for call in adapter.call_args_list:
+            self.assertEqual(call.args[1]['repository'], 'destination/project')
+            self.assertLessEqual(len(call.args[1]['heads']), 8)
+
+    def test_apply_revalidates_only_the_selected_path(self):
+        path = self.worktree()
+        self.merge(path)
+        other = self.worktree('untouched')
+        before = self.snapshot()
+        plan = self.engine.plan(False)
+        calls = []
+        original = self.engine.local_probe
+        def observe(record, *args):
+            calls.append(record['path'])
+            return original(record, *args)
+        with mock.patch.object(self.engine, 'local_probe', side_effect=observe):
+            self.engine.retire_delivered_worktrees(plan, fetch=False)
+        self.assertNotIn(str(other), calls)
+        self.assertTrue(other.exists())
+        self.assertEqual((other / 'feature').read_bytes(), before[str((other / 'feature').relative_to(self.repo))])
 
     def test_registration_mismatch_old_root_is_held(self):
         path = self.worktree()
@@ -433,14 +516,14 @@ class DeliveredTest(unittest.TestCase):
                 raise RuntimeError('death')
         with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=crash):
             with self.assertRaises(RuntimeError):
-                self.engine.apply(self.engine.plan(False), fetch=False)
+                self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         pending = self.engine.plan(False)['pending'][0]
         self.g(self.repo, 'update-ref', pending['recovery_ref'], self.base)
         with self.assertRaisesRegex(api.SyncwheelError, 'recovery_ref_moved'):
-            self.engine.apply(self.engine.plan(False), fetch=False)
+            self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertTrue(path.exists())
         self.g(self.repo, 'update-ref', pending['recovery_ref'], pending['head'])
-        self.assertEqual(self.engine.apply(self.engine.plan(False), fetch=False)['failures'], [])
+        self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['failures'], [])
         self.assertFalse(path.exists())
 
     def submodule(self, path):
@@ -462,7 +545,7 @@ class DeliveredTest(unittest.TestCase):
         self.submodule(path)
         self.merge(path)
         self.candidate(path)
-        outcome = self.engine.apply(self.engine.plan(False), fetch=False)
+        outcome = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertEqual(outcome['failures'], [])
         self.assertFalse(path.exists())
 

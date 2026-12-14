@@ -7286,13 +7286,48 @@ def governed_worktree_lane_status(repo_root, manifest, lane, now=None, manifest_
     )
 
 
+class _DeliveredApi:
+    def _governed_worktrees(self, root):
+        return _governed_worktrees(root)
+
+    def get_worktrees(self, root):
+        return get_worktrees(root)
+
+    def load_ledger_events(self, root, path):
+        return load_ledger_events(root, path)
+
+    def github_pr_merge_local_profile(self, root):
+        return github_pr_merge_local_profile(root)
+
+    def github_adapter_request(self, root, request):
+        return github_adapter_request(root, request)
+
+    def governed_worktree_owner(self):
+        return governed_worktree_owner()
+
+    def coordination_profile(self, root):
+        return coordination_profile(root)
+
+    def local_lease_is_active(self, coordination):
+        return local_lease_is_active(coordination)
+
+    def governed_worktree_cleanup_checkpoint(self, stage):
+        return governed_worktree_cleanup_checkpoint(stage)
+
+    def append_ledger_event(self, *args, **kwargs):
+        return append_ledger_event(*args, **kwargs)
+
+
+def _delivered_worktrees(repo_root, manifest, manifest_path):
+    from syncwheel_delivered import DeliveredWorktrees
+    return DeliveredWorktrees(_DeliveredApi(), repo_root, manifest, manifest_path)
+
+
 def governed_worktree_diagnostics(repo_root, manifest, manifest_path=None):
     diagnostics = _governed_worktrees(repo_root).governed_worktree_diagnostics(manifest, manifest_path)
     if any(event.get('type') == 'github_pr_merge_receipt'
            for event in load_ledger_events(repo_root, manifest_path)):
-        from types import SimpleNamespace
-        from syncwheel_delivered import DeliveredWorktrees
-        delivered = DeliveredWorktrees(SimpleNamespace(**globals()), repo_root, manifest, manifest_path).plan(False)
+        delivered = _delivered_worktrees(repo_root, manifest, manifest_path).plan(False)
         candidates = {c['lane'] for c in delivered['candidates']}
         for lane in diagnostics['lanes']:
             if lane.get('id') and lane['id'] in candidates:
@@ -10342,8 +10377,7 @@ def command_gc(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
     from syncwheel_delivered import DeliveredWorktrees
-    from types import SimpleNamespace
-    engine = DeliveredWorktrees(SimpleNamespace(**globals()), repo_root, manifest, manifest_path)
+    engine: DeliveredWorktrees = _delivered_worktrees(repo_root, manifest, manifest_path)
     if args.apply:
         _manifest_storage.load_repaired_ledger_events(repo_root, manifest_path)
     delivered = engine.plan(fetch=args.fetch)
@@ -10368,7 +10402,7 @@ def command_gc(args):
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
         for category in ('candidates', 'held', 'unknown', 'pending'):
             delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
-    delivered_result = engine.apply(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
+    delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
         reconcile_governed_worktrees(repo_root, manifest, manifest_path,
                                     candidate_ids={c['id'] for c in governed_candidates})
