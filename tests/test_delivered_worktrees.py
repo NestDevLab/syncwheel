@@ -620,6 +620,18 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
         self.assertEqual(self.snapshot(), before)
 
+    def test_missing_lane_plain_gc_uses_delivered_path_instead_of_expired_branch_deletion(self):
+        path, lane, proof = self.missing_lane()
+        refs = self.g(self.repo, 'show-ref')
+        result = self.command_gc('apply')
+        self.assertEqual(result['governed_worktree_reaped'], [])
+        self.assertEqual(result['governed_worktree_candidates'], [])
+        self.assertEqual(result['delivered_worktrees']['retired'][0]['reason'], 'delivered')
+        self.assertTrue(result['delivered_worktrees']['retired'][0]['folder_already_absent'])
+        self.assertEqual(self.g(self.repo, 'rev-parse', lane['branch']), proof['head'])
+        self.assertEqual(self.g(self.repo, 'show-ref'), refs)
+        self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
+
     def test_missing_lane_created_after_merge_live_owner_and_parent_unavailable_hold(self):
         path, lane, proof = self.missing_lane()
         registry, _ = api.load_governed_worktree_registry(self.repo)
@@ -704,6 +716,56 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
                         self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
                 self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['failures'], [])
                 self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
+
+    def test_missing_lane_apply_matrix_preserves_refs_and_only_closes_its_record(self):
+        original = json.loads(json.dumps(self.manifest))
+        for mode in ('delivery', 'active-active', 'journal'):
+            for expiry in ('enforced', 'off'):
+                for target in ('declared', 'closed', 'none'):
+                    with self.subTest(mode=mode, expiry=expiry, target=target):
+                        name = '-'.join(('missing', mode, expiry, target))
+                        path, lane, proof = self.missing_lane(name)
+                        self.manifest.clear()
+                        self.manifest.update(json.loads(json.dumps(original)))
+                        if mode == 'active-active':
+                            self.manifest.update(version=2, coordination=api.active_coordination_config(
+                                self.manifest_path, 'origin'))
+                        elif mode == 'journal':
+                            self.manifest.update(repository_mode='journal', journal={'branch': 'main', 'remote': 'origin'})
+                        if target == 'declared':
+                            self.manifest['stacks'] = [{'id': 'selected', 'branch': lane['branch'],
+                                                       'target_branch': 'main', 'target_remote': 'origin'}]
+                        registry, _ = api.load_governed_worktree_registry(self.repo)
+                        if target == 'none':
+                            registry['lanes'][0].pop('target', None)
+                        else:
+                            registry['lanes'][0]['target'] = 'selected' if target == 'declared' else target
+                        api.save_governed_worktree_registry(self.repo, registry)
+                        (self.repo / '.syncwheel/profile.local.json').write_text(json.dumps({
+                            'worktree_policy': {'expiry': expiry}}))
+                        before_refs = self.g(self.repo, 'show-ref')
+                        before_remote = self.g(self.remote, 'show-ref')
+                        before_manifest = self.manifest_path.read_bytes()
+                        before_preview = self.snapshot()
+                        plan = self.engine.plan(False)
+                        self.assertEqual(self.snapshot(), before_preview)
+                        self.assertTrue(self.candidate(path, plan)['folder_absent'])
+                        with mock.patch.object(self.engine, 'remove_folder', side_effect=AssertionError('folder action')):
+                            result = self.engine.retire_delivered_worktrees(plan, fetch=False)
+                        self.assertEqual(result['failures'], [])
+                        self.assertEqual(len(result['retired']), 1)
+                        terminal = result['retired'][0]
+                        self.assertEqual(terminal['reason'], 'delivered')
+                        self.assertTrue(terminal['folder_already_absent'])
+                        self.assertTrue(terminal['branch_kept'])
+                        self.assertEqual(terminal['head'], proof['head'])
+                        self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
+                        self.assertEqual(self.g(self.repo, 'show-ref'), before_refs)
+                        self.assertEqual(self.g(self.remote, 'show-ref'), before_remote)
+                        self.assertEqual(self.manifest_path.read_bytes(), before_manifest)
+                        before_retry = self.snapshot()
+                        self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
+                        self.assertEqual(self.snapshot(), before_retry)
 
     def test_registered_desks_present_and_absent_keep_branches_and_foreign_desk(self):
         foreign = self.worktree('foreign-desk')
