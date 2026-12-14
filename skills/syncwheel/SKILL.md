@@ -236,16 +236,21 @@ sides contradict each other.
 For snapshots already published elsewhere and superseded remotely, preview
 `journal realign`. Exact historical blob/mode matches need no acceptance flags.
 An `acceptance-required` preview exits 2 and lists every unproven SHA and path,
-`{remote, ref}` publication evidence and `saved_paths` to archive without reapplying.
+`{remote, ref}` publication evidence and `saved_paths` to archive without reapplying
+when nonempty; a clean preview reports no uncommitted changes.
 Both previews check obstructions and index flags. If nothing is published, use
-`journal recover`; remotes sharing this Git common directory do not count.
+`journal recover`. Local detection excludes addresses sharing this Git common
+directory. After backup, a remote advertising the exact new backup ref and
+object ID is excluded regardless of address. A server hiding that ref can conceal
+an opaque self alias from this observation.
 Apply only after reviewing that list: repeat `--accept-superseded <full-40-hex-SHA>`
 for exactly those commits, with a non-empty `--reason` and the preview's
 `--plan-digest`. In a mixed set, keep local-only work unless judged superseded;
 only then publish it elsewhere before accepting it. Digest inputs exclude the
 publishing ref list, but every accepted commit must remain published. Stale
 content plans and acceptance flags for fully proven snapshots are refused.
-The proven path retains its original fetch/recheck sequence.
+The proven path keeps its original fetch sequence and queries just the new
+backup ref on remotes providing publication evidence.
 Accepted realignment rechecks remote publication and verifies the backup contains
 every accepted commit. Realignment archives dirty/untracked files privately and
 never pushes.

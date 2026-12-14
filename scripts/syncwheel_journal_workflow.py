@@ -16,7 +16,7 @@ import shutil
 import sys
 import tempfile
 from typing import Protocol
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote
 
 from syncwheel_errors import SyncwheelError
 from syncwheel_journal import admit_paths, parse_status_entries
@@ -652,24 +652,73 @@ class JournalWorkflow:
         return not changed_paths(f'{first}^', last) & changed_paths(last, tip)
 
     def realign_self_remote(self, remote):
-        """A local transport to this common Git directory is not publication."""
+        """Best-effort local transport detection; the backup probe also checks aliases."""
         root = self.repository.root
         url = self.repository.command(root, 'remote', 'get-url', remote).stdout.strip()
-        parsed = urlparse(url)
-        if parsed.scheme == 'file' and parsed.netloc in ('', 'localhost'):
-            path = Path(unquote(parsed.path))
-        elif parsed.scheme or re.match(r'^[^/]+:', url):
+        if url.startswith('file://'):
+            # Git treats # and ? as path bytes here, not URL fragment/query delimiters.
+            local = url[len('file://'):]
+            if local.startswith('localhost/'):
+                local = local[len('localhost'):]
+            elif not local.startswith('/'):
+                return False
+            path = Path(unquote(local))
+        elif re.match(r'^[^/]+:', url):
             return False
         else:
             path = Path(url)
         if not path.is_absolute():
             path = root / path
-        if not path.is_dir():
-            return False
-        observed = self.repository.command(path, 'rev-parse', '--path-format=absolute',
-                                           '--git-common-dir', check=False)
-        return (observed.returncode == 0
-                and Path(observed.stdout.strip()).resolve() == self.repository.common_dir(root).resolve())
+        # Match Git's repository suffix search, including gitfiles and bare stores.
+        suffixed = Path(str(path) + '.git')
+        for candidate in (path / '.git', path, suffixed / '.git', suffixed):
+            if not candidate.exists():
+                continue
+            resolved = self.repository.command(root, 'rev-parse', '--resolve-git-dir',
+                                               str(candidate), check=False)
+            if resolved.returncode:
+                continue
+            observed = self.repository.command(root, '--git-dir', resolved.stdout.strip(),
+                                               'rev-parse', '--path-format=absolute',
+                                               '--git-common-dir', check=False)
+            return (observed.returncode == 0
+                    and Path(observed.stdout.strip()).resolve() == self.repository.common_dir(root).resolve())
+        return False
+
+    def realign_publishing_refs(self, commit, published_tips):
+        refs = [{'remote': remote, 'ref': ref} for remote, ref, target in published_tips
+                if self.repository.command(self.repository.root, 'merge-base', '--is-ancestor',
+                                           commit, target, check=False).returncode == 0]
+        return sorted(refs, key=lambda item: (item['remote'], item['ref']))
+
+    def realign_backup_publication(self, result, published_tips, backup_ref, backup):
+        """Remove transports advertising the fresh local backup, regardless of address.
+
+        This is an observation, not an authentication mechanism: a server hiding
+        that ref can prevent recognition of an otherwise opaque self transport.
+        """
+        evidence = {commit: self.realign_publishing_refs(commit, published_tips)
+                    for commit in result['commits']}
+        providers = sorted({entry['remote'] for refs in evidence.values() for entry in refs})
+        self_remotes = set()
+        for remote in providers:
+            advertised = self.repository.command(self.repository.root, 'ls-remote', '--refs',
+                                                 remote, backup_ref).stdout.splitlines()
+            if any(line.split() == [backup, backup_ref] for line in advertised):
+                self_remotes.add(remote)
+        if not self_remotes:
+            return published_tips
+        remaining = {commit: [entry for entry in refs if entry['remote'] not in self_remotes]
+                     for commit, refs in evidence.items()}
+        required = result.get('accepted_commits', [])
+        if (any(not remaining[commit] for commit in required)
+                or (not required and not any(remaining.values()))):
+            raise SyncwheelError('journal realign remote is this same repository: '
+                                 + ', '.join(sorted(self_remotes))
+                                 + '; required snapshots have no remaining external publication')
+        result['published'] = {commit: [entry['ref'] for entry in refs]
+                               for commit, refs in remaining.items() if refs}
+        return [entry for entry in published_tips if entry[0] not in self_remotes]
 
     def fetch_recovery_refs(self, for_realign=False):
         repo_root = self.repository.root
@@ -710,9 +759,7 @@ class JournalWorkflow:
                 '--ignore-submodules=none', '-z', '-r', commit,
             ).split(b'\0') if path]
             changes[commit] = self.pull_tree_entries(commit, paths)
-            refs = [{'remote': remote, 'ref': ref} for remote, ref, target in published_tips if self.repository.command(
-                root, 'merge-base', '--is-ancestor', commit, target, check=False,
-            ).returncode == 0]
+            refs = self.realign_publishing_refs(commit, published_tips)
             if refs:
                 publishing_refs[commit] = sorted(refs, key=lambda item: (item['remote'], item['ref']))
                 published[commit] = [item['ref'] for item in refs]
@@ -818,13 +865,15 @@ class JournalWorkflow:
         result.update({'accepted_commits': sorted(accepted), 'reason': reason.strip()})
         result.pop('remedy', None)
 
-    def recheck_realign(self, branch, remote, head, tip, result):
+    def recheck_realign(self, branch, remote, head, tip, result, backup_ref=None, backup=None):
         # Observe advertised refs anew, rather than trusting stale tracking refs.
         published_tips = self.fetch_recovery_refs(for_realign=True)
         if (self.repository.current_branch(self.repository.root) != branch
                 or self.repository.tip(self.repository.root, 'HEAD') != head
                 or self.remote_tip(remote, branch) != tip):
             raise SyncwheelError('journal realign stale plan: head or remote changed; preview again')
+        if backup_ref is not None:
+            published_tips = self.realign_backup_publication(result, published_tips, backup_ref, backup)
         proof = self.realign_proof(head, tip, published_tips)
         if self.realign_digest(branch, remote, head, tip, proof) != result['planDigest']:
             raise SyncwheelError('journal realign stale plan: unproven entries changed; preview again')
@@ -909,7 +958,8 @@ class JournalWorkflow:
         entries = self.realign_status()
         captured = {entry['path']: self.realign_entry(entry['path']) for entry in entries}
         result['saved_paths'] = sorted(captured)
-        result['uncommitted_changes'] = 'will be archived, not reapplied'
+        result['uncommitted_changes'] = ('will be archived, not reapplied' if captured
+                                         else 'no uncommitted changes')
         if not apply:
             return result
         with self.lock():
@@ -969,7 +1019,8 @@ class JournalWorkflow:
             result.update({'backup_ref': backup_ref, 'backup_commit': backup,
                            'archive': str(archive), 'status': 'prepared',
                            'patches': [str(archive / name) for name in ('staged.patch', 'unstaged.patch')],
-                           'uncommitted_changes': 'archived, not reapplied',
+                           'uncommitted_changes': ('archived, not reapplied' if captured
+                                                   else 'no uncommitted changes'),
                            'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
                            'read_original_head': 'git show ' + shlex.quote(backup_ref + '^1'),
                            'read_accepted_content': self.realign_read_commands(result['unproven']),
@@ -988,9 +1039,11 @@ class JournalWorkflow:
             # the original index stays untouched until the branch transition succeeds.
             try:
                 if result.get('accepted_commits'):
-                    self.recheck_realign(branch, remote, head, tip, result)
-                elif self.remote_tip(remote, branch) != tip:
-                    raise SyncwheelError('journal realign remote changed after backup; retry')
+                    self.recheck_realign(branch, remote, head, tip, result, backup_ref, backup)
+                else:
+                    if self.remote_tip(remote, branch) != tip:
+                        raise SyncwheelError('journal realign remote changed after backup; retry')
+                    self.realign_backup_publication(result, published_tips, backup_ref, backup)
                 if (self.repository.tip(root, backup_ref) != backup
                         or self.repository.tip(root, backup_ref + '^1') != head):
                     raise SyncwheelError('journal realign backup does not resolve to the original head; STOP')

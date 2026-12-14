@@ -1727,8 +1727,13 @@ syncwheel journal realign --apply
 The preview fetches remote refs and checks every single-parent local snapshot
 missing from the remote journal. At least one must be published on another remote
 ref; when none are published, realign refuses with the `journal recover` route.
-A remote resolving to the same Git common directory is not publication. Each
-changed path's resulting blob and mode (including absence) must match
+Local path detection excludes addresses resolving to the same Git common
+directory, including gitfiles, repository suffixes and `file://` paths. After
+creating the backup, realign also excludes any remote advertising its exact new
+ref and object ID, regardless of address. A server hiding that ref can prevent
+recognition of an opaque self alias; this observation cannot authenticate remote
+identity when refs are hidden. Each changed path's resulting blob and mode
+(including absence) must match
 an entry in the remote journal's ancestry since the common base, including that
 base. A historical match proves supersession when newer remote work changed it.
 This is exact content equivalence, not a heuristic that any later edit supersedes
@@ -1737,7 +1742,8 @@ with full SHAs, subjects, publishing refs as `{remote, ref}`, and each path's
 blob and mode in the snapshot and remote tip. Preview writes no receipt, backup, index or working
 files; only the existing remote fetch runs. Both preview paths run the same
 obstruction and index checks and include `saved_paths`, identifying uncommitted
-files that will be archived and not reapplied. No-op snapshots carry no
+files that will be archived and not reapplied when that list is nonempty;
+a clean preview reports no uncommitted changes. No-op snapshots carry no
 unique content. Merge snapshots, unmerged indexes, sparse/assume-unchanged index
 entries and dirty submodules are refused.
 
@@ -1764,16 +1770,21 @@ The digest binds the branch, remote, local head, remote tip and each unproven
 commit's paths, blobs and modes. Publishing refs are excluded: adding a ref does
 not stale a decision, but removing the last eligible publishing ref prevents
 acceptance. A changed content plan requires a fresh preview and decision.
-Automatic proof remains exact and keeps its existing fetch/recheck sequence;
-extra fetches apply only to accepted realigns. Acceptance does not infer semantic
-or line-level equivalence.
+Automatic proof remains exact and keeps its existing fetch sequence. After the
+backup, it queries just that ref on remotes providing publication evidence;
+accepted realigns also refresh remote refs. Every accepted commit must retain
+publication on a remaining remote, while the automatic path still requires at
+least one published snapshot. Acceptance does not infer semantic or line-level
+equivalence.
 
 Apply saves the staged and unstaged changes as private binary `staged.patch` and
 `unstaged.patch` files under the Git directory, including untracked files as
 additions. It also saves the original index and a receipt. A local
 `refs/backup/syncwheel/journal-realign/...` ref pins a backup commit whose first
 parent is the original local head, second parent preserves the staged index, and
-tree preserves the working files. Before moving, Syncwheel verifies that this
+tree preserves the working files. Content staged and then reverted in the working
+tree is preserved in `<backup>^2` and `staged.patch`, even if the saved working-tree
+diff is empty. Before moving, Syncwheel verifies that this
 ref resolves to the saved backup and contains every accepted commit. The private
 receipt records accepted SHAs, path blobs and modes, publishing refs, reason,
 time and digest. JSON results and terminal recovery instructions give exact

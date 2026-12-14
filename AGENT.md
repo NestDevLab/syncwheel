@@ -46,14 +46,18 @@ equivalence and archives uncommitted files before aligning. An unproven preview
 returns `acceptance-required` and exit 2, listing full SHAs, subjects, publishing
 refs as `{remote, ref}`, per-path blob/mode pairs and `saved_paths` to be archived,
 not reapplied. Both previews perform the same obstruction/index checks. If no
-snapshot is published, use `journal recover`; a self remote is not publication.
+snapshot is published, use `journal recover`. Local path detection excludes
+known self remotes; after backup, any remote advertising the exact new backup
+ref and object ID is also excluded. Servers hiding that ref can conceal opaque
+self aliases from this observation.
 To accept superseded snapshots already published elsewhere, use `--apply`, repeat `--accept-superseded <full-40-hex-SHA>`
 for exactly the unproven set, and supply a non-empty `--reason` and the preview's
 `--plan-digest`. In a mixed set, keep local-only work unless you judge it
 superseded; only then publish it elsewhere before acceptance. Changed heads,
 tips or unproven path/blob/mode entries require a new preview. Publishing ref
 lists are excluded from the digest, but every accepted commit must remain
-published at each recheck. The automatic path keeps its original fetch sequence.
+published at each recheck. The automatic path keeps its original fetch sequence
+and probes only the new backup ref on publication providers after backup.
 Acceptance flags are refused for fully proven snapshots. Accepted realignment
 rechecks publication; backup reachability is verified before the branch moves.
 The private receipt records the decision and
