@@ -316,10 +316,11 @@ pushes one state child under one state-ref lease. Only the selected managed tips
 change; `changed_refs` stays empty and the parent's snapshot, digest, claims,
 tombstones and unselected tips remain unchanged. No code ref is pushed.
 
-If a push landed or may have landed, the error names its child state tip:
-run `syncwheel handoff`, then plan again. A lost lease with a rival tip reports
-that another writer won. Confirmed rejections say nothing was recorded and omit
-the unpublished child tip; run `syncwheel handoff`, then plan again.
+For state-only repair, if a push landed or may have landed, the error names its
+child state tip: run `syncwheel handoff`, then plan again. Only one porcelain
+rejection per pushed ref proves that nothing was recorded; seeing the old tip
+alone does not. A proven lease rejection with a rival tip reports another writer
+winning. Mixed or repeated ref results remain uncertain.
 
 A fast-forwarded managed ref and a remotely deleted managed ref cannot currently
 be repaired while both are pending: batch FF refuses missing refs, and scalar
@@ -347,7 +348,8 @@ When coordination state still owns a ref that was deleted remotely, use
 to remain actively declared and absent and the recorded commit object to exist
 locally. Apply records a durable intent, then atomically creates that exact ref,
 publishes a successor ownership claim, and appends a child state under exact
-leases. A retry can complete an interrupted successful publication from its
+leases. After a lost reply, run `syncwheel handoff`, then re-apply the same
+reviewed plan: the retry recovers an interrupted successful publication from its
 operation token. Inactive or tombstoned refs are rejected; if any guarded ref
 or claim appears or changes, nothing is overwritten.
 

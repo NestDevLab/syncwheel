@@ -6544,20 +6544,32 @@ with module.coordination_publication_lock(Path(repo_path)):
             plan['expectedClaimRef'], module.coordination_claim_ref(ref)
         )
 
-        rejected_child = []
-        def reject_push(repo_root, command, *args, **kwargs):
-            rejected_child.append(command[-1].split(':', 1)[0])
-            return subprocess.CompletedProcess(command, 1, '', 'fixture push rejected')
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                rejected_child = []
+                def reject_push(repo_root, command, *args, **kwargs):
+                    self.assertIn('--porcelain', command)
+                    rejected_child.append(command[-1].split(':', 1)[0])
+                    output = (''.join('!\t' + refspec + '\t[remote rejected] (fixture policy)\n'
+                                      for refspec in command[-3:]) if confirmed else '')
+                    return subprocess.CompletedProcess(command, 1, output, 'fixture push failed')
 
-        with mock.patch.object(module, 'run_authorized_push', side_effect=reject_push):
-            with self.assertRaisesRegex(module.SyncwheelError, 'missing-ref CAS was rejected without mutation') as error:
-                module.apply_coordination_repair_plan(repo, manifest, plan)
-        self.assertIn('nothing was recorded', str(error.exception))
-        self.assertIn('run syncwheel handoff, then plan again', str(error.exception))
-        self.assertNotIn('child state tip', str(error.exception))
-        self.assertNotIn(rejected_child[0], str(error.exception))
-        self.assertEqual(self.remote_state(origin)[0], parent_tip)
-        self.assertEqual(module.remote_ref_tips(repo, 'origin', [ref]), {ref: None})
+                with mock.patch.object(module, 'run_authorized_push', side_effect=reject_push):
+                    with self.assertRaises(module.SyncwheelError) as error:
+                        module.apply_coordination_repair_plan(repo, manifest, plan)
+                if confirmed:
+                    self.assertIn('missing-ref CAS was rejected without mutation', str(error.exception))
+                    self.assertIn('nothing was recorded', str(error.exception))
+                    self.assertIn('run syncwheel handoff, then plan again', str(error.exception))
+                    self.assertNotIn('child state tip', str(error.exception))
+                    self.assertNotIn(rejected_child[0], str(error.exception))
+                else:
+                    self.assertIn('outcome is unknown', str(error.exception))
+                    self.assertIn('child state tip: ' + rejected_child[0], str(error.exception))
+                    self.assertIn('re-apply the same reviewed plan', str(error.exception))
+                    self.assertNotIn('nothing was recorded', str(error.exception))
+                self.assertEqual(self.remote_state(origin)[0], parent_tip)
+                self.assertEqual(module.remote_ref_tips(repo, 'origin', [ref]), {ref: None})
 
         pushes = []
         original_push = module.run_authorized_push

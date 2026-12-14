@@ -386,14 +386,24 @@ class MultiRefRepairTest(unittest.TestCase):
         plan = self.plan(fixture)
         push = module.run_authorized_push
         recorded = {}
-        def reject(root, command, *args, **kwargs):
-            recorded['child'] = command[-1].split(':', 1)[0]
-            return subprocess.CompletedProcess(command, 1, '', 'fixture push rejected')
-        with mock.patch.object(module, 'run_authorized_push', side_effect=reject):
-            with self.assertRaisesRegex(module.SyncwheelError, 'state CAS was rejected without mutation') as error:
-                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
-        self.assert_rejection_message(error.exception, recorded['child'])
-        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                def reject(root, command, *args, **kwargs):
+                    recorded['child'] = command[-1].split(':', 1)[0]
+                    output = ('!\t' + command[-1] + '\t[remote rejected] (fixture policy)\n'
+                              if confirmed else '')
+                    return subprocess.CompletedProcess(command, 1, output, 'fixture push failed')
+                with mock.patch.object(module, 'run_authorized_push', side_effect=reject):
+                    with self.assertRaises(module.SyncwheelError) as error:
+                        module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                if confirmed:
+                    self.assertIn('state CAS was rejected without mutation', str(error.exception))
+                    self.assert_rejection_message(error.exception, recorded['child'])
+                else:
+                    self.assertIn('outcome is unknown', str(error.exception))
+                    self.assert_recovery_message(error.exception, recorded['child'])
+                    self.assertNotIn('nothing was recorded', str(error.exception))
+                self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], fixture['parent_tip'])
 
         def race(root, command, *args, **kwargs):
             recorded['child'] = command[-1].split(':', 1)[0]
@@ -406,6 +416,135 @@ class MultiRefRepairTest(unittest.TestCase):
         self.assertIn('nothing was recorded', str(error.exception))
         self.assertNotIn('unknown', str(error.exception))
         self.assert_rejection_message(error.exception, recorded['child'])
+
+    def repair_push_case(self, missing):
+        module = self.coordination.load_module()
+        state_ref = 'refs/heads/syncwheel/state/fixture'
+        kwargs = dict(repo_root=self.coordination.tmp, manifest={}, coordination={}, remote='origin',
+                      state_ref=state_ref, expected_state_tip='1' * 40, new_state_tip='2' * 40,
+                      guarded_refs={})
+        expected = {state_ref: kwargs['expected_state_tip']}
+        new = {state_ref: kwargs['new_state_tip']}
+        if missing:
+            backend = module.MissingRefCreateCasCoordinationRepairBackend()
+            kwargs.update(repaired_ref='refs/heads/pr/fixture', repaired_tip='4' * 40,
+                          claim_ref='refs/heads/syncwheel/claims/fixture',
+                          expected_claim_tip='5' * 40, new_claim_tip='6' * 40)
+            kwargs['guarded_refs'][kwargs['repaired_ref']] = None
+            expected.update({kwargs['repaired_ref']: None, kwargs['claim_ref']: kwargs['expected_claim_tip']})
+            new.update({kwargs['repaired_ref']: kwargs['repaired_tip'], kwargs['claim_ref']: kwargs['new_claim_tip']})
+        else:
+            backend = module.TreeEquivalentStateCasCoordinationRepairBackend()
+        backend._verify_observations = mock.Mock()
+        module.git = mock.Mock(return_value=subprocess.CompletedProcess([], 0, 'fixture-url\n', ''))
+        return module, backend, kwargs, expected, new
+
+    def test_repair_authorization_failure_omits_child_before_either_push(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                module, backend, kwargs, expected, new = self.repair_push_case(missing)
+                with mock.patch.object(module, 'run_authorized_push', side_effect=module.SyncwheelError(
+                        'fixture authorization refused')) as push, \
+                        mock.patch.object(module, 'remote_ref_tips') as observe:
+                    with self.assertRaisesRegex(module.SyncwheelError, 'fixture authorization refused') as error:
+                        backend.apply(**kwargs)
+                push.assert_called_once()
+                observe.assert_not_called()
+                self.assert_rejection_message(error.exception, kwargs['new_state_tip'])
+
+    def test_repair_rejection_matching_does_not_invent_a_winning_writer(self):
+        for missing in (False, True):
+            for reason in ('[remote rejected] (fixture policy)', '[rechazado] (información obsoleta)'):
+                with self.subTest(missing=missing, reason=reason):
+                    module, backend, kwargs, expected, new = self.repair_push_case(missing)
+                    output = ''.join('!\t' + tip + ':' + ref + '\t' + reason + '\n'
+                                     for ref, tip in new.items())
+                    observed = {**expected, kwargs['state_ref']: '3' * 40}
+                    result = subprocess.CompletedProcess([], 1, output, '')
+                    with mock.patch.object(module, 'run_authorized_push', return_value=result), \
+                            mock.patch.object(module, 'remote_ref_tips', return_value=observed):
+                        with self.assertRaises(module.SyncwheelError) as error:
+                            backend.apply(**kwargs)
+                    self.assertNotIn('another writer won', str(error.exception))
+                    self.assert_rejection_message(error.exception, kwargs['new_state_tip'])
+
+    def test_repair_mixed_or_repeated_push_url_results_are_uncertain(self):
+        for missing in (False, True):
+            for shape in ('repeated-rejections', 'mixed', 'repeated-success', 'incomplete', 'partial-atomic',
+                          'missing-destination-rejection', 'missing-destination-success'):
+                with self.subTest(missing=missing, shape=shape):
+                    module, backend, kwargs, expected, new = self.repair_push_case(missing)
+                    rows = ['!\t' + tip + ':' + ref + '\t[rejected] (stale info)\n'
+                            for ref, tip in new.items()]
+                    success = ' \t' + kwargs['new_state_tip'] + ':' + kwargs['state_ref'] + '\tfixture range\n'
+                    if shape == 'repeated-rejections':
+                        output = ''.join(rows) * 2
+                    elif shape == 'mixed':
+                        output = ''.join(rows) + success
+                    elif shape == 'repeated-success':
+                        output = ''.join(' \t' + tip + ':' + ref + '\tfixture range\n'
+                                         for ref, tip in new.items()) * 2
+                    elif shape.startswith('missing-destination'):
+                        module.git.return_value = subprocess.CompletedProcess([], 0, 'fixture-url-a\nfixture-url-b\n', '')
+                        output = ''.join(rows) if shape.endswith('rejection') else ''.join(
+                            ' \t' + tip + ':' + ref + '\tfixture range\n' for ref, tip in new.items())
+                    elif shape == 'partial-atomic':
+                        output = success + ''.join(rows[1:])
+                    else:
+                        output = ''.join(rows[1:])
+                    result = subprocess.CompletedProcess([], 0 if shape in ('repeated-success', 'missing-destination-success') else 1, output, '')
+                    observed = {**expected, kwargs['state_ref']: kwargs['new_state_tip']}
+                    with mock.patch.object(module, 'run_authorized_push', return_value=result), \
+                            mock.patch.object(module, 'remote_ref_tips', return_value=observed):
+                        with self.assertRaisesRegex(module.SyncwheelError, 'outcome is unknown') as error:
+                            backend.apply(**kwargs)
+                    self.assertIn('child state tip: ' + kwargs['new_state_tip'], str(error.exception))
+                    self.assertNotIn('another writer won', str(error.exception))
+                    self.assertNotIn('nothing was recorded', str(error.exception))
+
+    def test_missing_ref_repair_state_lease_preserves_rival_between_check_and_push(self):
+        fixture = self.fixture('missing-state-lease', drift_count=0)
+        module, repo = fixture['module'], fixture['repo']
+        ref = fixture['refs'][0]
+        self.coordination.git(repo, 'push', '--no-verify', 'origin', ':' + ref)
+        plan = self.plan(fixture, [ref], backend='missing-ref-create-cas')
+        push = module.run_authorized_push
+        recorded = {}
+        def race(root, command, *args, **kwargs):
+            self.assertIn('--porcelain', command)
+            recorded['child'] = command[-1].split(':', 1)[0]
+            recorded['rival'] = self.push_rival_state(fixture, fixture['parent_tip'], fixture['parent'])
+            result = push(root, command, *args, **kwargs)
+            recorded['rows'] = [line.split('\t') for line in result.stdout.splitlines() if '\t' in line]
+            return result
+        with mock.patch.object(module, 'run_authorized_push', side_effect=race):
+            with self.assertRaisesRegex(module.SyncwheelError, 'another writer won') as error:
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        self.assertEqual(len(recorded['rows']), 3)
+        self.assertTrue(all(row[0] == '!' for row in recorded['rows']))
+        self.assert_rejection_message(error.exception, recorded['child'])
+        self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['rival'])
+        self.assertEqual(module.remote_ref_tips(repo, 'origin', [ref]), {ref: None})
+        self.assertEqual(module.remote_ref_tips(repo, 'origin', [plan['expectedClaimRef']]),
+                         {plan['expectedClaimRef']: plan['expectedClaimTip']})
+
+    def test_missing_ref_landed_observation_error_retries_same_plan(self):
+        fixture = self.fixture('missing-lost-observation', drift_count=0)
+        module, repo = fixture['module'], fixture['repo']
+        ref = fixture['refs'][0]
+        self.coordination.git(repo, 'push', '--no-verify', 'origin', ':' + ref)
+        plan = self.plan(fixture, [ref], backend='missing-ref-create-cas')
+        backend = module.MissingRefCreateCasCoordinationRepairBackend()
+        backend.observe = mock.Mock(side_effect=module.SyncwheelError('fixture observation unavailable'))
+        with self.assertRaises(module.SyncwheelError) as error:
+            module.apply_coordination_repair_plan(repo, fixture['manifest'], plan, backend)
+        tip = self.coordination.remote_state(fixture['origin'])[0]
+        self.assertIn('child state tip: ' + tip, str(error.exception))
+        self.assertIn('re-apply the same reviewed plan', str(error.exception))
+        self.assertNotIn('plan again', str(error.exception))
+        recovered = module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        self.assertTrue(recovered['recovered'])
+        self.assertEqual(recovered['state_tip'], tip)
 
     def test_multi_ref_repair_uncertain_or_landed_errors_name_child_and_recovery(self):
         for phase in ('lost-reply', 'lost-reply-rival', 'later-state', 'postflight'):

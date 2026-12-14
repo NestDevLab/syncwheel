@@ -323,10 +323,13 @@ A fast-forward drift and a remotely deleted managed ref cannot be repaired while
 both remain pending. A batch cannot include missing-ref restoration, and that
 scalar restoration refuses other drift; this protocol has no combined remedy.
 
-After an uncertain push or failed verification, errors identify the child state
-tip: run `syncwheel handoff`, then plan again. A rejected lease with a rival tip
-reports the competing writer's win. Confirmed rejections say nothing was
-recorded, omit the unpublished child tip and give the same recovery step.
+Uncertain state-only pushes and failed verification identify the child state
+tip: run `syncwheel handoff`, then plan again. A single porcelain rejection for
+every pushed ref proves nothing was recorded; observing the old tip does not.
+Only an exact stale-lease rejection with a rival tip reports another writer
+winning. Repeated or mixed ref results are uncertain. For missing-ref restore
+after a lost reply, run `syncwheel handoff`, then re-apply the same reviewed plan
+to recover the publication from its operation token.
 
 ### Recorded control-manifest digest forms
 
