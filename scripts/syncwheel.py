@@ -7332,13 +7332,13 @@ def _delivered_worktrees(repo_root, manifest, manifest_path):
 
 
 def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, worktrees, registry):
-    from syncwheel_delivered import receipt_evidence, DeliveredWorktrees
+    from syncwheel_delivered import receipt_evidence, DeliveredWorktrees, moved_retirement_present
     try:
         events = load_ledger_events(repo_root, manifest_path)
         evidence = receipt_evidence(events)
         for intent in DeliveredWorktrees.pending(events).values():
             destination = intent.get('destination')
-            if not destination or not os.path.lexists(destination):
+            if not moved_retirement_present(intent):
                 continue
             diagnostics[:] = [d for d in diagnostics if d['path'] != destination]
             entry = next((d for d in diagnostics if d['path'] == intent['path']), None)

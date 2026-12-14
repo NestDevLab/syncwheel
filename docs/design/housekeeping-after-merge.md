@@ -205,6 +205,7 @@ Without that receipt, failed forge observation keeps the worktree.
 
 Before moving, repeat all local proofs and durably record original path, random
 destination and operation. Keep the exact own lock throughout one atomic rename
+without replacing an existing destination (also during rollback),
 into a user-only sibling directory on the same filesystem, then use
 `git worktree repair` to update registration. Verify token and administration
 identity before and after the move. Locked administration survives native prune,

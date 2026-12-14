@@ -525,11 +525,11 @@ class GovernedWorktrees:
         return resolve_worktree_root_path(primary, effective_worktree_root(manifest)).resolve()
 
     def delivered_retirement_for_lane(self, lane, manifest_path=None, *, retirement_intents=None):
-        from syncwheel_delivered import DeliveredWorktrees
+        from syncwheel_delivered import DeliveredWorktrees, moved_retirement_present
         pending = retirement_intents if retirement_intents is not None else DeliveredWorktrees.pending(
             self.ledger.load_ledger_events(self.repository.root, manifest_path))
         intent = pending.get(str(Path(lane['path']).resolve(strict=False)))
-        return intent if intent and intent.get('destination') and os.path.lexists(intent['destination']) else None
+        return intent if intent and moved_retirement_present(intent) else None
 
     def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None, retirement_intents=None):
         repo_root = self.repository.root

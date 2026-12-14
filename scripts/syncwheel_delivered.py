@@ -19,6 +19,7 @@ from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as Obser
 from syncwheel_retire_copy import (
     inspect_lane_users as require_no_visible_lane_users,
     inspect_lane_users_many as inspect_retirement_users,
+    rename_new as rename_retirement_new,
 )
 
 SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
@@ -61,16 +62,34 @@ def content_hold(path):
     if locks:
         return hold('git_lock', 'wait for the Git writer to release its locks')
     for refs in (admin / 'refs', admin / 'logs/refs'):
-        if os.path.lexists(refs) and (refs.is_symlink() or not refs.is_dir() or any(refs.iterdir())):
-            return hold('worktree_refs', 'preserve all worktree-specific refs and reflogs, including malformed entries')
+        if os.path.lexists(refs):
+            if refs.is_symlink() or not refs.is_dir():
+                return hold('worktree_refs', 'preserve non-directory worktree refs or reflogs')
+            def unreadable(error):
+                raise error
+            for directory, folders, files in os.walk(refs, followlinks=False, onerror=unreadable):
+                if files or any((Path(directory) / name).is_symlink() for name in folders):
+                    return hold('worktree_refs', 'preserve all worktree-specific refs and reflogs, including malformed entries')
     if git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree/', 'refs/bisect/', 'refs/rewritten/').stdout.strip():
         return hold('worktree_refs', 'preserve worktree-specific refs before retirement')
     if (admin / 'config.worktree').exists() and (admin / 'config.worktree').stat().st_size:
         return hold('worktree_configuration', 'preserve the worktree-specific configuration before retirement')
     for pseudo in ('ORIG_HEAD', 'FETCH_HEAD', 'AUTO_MERGE', 'MERGE_AUTOSTASH', 'REBASE_HEAD'):
         if (admin / pseudo).exists() and (admin / pseudo).stat().st_size:
-            extra = git(path, 'rev-list', '--objects', pseudo, '--not', '--all', 'HEAD',
+            lines = (admin / pseudo).read_text(errors='surrogateescape').splitlines()
+            tips = [line.split()[0] if line.split() else '' for line in lines]
+            if not tips or any(not SHA.fullmatch(tip) for tip in tips):
+                return hold('worktree_pseudoref', 'preserve unreadable ' + pseudo + ' before retirement')
+            extra = git(path, 'rev-list', '--objects', *tips, '--not', '--all', 'HEAD',
                         *sorted(reflog_tips(admin / 'logs/HEAD')), check=False)
+            if not extra.returncode and extra.stdout.strip() and pseudo == 'AUTO_MERGE':
+                # Explicit tree roots are not subtracted by rev-list's negative
+                # commit traversal. Test object reachability instead.
+                value = git(path, 'rev-parse', '--verify', pseudo).stdout.strip()
+                reachable = git(path, 'rev-list', '--objects', '--no-object-names', '--all', 'HEAD',
+                                *sorted(reflog_tips(admin / 'logs/HEAD'))).stdout.splitlines()
+                if value in reachable:
+                    continue
             if extra.returncode or extra.stdout.strip():
                 return hold('worktree_pseudoref', 'preserve unique or unreadable ' + pseudo + ' before retirement')
     status = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
@@ -150,6 +169,13 @@ def submodule_hold(path):
         if (child / '.git').exists() or (child.exists() and any(child.iterdir())):
             return hold('submodule_recovery_required', 'preserve and deinitialize every initialized submodule and its administration before retirement')
     return nested_repository_hold(path, {Path(path).resolve()})
+
+
+def moved_retirement_present(intent):
+    destination = intent.get('destination')
+    return bool(destination and not intent.get('move_returned') and (
+        os.path.lexists(destination) or (not os.path.lexists(intent['path'])
+        and intent.get('admin') and os.path.lexists(intent['admin']))))
 
 
 def owner_hold(lane, actor):
@@ -503,8 +529,7 @@ class DeliveredWorktrees:
         lane_branches = {l['branch']: l for l in registry['lanes']}
         desk_branches = {d['branch']: d for d in registry.get('desks', [])}
         pending = self.pending(events)
-        moved_pending = [intent for intent in pending.values() if intent.get('destination')
-                         and os.path.lexists(intent['destination'])]
+        moved_pending = [intent for intent in pending.values() if moved_retirement_present(intent)]
         moved_paths = {i[key] for i in moved_pending for key in ('path', 'destination')}
         completed = self.completed_records(events, registry)
         completed_paths = {i['path'] for i in completed}
@@ -780,12 +805,17 @@ class DeliveredWorktrees:
     def rename_retirement_folder(self, source, destination):
         if os.path.lexists(destination):
             raise SyncwheelError('retirement destination exists; neither folder was touched')
-        os.rename(source, destination)
-        for parent in {Path(source).parent, Path(destination).parent}:
-            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
+        # The no-replace rename also protects the predictable original name
+        # during rollback if it reappears after the existence check.
+        descriptors = []
+        try:
+            for parent in (Path(source).parent, Path(destination).parent):
+                descriptors.append(os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+            rename_retirement_new(descriptors[0], Path(source).name, descriptors[1], Path(destination).name)
+            for descriptor in descriptors:
                 os.fsync(descriptor)
-            finally:
+        finally:
+            for descriptor in descriptors:
                 os.close(descriptor)
 
     def moved_remedy(self, intent, detail):
@@ -892,6 +922,9 @@ class DeliveredWorktrees:
         try:
             self.rename_retirement_folder(original, destination)
         except (SyncwheelError, OSError) as exc:
+            if os.path.lexists(destination):
+                restored = self.restore_moved_retirement(intent)
+                return restored or hold('retirement_move_unavailable', 'rename durability could not be confirmed; retained at ' + str(original))
             return hold('retirement_move_unavailable', 'atomic rename refused; retain the worktree at ' + str(original) + ': ' + str(exc))
         self.checkpoint('after_rename')
         try:

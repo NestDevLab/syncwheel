@@ -982,6 +982,12 @@ class RetirementReviewTest(unittest.TestCase):
             (admin / name).write_text(draft + '\n')
             c.assert_hold(path, 'worktree_pseudoref')
             (admin / name).unlink()
+        c.g(path, 'read-tree', '--empty')
+        tree = c.g(path, 'write-tree')
+        c.g(path, 'read-tree', 'HEAD')
+        (admin / 'AUTO_MERGE').write_text(tree + '\n')
+        c.assert_hold(path, 'worktree_pseudoref')
+        (admin / 'AUTO_MERGE').unlink()
         logs = admin / 'logs/refs/worktree'
         logs.mkdir(parents=True)
         (logs / 'private').write_text('private reflog without a live ref')
@@ -1133,6 +1139,24 @@ class RetirementReviewTest(unittest.TestCase):
                     self.assertIn(late, c.g(path, 'reflog', 'show', '--format=%H', 'HEAD').splitlines())
                 finally: c.doCleanups()
 
+    def test_review6_inaccessible_moved_path_is_reported_from_retained_administration(self):
+        c = self.case; path = c.worktree(); c.merge(path)
+        def stop(stage):
+            if stage == 'delivered_after_move': raise RuntimeError('interrupted')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+            with self.assertRaises(RuntimeError): self.retire()
+        intent = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        real = os.path.lexists
+        def inaccessible(name):
+            return False if str(name) == intent['destination'] else real(name)
+        with mock.patch.object(os.path, 'lexists', side_effect=inaccessible):
+            plan = c.engine.plan(False)
+            self.assertEqual(len(plan['moved_pending']), 1)
+            item = next(i for i in plan['held'] if i['path'] == str(path))
+            self.assertIn(intent['destination'], item['remedy'])
+            self.assertIn(str(path), item['remedy'])
+        self.assertTrue(Path(intent['destination']).exists())
+
     def test_review6_relative_git_pointer_repairs_or_returns_unchanged(self):
         c = self.case; path = c.worktree(); c.merge(path)
         admin = c.g(path, 'rev-parse', '--absolute-git-dir')
@@ -1163,6 +1187,30 @@ class RetirementReviewTest(unittest.TestCase):
         self.assertEqual((destination / 'feature').read_bytes(), before)
         self.assertIn('administration', result['failures'][0]['remedy'])
         self.assertIn(str(destination), result['failures'][0]['remedy'])
+
+    def test_review6_reappeared_empty_original_is_not_replaced_at_rollback_syscall(self):
+        c = self.case; path = c.worktree(); c.merge(path)
+        real = retirement.rename_retirement_new
+        created = None
+        def collision(source_fd, source, destination_fd, destination):
+            nonlocal created
+            if destination == path.name and os.readlink('/proc/self/fd/' + str(destination_fd)) == str(path.parent):
+                path.mkdir(); created = path.stat().st_ino
+            return real(source_fd, source, destination_fd, destination)
+        def changed(stage):
+            if stage == 'delivered_after_move':
+                intent = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+                (Path(intent['destination']) / 'feature').write_text('late work')
+        with mock.patch.object(retirement, 'rename_retirement_new', side_effect=collision), \
+             mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=changed):
+            result = self.retire()
+        self.assertIsNotNone(created)
+        self.assertEqual(path.stat().st_ino, created)
+        self.assertEqual(result['retired'], [])
+        intent = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        self.assertEqual((Path(intent['destination']) / 'feature').read_text(), 'late work')
+        self.assertIn(str(path), result['failures'][0]['remedy'])
+        self.assertIn(intent['destination'], result['failures'][0]['remedy'])
 
     def test_review6_foreign_lock_after_own_unlock_is_not_overridden(self):
         c = self.case; path = c.worktree(); c.merge(path)
