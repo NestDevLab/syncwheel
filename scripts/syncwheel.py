@@ -10875,6 +10875,17 @@ def command_journal_recover(args):
     return 0
 
 
+
+def journal_realign(repo_root, manifest, apply=False):
+    return JournalWorkflow(_JournalRepository(repo_root)).realign(manifest, apply=apply)
+
+
+def command_journal_realign(args):
+    repo_root, manifest, _ = require_journal_manifest(args)
+    print(json.dumps(journal_realign(repo_root, manifest, apply=args.apply), indent=2))
+    return 0
+
+
 def journal_unit_id(repo_root):
     safe = ''.join(char.lower() if char.isalnum() else '-' for char in repo_root.name).strip('-') or 'repo'
     digest = hashlib.sha256(str(repo_root.resolve()).encode()).hexdigest()[:12]
@@ -22053,7 +22064,7 @@ def execute_parsed_command(args):
             )
     guarded_publishers = {
         command_stack_push, command_int_push, command_journal_publish,
-        command_journal_pull, command_journal_recover, command_channel_publish, command_reconcile, command_resume,
+        command_journal_pull, command_journal_recover, command_journal_realign, command_channel_publish, command_reconcile, command_resume,
         command_sync, command_publish, command_stack_land,
     }
     if args.func in guarded_publishers and hasattr(args, 'repo'):
@@ -22423,6 +22434,7 @@ def command_handlers():
         'command_journal_publish': command_journal_publish,
         'command_journal_pull': command_journal_pull,
         'command_journal_recover': command_journal_recover,
+        'command_journal_realign': command_journal_realign,
         'command_journal_schedule': command_journal_schedule,
         'command_journal_snapshot': command_journal_snapshot,
         'command_journal_status': command_journal_status,

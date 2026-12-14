@@ -945,6 +945,10 @@ def build_parser(commands, version):
     journal_recover_p.add_argument('--apply', action='store_true')
     journal_recover_p.add_argument('--rollback', metavar='RECEIPT')
     journal_recover_p.set_defaults(func=commands['command_journal_recover'])
+    journal_realign_p = journal_sub.add_parser('realign', parents=[common],
+        help='back up uncommitted files and realign snapshots proven present or superseded remotely')
+    journal_realign_p.add_argument('--apply', action='store_true')
+    journal_realign_p.set_defaults(func=commands['command_journal_realign'])
     journal_schedule_p = journal_sub.add_parser('schedule', parents=[common])
     journal_schedule_p.add_argument('schedule_command', choices=('install', 'status', 'remove'))
     journal_schedule_p.add_argument('--committed-only', action='store_true', help='schedule publication without working-tree snapshots')
@@ -1398,6 +1402,7 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_journal_snapshot'],
         commands['command_journal_publish'],
         commands['command_journal_pull'], commands['command_journal_recover'],
+        commands['command_journal_realign'],
     ), mutates='apply')
     register((commands['command_repo_mode_set'],), mutates='apply', manifest_mutates='apply')
     register((commands['command_manifest_recover_control'],), mutates='apply', manifest_mutates='apply', remedy=True)
