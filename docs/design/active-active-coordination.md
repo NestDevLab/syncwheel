@@ -329,8 +329,8 @@ every pushed ref proves nothing was recorded; observing the old tip does not.
 Only an exact stale-lease rejection with a rival tip reports another writer
 winning. Exit code 0 always continues to post-verification. Failed pushes without
 proof of rejection also continue if every written ref has its new tip; mismatched
-or unavailable observations remain uncertain. For missing-ref restore
-after a lost reply, run `syncwheel handoff`, then re-apply the same reviewed plan
+or unavailable observations report the observed state and any verification
+failure. For missing-ref restore after a lost reply, run `syncwheel handoff`, then re-apply the same reviewed plan
 to recover the publication from its operation token.
 With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
 

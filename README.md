@@ -322,7 +322,8 @@ rejection per pushed ref proves that nothing was recorded; seeing the old tip
 alone does not. A proven lease rejection with a rival tip reports another writer
 winning. Successful pushes continue to post-verification. After a failed push
 without proof of rejection, matching new tips for every written ref also allow
-post-verification; mismatched or unavailable observations remain uncertain.
+post-verification; otherwise the error reports the observed state and any
+verification failure.
 With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
 
 A fast-forwarded managed ref and a remotely deleted managed ref cannot currently

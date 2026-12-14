@@ -8407,7 +8407,7 @@ class CoordinationRepairVerification:
             return False
 
     def unavailable(self, observed_tip=None, *, cause=None, ownership=False, state_absent=False):
-        subject = 'ownership' if ownership else 'later state'
+        subject = 'ownership' if ownership else 'current state'
         if self.push_destination_is_separate():
             fetch_status = ('fetch remote does not show it' if state_absent
                             else 'fetch remote could not be checked')
@@ -8441,7 +8441,7 @@ class CoordinationRepairVerification:
             self.recorded = True
             self.fetch_recorded = True
             raise self.error(
-                f'coordination repair was recorded; newer work was published afterwards at {observed_tip}'
+                f'coordination repair was recorded; current state {observed_tip} builds on our child'
             )
         if self.push_destination_is_separate():
             raise self.error(f'coordination repair: the push destination accepted the repair; fetch remote does not show it in current state {observed_tip}')
@@ -8458,8 +8458,11 @@ class CoordinationRepairVerification:
         except SyncwheelError as exc:
             raise self.unavailable(cause=exc) from exc
 
-    def changed(self, detail):
-        return self.error(f'coordination repair was recorded; subsequent post-verification found {detail}')
+    def verification_difference(self, detail):
+        return self.error(f'coordination repair was recorded; post-push verification found {detail}')
+
+    def guarded_refs_differ(self):
+        return self.verification_difference('guarded refs differing from the reviewed tips')
 
 
 def coordination_repair_verify_observations(
@@ -8479,7 +8482,7 @@ def coordination_repair_verify_observations(
         conflicts = coordination_ownership_conflicts(repo_root, coordination, guarded_refs, states=states)
         if conflicts:
             details = '; '.join(f"{item['coordination_id']}: {', '.join(item['refs'])}" for item in conflicts)
-            raise verification.changed('managed refs are already owned by another coordination domain: ' + details)
+            raise verification.verification_difference('managed refs owned by another coordination domain: ' + details)
     else:
         require_exclusive_coordination_ownership(repo_root, coordination, guarded_refs)
         observed = remote_ref_tips(repo_root, remote, refs)
@@ -8487,11 +8490,11 @@ def coordination_repair_verify_observations(
             raise SyncwheelError(f'coordination repair STOP: state lease was lost before {label} CAS')
     if any(observed.get(ref) != tip for ref, tip in guarded_refs.items()):
         if phase == 'postflight':
-            raise verification.changed('guarded refs drifted after the push')
+            raise verification.guarded_refs_differ()
         raise SyncwheelError(f'coordination repair STOP: guarded refs drifted before {label} CAS')
     if claim_ref and observed.get(claim_ref) != expected_claim_tip:
         if phase == 'postflight':
-            raise verification.changed('claim changed after the push')
+            raise verification.verification_difference('the claim differing from the expected tip')
         raise SyncwheelError(f'coordination repair STOP: claim lease was lost before {label} CAS')
     return observed
 
@@ -8582,7 +8585,7 @@ def coordination_repair_push(
     verification.check_state(observed.get(state_ref))
     if all(observed.get(ref) == tip for ref, tip in new_refs.items()):
         return
-    raise verification.error('coordination repair was recorded; written refs changed after the push')
+    raise verification.verification_difference('written refs differing from the pushed tips')
 
 
 class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend):
@@ -8895,7 +8898,7 @@ def apply_coordination_multi_repair_plan(repo_root, manifest, plan, backend=None
         observed = backend.observe(repo_root, config['remote'], [plan['stateRef'], *plan['guardedRefs']])
     verification.check_state(observed.get(plan['stateRef']))
     if any(observed.get(ref) != tip for ref, tip in plan['guardedRefs'].items()):
-        raise verification.changed('guarded refs drifted after the push')
+        raise verification.guarded_refs_differ()
     with coordination_repair_with_recovery(child_tip):
         backend.postflight(**{**arguments, 'expected_state_tip': child_tip, 'verification': verification})
         verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
@@ -9249,7 +9252,7 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
         if observed.get(ref) != tip
     }
     if drifted:
-        raise verification.changed('guarded refs drifted after the push')
+        raise verification.guarded_refs_differ()
     with coordination_repair_with_recovery(child_tip, recovery=recovery):
         backend.postflight(
             verification=verification,

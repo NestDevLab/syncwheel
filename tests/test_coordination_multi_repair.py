@@ -350,7 +350,9 @@ class MultiRefRepairTest(unittest.TestCase):
                         if phase == 'after':
                             test.advance(fixture, fixture['refs'][-1], local=False)
                         return result
-                with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted') as error:
+                message = ('guarded refs drifted' if phase == 'before' else
+                           'coordination repair was recorded; post-push verification found guarded refs differing from the reviewed tips')
+                with self.assertRaisesRegex(module.SyncwheelError, message) as error:
                     module.apply_coordination_repair_plan(repo, fixture['manifest'], plan, ConcurrentBackend())
                 tip, child = self.coordination.remote_state(fixture['origin'])
                 if phase == 'before':
@@ -360,6 +362,52 @@ class MultiRefRepairTest(unittest.TestCase):
                     self.assertEqual(child['parent_state'], fixture['parent_tip'])
                     for ref, observed in fixture['observed'].items():
                         self.assertEqual(child['managed_refs'][ref], observed)
+
+    def test_repair_guarded_ref_moves_between_last_check_and_push(self):
+        for path in ('multi', 'scalar', 'missing'):
+            with self.subTest(path=path):
+                name = 'check-to-push-' + path
+                if path == 'missing':
+                    fixture, plan = self.landed_repair_case(name, True)
+                else:
+                    fixture = self.fixture(name, drift_count=1 if path == 'scalar' else 2)
+                    plan = self.plan(fixture, fixture['refs'][:1] if path == 'scalar' else None)
+                module, repo = fixture['module'], fixture['repo']
+                guarded_ref = fixture['refs'][1 if path == 'missing' else 0]
+                reviewed_tip = plan['guardedRefs'][guarded_ref]
+                push = module.run_authorized_push
+                recorded = {}
+
+                def publish(root, command, *args, **kwargs):
+                    writer = self.coordination.clone(fixture['origin'], name + '-writer')
+                    tree = self.coordination.git(writer, 'rev-parse', reviewed_tip + '^{tree}').stdout.strip()
+                    advanced = self.coordination.git(
+                        writer, 'commit-tree', tree, '-p', reviewed_tip,
+                        '-m', 'test: concurrent guarded ref advance',
+                    ).stdout.strip()
+                    self.coordination.git(writer, 'push', '--no-verify', 'origin', advanced + ':' + guarded_ref)
+                    self.assertEqual(module.remote_ref_tips(repo, 'origin', [guarded_ref, plan['stateRef']]),
+                                     {guarded_ref: advanced, plan['stateRef']: fixture['parent_tip']})
+                    recorded.update(advanced=advanced, child=command[-1].split(':', 1)[0])
+                    result = push(root, command, *args, **kwargs)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result
+
+                with mock.patch.object(module, 'run_authorized_push', side_effect=publish):
+                    with self.assertRaises(module.SyncwheelError) as caught:
+                        module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                recovery = ('run syncwheel handoff, then re-apply the same reviewed plan'
+                            if path == 'missing' else 'run syncwheel handoff, then plan again')
+                self.assertEqual(str(caught.exception),
+                                 'coordination repair was recorded; post-push verification found guarded refs '
+                                 'differing from the reviewed tips; child state tip: ' + recorded['child'] + '; ' + recovery)
+                self.assertNotIn('after the push', str(caught.exception))
+                self.assertNotIn('drifted', str(caught.exception))
+                self.assertEqual(module.remote_ref_tips(repo, 'origin', [guarded_ref, plan['stateRef']]),
+                                 {guarded_ref: recorded['advanced'], plan['stateRef']: recorded['child']})
+                tip, child = self.coordination.remote_state(fixture['origin'])
+                self.assertEqual(tip, recorded['child'])
+                self.assertEqual(child['managed_refs'][guarded_ref], reviewed_tip)
 
     def push_rival_state(self, fixture, parent_tip, parent):
         module, repo = fixture['module'], fixture['repo']
@@ -540,7 +588,7 @@ class MultiRefRepairTest(unittest.TestCase):
                     fixture, plan, recorded, error = self.run_later_state_case(missing, phase)
                     module, repo = fixture['module'], fixture['repo']
                     self.assertIn('was recorded', str(error))
-                    self.assertIn('newer work was published', str(error))
+                    self.assertIn(f"current state {recorded['later']} builds on our child", str(error))
                     self.assertIn(recorded['later'], str(error))
                     self.assert_recovery_message(error, recorded['child'], missing=missing)
                     self.assertNotIn('before', str(error))
@@ -572,7 +620,7 @@ class MultiRefRepairTest(unittest.TestCase):
                         self.assertNotIn('was recorded', str(error))
                     else:
                         self.assertIn('was recorded', str(error))
-                        self.assertIn('does not contain our child' if sibling else 'later state could not be verified', str(error))
+                        self.assertIn('does not contain our child' if sibling else 'current state could not be verified', str(error))
                     self.assertIn(recorded['later'], str(error))
                     self.assert_recovery_message(error, recorded['child'], missing=missing)
                     state_ref = plan['stateRef']
@@ -612,7 +660,10 @@ class MultiRefRepairTest(unittest.TestCase):
                     with self.assertRaises(module.SyncwheelError) as error:
                         module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
                 self.assertIn('was recorded', str(error.exception))
-                self.assertIn('guarded refs drifted' if kind == 'guard' else 'claim', str(error.exception))
+                detail = ('guarded refs differing from the reviewed tips' if kind == 'guard'
+                          else 'the claim differing from the expected tip')
+                self.assertIn('coordination repair was recorded; post-push verification found ' + detail,
+                              str(error.exception))
                 self.assertNotIn('before', str(error.exception))
                 self.assert_recovery_message(error.exception, recorded['child'], missing=missing)
                 self.assertEqual(tips(repo, 'origin', [recorded['ref']])[recorded['ref']], recorded['changed'])
@@ -698,7 +749,7 @@ class MultiRefRepairTest(unittest.TestCase):
                     with mock.patch.object(module, 'run_authorized_push', side_effect=transport), \
                             mock.patch.object(module, 'git', side_effect=read):
                         if boundary == 'own-listed':
-                            with self.assertRaisesRegex(module.SyncwheelError, 'newer work was published afterwards') as error:
+                            with self.assertRaisesRegex(module.SyncwheelError, 'current state .* builds on our child') as error:
                                 module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
                             self.assert_recovery_message(error.exception, recorded['child'], missing=missing)
                             self.assertIn(recorded['later'], str(error.exception))
@@ -742,7 +793,7 @@ class MultiRefRepairTest(unittest.TestCase):
             with self.assertRaises(module.SyncwheelError) as ownership:
                 module.coordination_repair_ownership_states(self.coordination.tmp, {}, verification)
         self.assertIn('ownership could not be verified', str(ownership.exception))
-        self.assertNotIn('already owned', str(ownership.exception))
+        self.assertNotIn('owned by another coordination domain', str(ownership.exception))
         self.assertNotIn('secret', str(ownership.exception))
         self.assertIs(ownership.exception.__cause__, original)
         with mock.patch.object(verification, 'push_destination_is_separate', return_value=True):
@@ -988,7 +1039,7 @@ class MultiRefRepairTest(unittest.TestCase):
                             mock.patch.object(module, 'remote_ref_tips', return_value=observed) as observe:
                         if mismatched == 'unavailable':
                             observe.side_effect = module.SyncwheelError('fixture observation unavailable')
-                        message = ('was recorded; written refs changed after the push'
+                        message = ('was recorded; post-push verification found written refs differing from the pushed tips'
                                    if mismatched not in (kwargs['state_ref'], 'unavailable') else 'outcome is unknown')
                         with self.assertRaisesRegex(module.SyncwheelError, message) as error:
                             backend.apply(**kwargs)
@@ -1074,7 +1125,7 @@ class MultiRefRepairTest(unittest.TestCase):
                 self.assert_recovery_message(error.exception, recorded['child'])
                 if phase == 'lost-reply-rival':
                     self.assertIn('was recorded', str(error.exception))
-                    self.assertIn('newer work was published', str(error.exception))
+                    self.assertIn(f"current state {recorded['rival']} builds on our child", str(error.exception))
                     self.assertNotIn('nothing was recorded', str(error.exception))
                 actual = self.coordination.remote_state(fixture['origin'])[0]
                 self.assertEqual(actual, recorded.get('rival', recorded['child']))

@@ -7002,7 +7002,9 @@ with module.coordination_publication_lock(Path(repo_path)):
                             publish_peer()
                         return result
 
-                with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted'):
+                message = ('coordination repair was recorded; post-push verification found guarded refs differing from the reviewed tips'
+                           if boundary == 'post-cas' else 'guarded refs drifted')
+                with self.assertRaisesRegex(module.SyncwheelError, message):
                     module.apply_coordination_repair_plan(
                         repo, fixture['manifest'], fixture['plan'], backend=RacingBackend(),
                     )
@@ -7110,7 +7112,10 @@ with module.coordination_publication_lock(Path(repo_path)):
                 )
                 return result
 
-        with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted'):
+        with self.assertRaisesRegex(
+            module.SyncwheelError,
+            'coordination repair was recorded; post-push verification found guarded refs differing from the reviewed tips',
+        ):
             module.apply_coordination_repair_plan(
                 after['repo'],
                 after['manifest'],
@@ -7188,7 +7193,7 @@ with module.coordination_publication_lock(Path(repo_path)):
                 return result
 
         with self.assertRaisesRegex(
-            module.SyncwheelError, 'already owned by another coordination domain'
+            module.SyncwheelError, 'managed refs owned by another coordination domain'
         ) as error:
             module.apply_coordination_repair_plan(
                 fixture['repo'],
@@ -7198,7 +7203,7 @@ with module.coordination_publication_lock(Path(repo_path)):
             )
 
         self.assertIn('was recorded', str(error.exception))
-        self.assertIn('post-verification', str(error.exception))
+        self.assertIn('post-push verification', str(error.exception))
         self.assertNotIn('before', str(error.exception))
 
         accepted_tip, accepted = self.remote_state(fixture['origin'])
