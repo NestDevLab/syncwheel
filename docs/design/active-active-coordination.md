@@ -302,17 +302,20 @@ preserves the parent except for publication metadata, the named managed tips,
 empty `changed_refs`, scope `repair-evidence-set:v2` and version 2
 `repair_evidence`. The evidence maps each ref to recorded/observed tips and
 trees, interval count and interval digest. State validation checks this shape and
-its correspondence with managed tips; post-verification checks the exact child.
+its correspondence with managed tips only in scope `repair-evidence-set:v2`;
+post-verification checks the exact child.
 
 Single-ref schema 1 plans and evidence are unchanged, including their digest
 calculation. Existing state schemas remain readable by earlier versions, which
 treat repair evidence as opaque and cannot validate the new proof map. Their
-single-ref apply protocol rejects version 2 plans. Read compatibility does not
-imply write compatibility: older claims-backfill writers copy the inherited
-evidence into a new scope, which supporting readers reject. Upgrade coordinating
-writers before using multi-ref repair. Current backfill removes the inherited
-version 2 evidence and validates its child before pushing, preserving the proof
-in the immutable repair parent.
+single-ref apply protocol rejects version 2 plans. An older claims-backfill
+writer can carry version 2 evidence into its differently scoped child. Supporting
+readers treat that inherited field as inert history, without validating it as a
+current proof or using it to authorize an operation. This keeps such children
+readable and permits subsequent publications and scalar repairs. Current
+publications build fresh state, scalar repairs and backfill remove inherited set
+evidence, and multi-ref repair replaces it with a freshly checked proof. Backfill
+validates its child before pushing; the original proof stays in its repair parent.
 
 ### Recorded control-manifest digest forms
 

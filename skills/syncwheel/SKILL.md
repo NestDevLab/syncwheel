@@ -199,10 +199,11 @@ repair` is the family of named remedies, always plan-first then `--apply --plan-
 
 Multi-ref plans and evidence use schema 2; single-ref schema 1 remains unchanged.
 Older readers treat set evidence as opaque, but older executors cannot apply
-set plans. Upgrade coordinating writers as well: old claims backfill can inherit
-set evidence under a new scope and create a state rejected by supporting readers.
-Current backfill drops inherited set evidence and validates its child before
-publishing; the proof stays in the immutable repair parent.
+set plans. Strict evidence validation applies only in scope
+`repair-evidence-set:v2`. Under another scope, evidence inherited from an older
+writer is inert history: it neither invalidates the state nor authorizes the
+publication. Current writers remove or replace inherited set evidence. Backfill
+validates its child before publishing; the proof stays in the repair parent.
 
 Each backend proves ancestry/tree/ownership before writing and only ever appends
 coordination state — none of them touch the managed branch itself.

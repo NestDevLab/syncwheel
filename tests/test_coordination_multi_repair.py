@@ -54,7 +54,7 @@ class MultiRefRepairTest(fixtures.ActiveActiveCoordinationTest):
                 (repo / '.git/index').read_bytes(), (repo / '.syncwheel/manifest.json').read_bytes(),
                 profile.read_bytes() if profile.exists() else None)
 
-    def test_multi_ref_repair_joint_state_child_and_following_stack_dry_run(self):
+    def test_multi_ref_repair_joint_state_child_and_following_real_stack_push(self):
         fixture = self.fixture(count=3, drift_count=2)
         module, repo, refs = fixture['module'], fixture['repo'], fixture['refs'][:2]
         for ref in refs:
@@ -93,6 +93,12 @@ class MultiRefRepairTest(fixtures.ActiveActiveCoordinationTest):
                 self.assertEqual(child.get(key), fixture['parent'].get(key), key)
         self.assertEqual(self.git(repo, 'rev-list', '--count', fixture['parent_tip'] + '..' + tip).stdout.strip(), '1')
         self.run_cli(repo, 'stack', 'push', 'selected', '--dry-run')
+        self.run_cli(repo, 'stack', 'push', 'selected')
+        published_tip, published = self.remote_state(fixture['origin'])
+        self.assertNotEqual(published_tip, tip)
+        self.assertEqual(published['publication_scope'], 'stack:selected')
+        self.assertNotIn('repair_evidence', published)
+        self.assertEqual(module.pending_coordination_publications(repo, repo / '.syncwheel/manifest.json'), [])
 
     def test_multi_ref_repair_non_fast_forward_leaves_state_refs_and_local_state_unchanged(self):
         fixture = self.fixture()
@@ -163,11 +169,9 @@ class MultiRefRepairTest(fixtures.ActiveActiveCoordinationTest):
         module, repo, refs = fixture['module'], fixture['repo'], fixture['refs']
         module.apply_coordination_repair_plan(repo, fixture['manifest'], self.plan(fixture))
         _tip, child = self.remote_state(fixture['origin'])
-        for tamper in ('scope', 'tip', 'count', 'refs'):
+        for tamper in ('tip', 'count', 'refs'):
             changed = copy.deepcopy(child)
-            if tamper == 'scope':
-                changed['publication_scope'] = 'repair-evidence:other'
-            elif tamper == 'tip':
+            if tamper == 'tip':
                 changed['repair_evidence']['refs'][refs[0]]['observedTip'] = 'e' * 40
             elif tamper == 'count':
                 changed['repair_evidence']['refs'][refs[0]]['advanceCommitCount'] = True
@@ -180,6 +184,77 @@ class MultiRefRepairTest(fixtures.ActiveActiveCoordinationTest):
         scalar = self.plan(fixture, [refs[0]])
         module.apply_coordination_repair_plan(repo, fixture['manifest'], scalar)
         self.assertEqual(self.remote_state(fixture['origin'])[1]['repair_evidence']['schemaVersion'], 1)
+
+    def test_multi_ref_repair_evidence_is_inert_outside_its_publication_scope(self):
+        fixture = self.fixture('inert-history')
+        module, repo = fixture['module'], fixture['repo']
+        module.apply_coordination_repair_plan(repo, fixture['manifest'], self.plan(fixture))
+        _tip, child = self.remote_state(fixture['origin'])
+        for scope in ('claims-backfill', 'stack:selected', 'repair-evidence:scalar', '', None):
+            historical = copy.deepcopy(child)
+            historical['publication_scope'] = scope
+            historical['repair_evidence'] = {'schemaVersion': 2, 'refs': 'inert historical data'}
+            with self.subTest(scope=scope):
+                self.assertIs(module.validate_coordination_state(historical), historical)
+        child['repair_evidence'] = {'schemaVersion': 2, 'refs': 'invalid active proof'}
+        with self.assertRaises(module.SyncwheelError):
+            module.validate_coordination_state(child)
+
+    def legacy_backfill_child(self, fixture):
+        """Model the 0.53.22 writer's copy-parent behaviour without running it."""
+        module, repo = fixture['module'], fixture['repo']
+        parent_tip, parent = self.remote_state(fixture['origin'])
+        source_ref = fixture['refs'][-1]
+        claim_ref = module.coordination_claim_ref(source_ref)
+        self.git(repo, 'push', '--no-verify', 'origin', ':' + claim_ref)
+        token = str(uuid.uuid4())
+        with mock.patch.object(module, 'VERSION', '0.53.22'):
+            claim = module.create_coordination_claim_commit(
+                repo, source_ref, 'default', token, None, publication_scope='claims-backfill',
+            )
+        child = copy.deepcopy(parent)
+        child.update(publication_id=str(uuid.uuid4()), parent_state=parent_tip,
+                     created_at=module.iso_utc_now(), syncwheel_version='0.53.22',
+                     installation_id='legacy-fixture', changed_refs={},
+                     publication_scope='claims-backfill', operation_token=token)
+        child['claims'][source_ref] = claim
+        self.assertEqual(child['repair_evidence'], parent['repair_evidence'])
+        tip = module.create_coordination_state_commit(repo, child, parent_tip)
+        state_ref = module.coordination_state_ref(module.coordination_config(fixture['manifest']))
+        self.git(repo, 'push', '--no-verify', '--atomic',
+                 '--force-with-lease=' + state_ref + ':' + parent_tip,
+                 '--force-with-lease=' + claim_ref + ':', 'origin',
+                 claim + ':' + claim_ref, tip + ':' + state_ref)
+        return tip, child
+
+    def test_multi_ref_repair_legacy_backfill_child_allows_publication_and_scalar_repair(self):
+        for action in ('publish', 'repair'):
+            with self.subTest(action=action):
+                fixture = self.fixture('legacy-history-' + action)
+                module, repo = fixture['module'], fixture['repo']
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], self.plan(fixture))
+                legacy_tip, legacy = self.legacy_backfill_child(fixture)
+                config = module.coordination_config(fixture['manifest'])
+                observed = module.read_remote_coordination_state(repo, config, fetch=True)
+                self.assertEqual(observed['tip'], legacy_tip)
+                self.assertEqual(observed['state'], legacy)
+                if action == 'publish':
+                    self.run_cli(repo, 'stack', 'push', 'selected')
+                    tip, published = self.remote_state(fixture['origin'])
+                    self.assertNotEqual(tip, legacy_tip)
+                    self.assertEqual(published['publication_scope'], 'stack:selected')
+                    self.assertNotIn('repair_evidence', published)
+                else:
+                    ref = fixture['refs'][0]
+                    self.advance(fixture, ref, local=False)
+                    plan = self.plan(fixture, [ref])
+                    self.assertEqual(plan['expectedRecordedTip'], legacy['managed_refs'][ref])
+                    self.assertNotEqual(plan['expectedRecordedTip'], legacy['repair_evidence']['refs'][ref]['recordedTip'])
+                    module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                    _tip, repaired = self.remote_state(fixture['origin'])
+                    self.assertEqual(repaired['repair_evidence']['schemaVersion'], 1)
+                    self.assertEqual(repaired['parent_state'], legacy_tip)
+                self.assertEqual(module.coordination_state_from_commit(repo, legacy_tip), legacy)
 
     def test_multi_ref_repair_preserves_digest_then_migrates_or_heals_separately(self):
         for backend in ('state-digest-migration', 'state-digest-heal'):

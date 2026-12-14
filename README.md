@@ -321,11 +321,12 @@ schema 2 with ordered `repairedRefs` and a `refProofs` map; their evidence uses
 schema 2 with a `refs` map and scope `repair-evidence-set:v2`. Older versions
 cannot apply these plans. Earlier state readers treat the new evidence as
 opaque: they can read the unchanged outer state format but do not validate the
-multi-ref proofs. Upgrade coordinating writers before using multi-ref plans. In particular, older
-claims-backfill writers can copy version 2 evidence into a differently scoped
-child that the new validator rejects. Current backfill drops that inherited
-evidence and validates its child before pushing; the repair proof remains in
-the parent history.
+multi-ref proofs. Supporting readers validate version 2 evidence strictly only
+in scope `repair-evidence-set:v2`. Evidence carried into another scope by an
+older writer is inert history: it remains readable and is never used as proof
+for that publication. Current writers remove or replace inherited set evidence;
+backfill validates its child before pushing. The repair proof remains in the
+parent history.
 
 When coordination state still owns a ref that was deleted remotely, use
 `--freeze-backend missing-ref-create-cas`. The reviewed plan requires the ref

@@ -250,12 +250,12 @@ def coordination_snapshot_schema(snapshot):
 
 
 def validate_multi_ref_repair_evidence(state, *, branch_is_valid):
-    evidence = state.get('repair_evidence')
-    if (state.get('publication_scope') != COORDINATION_REPAIR_MULTI_SCOPE
-            and not (isinstance(evidence, dict) and evidence.get('schemaVersion') == COORDINATION_REPAIR_MULTI_SCHEMA)):
+    # Older writers can carry an earlier repair's evidence into another scope.
+    # There it is inert history, never a proof for the current publication.
+    if state.get('publication_scope') != COORDINATION_REPAIR_MULTI_SCOPE:
         return
-    if (state.get('publication_scope') != COORDINATION_REPAIR_MULTI_SCOPE
-            or not isinstance(evidence, dict)
+    evidence = state.get('repair_evidence')
+    if (not isinstance(evidence, dict)
             or evidence.get('schemaVersion') != COORDINATION_REPAIR_MULTI_SCHEMA
             or evidence.get('proof') != COORDINATION_REPAIR_FAST_FORWARD_PROOF
             or not isinstance(evidence.get('planDigest'), str)

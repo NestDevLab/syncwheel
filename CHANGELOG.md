@@ -2,7 +2,7 @@
 
 ## 0.53.25 - 2026-12-14
 
-- Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Upgrade coordinating writers too: current claims backfill removes inherited set evidence and validates its child before publishing; older backfill writers can publish a successor rejected by supporting readers.
+- Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Strict version 2 evidence validation applies only in scope `repair-evidence-set:v2`; evidence inherited by an older writer under another scope remains readable as inert history and is never used as proof. Current writers remove or replace inherited set evidence, and backfill validates its child before publishing.
 
 ## 0.53.24 - 2026-12-14
 

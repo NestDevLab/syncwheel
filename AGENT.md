@@ -144,10 +144,12 @@ Review every proof in the version 2 `refProofs` map, then apply that exact plan.
 One state-only CAS repairs the entire set; missing refs and digest migration/heal
 remain single-ref. Single-ref schema 1 plans remain compatible. Older readers
 can read the outer state but do not validate version 2 evidence; older executors
-cannot apply multi-ref plans. Upgrade coordinating writers too: older claims
-backfill copies version 2 evidence into a new scope that supporting readers
-reject. Current backfill clears inherited set evidence and validates its child
-before publication; the proof remains in the repair parent.
+cannot apply multi-ref plans. Validate version 2 evidence strictly only in scope
+`repair-evidence-set:v2`; under any other scope inherited evidence is inert
+history, never an authorization proof. Children written by older backfill
+writers remain readable. Current writers remove or replace inherited set
+evidence; backfill validates its child before publication. The proof remains
+in the repair parent.
 
 ## Install The Skill
 
