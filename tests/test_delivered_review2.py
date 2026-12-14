@@ -1560,3 +1560,164 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
             finally:
                 child.communicate(timeout=10)
                 if destination.exists(): os.rename(destination, self.worktree)
+
+
+class DeferredDeletionChecksTest(unittest.TestCase):
+    """Small proof tests; no lifecycle or heavy validation is started here."""
+
+    def setUp(self):
+        self.case = fixtures.DeliveredTest()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+
+    def test_unknown_administration_entries_are_named(self):
+        from syncwheel_delivered_checks import administration_hold
+        c = self.case; path = c.worktree(); c.merge(path)
+        admin = Path(c.g(path, 'rev-parse', '--absolute-git-dir'))
+        head = c.g(path, 'rev-parse', 'HEAD')
+        draft = c.g(path, 'commit-tree', head + '^{tree}', '-p', head, '-m', 'private saved draft')
+        for name in ('SAVED_HEAD', 'lint-staged_unstaged.patch', 'NOTES_MERGE_WORKTREE'):
+            entry = admin / name
+            entry.write_text(draft + '\n' if name == 'SAVED_HEAD' else 'unique work')
+            failure = administration_hold(path, admin, retirement.git, retained_root=c.repo)
+            self.assertEqual(failure['code'], 'administration_unknown')
+            self.assertIn(name, failure['remedy'])
+            entry.unlink()
+
+    def test_only_relevant_git_locks_hold(self):
+        from syncwheel_delivered_checks import administration_hold
+        c = self.case; path = c.worktree(); c.merge(path)
+        admin = Path(c.g(path, 'rev-parse', '--absolute-git-dir'))
+        unrelated = c.repo / '.git/unrelated-tool.lock'; unrelated.write_text('')
+        self.assertIsNone(administration_hold(path, admin, retirement.git, retained_root=c.repo))
+        relevant = c.repo / '.git/packed-refs.lock'; relevant.write_text('')
+        self.assertEqual(administration_hold(path, admin, retirement.git, retained_root=c.repo)['code'], 'git_lock')
+
+    def test_current_mypy_database_and_forged_cache_layout(self):
+        import sqlite3
+        from syncwheel_retired_inventory import ignored_inventory
+        c = self.case; path = c.worktree()
+        (path / '.gitignore').write_text((path / '.gitignore').read_text() + '.mypy_cache/\n')
+        cache = path / '.mypy_cache/3.12'; cache.mkdir(parents=True)
+        with sqlite3.connect(cache / 'cache.db') as database:
+            database.execute('create table fixture (value text)')
+        self.assertIsNone(ignored_inventory(path, retirement.git)[1])
+        notes = cache / 'important/notes.data.json'; notes.parent.mkdir(); notes.write_text('WORK')
+        self.assertIn('notes.data.json', ignored_inventory(path, retirement.git)[1]['remedy'])
+
+    def test_history_retained_in_common_branch_reflog_is_not_unique(self):
+        from syncwheel_delivered_checks import administration_hold
+        c = self.case; path = c.worktree()
+        original = c.g(path, 'rev-parse', 'HEAD')
+        c.g(path, 'commit', '-q', '--amend', '-m', 'amended', env=OLD); c.merge(path)
+        admin = Path(c.g(path, 'rev-parse', '--absolute-git-dir'))
+        self.assertIn(original, c.g(path, 'reflog', 'show', '--format=%H', 'refs/heads/feature'))
+        self.assertIsNone(administration_hold(path, admin, retirement.git, retained_root=c.repo))
+
+    def test_lossy_clean_filter_compares_checkout_bytes(self):
+        from syncwheel_delivered_checks import checkout_bytes_hold
+        c = self.case; path = c.worktree()
+        c.g(path, 'config', 'filter.strip.clean', "sed '/^OUTPUT/d'")
+        (path / '.gitattributes').write_text('*.nb filter=strip\n')
+        (path / 'experiment.nb').write_text('cell\nOUTPUT expensive result\n')
+        c.g(path, 'add', '.'); c.g(path, 'commit', '-qm', 'filtered notebook', env=OLD)
+        self.assertEqual(c.g(path, 'status', '--porcelain'), '')
+        failure = checkout_bytes_hold(path, retirement.git)
+        self.assertEqual(failure['code'], 'filtered_working_bytes')
+        self.assertIn('experiment.nb', failure['remedy'])
+        (path / 'experiment.nb').write_text('cell\n')
+        self.assertIsNone(checkout_bytes_hold(path, retirement.git))
+
+    def test_fetch_head_and_sparse_configuration_do_not_hold(self):
+        from syncwheel_delivered_checks import administration_hold
+        c = self.case; path = c.worktree(); c.merge(path)
+        admin = Path(c.g(path, 'rev-parse', '--absolute-git-dir'))
+        (admin / 'FETCH_HEAD').write_text('obsolete fetch observation\n')
+        (admin / 'config.worktree').write_text('[core]\n sparseCheckout = true\n sparseCheckoutCone = false\n[index]\n sparse = false\n')
+        self.assertIsNone(administration_hold(path, admin, retirement.git, retained_root=c.repo))
+        (admin / 'config.worktree').write_text('[custom]\n saved = private\n')
+        failure = administration_hold(path, admin, retirement.git, retained_root=c.repo)
+        self.assertIn('custom.saved', failure['remedy'])
+
+    def test_nested_packages_and_newer_files_are_inventory_evidence(self):
+        from syncwheel_retired_inventory import ignored_inventory
+        c = self.case; path = c.worktree()
+        root = path / 'node_modules'; root.mkdir()
+        marker = root / '.package-lock.json'; marker.write_text('{}')
+        os.utime(marker, ns=(1_000_000_000, 1_000_000_000))
+        (root / '.yarn-state.yml').write_text('metadata')
+        for name in ('lib/package.json', 'lib/node_modules/shipped-fixture.txt',
+                     '.vite/deps/react.js', '.prisma/client/package.json'):
+            file = root / name; file.parent.mkdir(parents=True, exist_ok=True); file.write_text('{}')
+        inventory, failure = ignored_inventory(path, retirement.git)
+        self.assertIsNone(failure)
+        self.assertEqual([entry['path'] for entry in inventory], ['node_modules'])
+        self.assertIn('node_modules/lib/node_modules/shipped-fixture.txt', inventory[0]['newer_files'])
+        for name in ('credentials.json', 'secrets.yaml', '.npmrc', '.envrc', 'id_rsa.bak', 'private.key~'):
+            file = root / 'lib' / name; file.write_text('keep')
+            _, failure = ignored_inventory(path, retirement.git)
+            self.assertIn(name, failure['remedy'])
+            file.unlink()
+
+
+class DeferredFingerprintTest(unittest.TestCase):
+    def test_stat_fingerprint_detects_changes_without_following_links(self):
+        import tempfile
+        from syncwheel_delivered_checks import fingerprint, fingerprint_changes
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'work'; root.mkdir()
+            outside = Path(directory) / 'outside'; outside.mkdir(); (outside / 'private').write_text('keep')
+            (root / 'link').symlink_to(outside, target_is_directory=True)
+            (root / 'file').write_text('before')
+            before = fingerprint(root)
+            self.assertNotIn('link/private', before['entries'])
+            (root / 'file').write_text('after work')
+            changes = fingerprint_changes(before, fingerprint(root))
+            self.assertIn('file', changes['paths'])
+
+    def test_process_scanner_reads_foreign_namespace_mount_coordinates(self):
+        import tempfile
+        import syncwheel_retire_copy as processes
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory); root = base / 'work tree'; root.mkdir()
+            proc = base / 'proc'; process = proc / '123'
+            (process / 'ns').mkdir(parents=True); (process / 'fd').mkdir()
+            (proc / 'self/ns').mkdir(parents=True)
+            (proc / 'self/ns/mnt').symlink_to('mnt:[1]')
+            (process / 'ns/mnt').symlink_to('mnt:[2]')
+            (process / 'cwd').symlink_to('/workspace')
+            (process / 'root').symlink_to('/')
+            info = root.stat(); dev = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
+            (proc / 'self/mountinfo').write_text(f'1 0 {dev} / / rw - ext4 fixture rw\n')
+            (process / 'mountinfo').write_text(f'1 0 {dev} / / rw - ext4 fixture rw\n')
+            self.assertIsNone(processes.inspect_lane_users(root, proc)['code'])
+            escaped = str(root).replace(' ', '\\040')
+            (process / 'mountinfo').write_text(f'2 1 {dev} {escaped} /workspace rw - ext4 fixture rw\n')
+            result = processes.inspect_lane_users(root, proc)
+            self.assertEqual(result['code'], 'visible_process')
+            self.assertIn('123', result['remedy'])
+
+    def test_unwritable_directory_is_found_by_the_stat_pass(self):
+        import tempfile
+        from syncwheel_delivered_checks import fingerprint
+        if os.geteuid() == 0:
+            self.skipTest('root can write through mode permissions')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'work'; root.mkdir()
+            protected = root / 'generated'; protected.mkdir(); protected.chmod(0o555)
+            try:
+                with self.assertRaises(PermissionError): fingerprint(root, writable=True)
+            finally: protected.chmod(0o755)
+
+    def test_namespace_specific_bind_mount_is_use_but_shared_host_root_is_not(self):
+        import tempfile
+        import syncwheel_retire_copy as processes
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'work'; root.mkdir()
+            info = root.stat(); dev = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
+            host = [(dev, '/', '/')]
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root), '/workspace')]), {str(root)})
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root.parent), '/workspace')]), {str(root)})
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root / 'child'), '/workspace')]), {str(root)})
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/')]), set())
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/host')]), {str(root)})

@@ -38,6 +38,8 @@ py-modules = [
   "syncwheel_desks",
   "syncwheel_worktrees",
   "syncwheel_delivered",
+  "syncwheel_delivered_checks",
+  "syncwheel_retired_inventory",
   "syncwheel_delivered_inventory",
   "syncwheel_worktree_policy",
   "syncwheel_policy",

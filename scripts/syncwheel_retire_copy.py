@@ -696,6 +696,40 @@ def inspect_lane_users(path, proc_root=Path('/proc')):
     return inspect_lane_users_many([root], proc_root)[root]
 
 
+def process_mounts(path):
+    """Filesystem coordinates, rather than namespace-specific path spellings."""
+    def decode(value):
+        return os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), os.fsencode(value)))
+    with path.open(errors='surrogateescape') as stream:
+        return [(fields[2], decode(fields[3]), decode(fields[4]))
+                for line in stream if len(fields := line.split()) >= 7 and '-' in fields]
+
+
+def namespace_mount_users(roots, own_mounts, mounts):
+    exposed = set()
+    for root in roots:
+        available = Path(root)
+        while not available.exists() and available != available.parent:
+            available = available.parent
+        info = available.stat()
+        device = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
+        containing = [(origin, point) for dev, origin, point in own_mounts
+                      if dev == device and (root == point or root.startswith(point.rstrip('/') + '/'))]
+        if not containing:
+            raise OSError('host mount coordinates unavailable')
+        origin, point = max(containing, key=lambda mount: len(mount[1]))
+        physical = os.path.normpath(origin.rstrip('/') + '/' + os.path.relpath(root, point))
+        for dev, source, target in mounts:
+            # Sharing a normal root filesystem is not use of every path in it.
+            # Specific bind mounts retain access even after the host rename.
+            if dev != device or (source == '/' and target == '/'):
+                continue
+            if (source == physical or source.startswith(physical.rstrip('/') + '/')
+                    or physical.startswith(source.rstrip('/') + '/')):
+                exposed.add(root)
+    return exposed
+
+
 def inspect_lane_users_many(paths, proc_root=Path('/proc')):
     """Scan once, matching filesystem path strings on component boundaries."""
     roots = tuple(dict.fromkeys(os.path.realpath(os.fspath(path)) for path in paths))
@@ -709,6 +743,11 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
     common_prefix = common.rstrip('/') + '/'
     unknown = None
     seen = False
+    try:
+        own_namespace = os.readlink(proc_root / 'self/ns/mnt')
+        own_mounts = process_mounts(proc_root / 'self/mountinfo')
+    except OSError:
+        own_namespace, own_mounts = None, None
 
     def finish():
         reason = unknown or (None if seen else 'restore a usable /proc process inventory before retirement')
@@ -758,6 +797,17 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
                 return None
 
         try:
+            namespace = observe(lambda: os.readlink(process / 'ns/mnt'))
+            if namespace and namespace != own_namespace:
+                mounts = observe(lambda: process_mounts(process / 'mountinfo'))
+                if mounts is not None:
+                    if own_mounts is None:
+                        unknown = 'restore host mount visibility before retirement'
+                    else:
+                        for root in namespace_mount_users(roots, own_mounts, mounts):
+                            results[root].update(code='visible_process', remedy=f'stop process {process.name} whose mount namespace exposes the worktree')
+                        if all(result['code'] == 'visible_process' for result in results.values()):
+                            return finish()
             for name in ('cwd', 'root'):
                 target = observe(lambda: os.readlink(process / name))
                 if target and mark(target, f'stop process {process.name} using the worktree first'):
