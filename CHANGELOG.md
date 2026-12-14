@@ -27,6 +27,11 @@
   tip receipts after interrupted ref creation, release only owned locks on
   refusal, and escape undecodable diagnostic paths.
 
+- Repeat mutable local proofs after each final process scan, retaining late
+  submodule state, nested repositories, hidden edits and new reflog-only work.
+  Isolate completed-record failures and release matching own locks on unknown
+  delivery retries; share diagnostic text escaping.
+
 ## 0.53.24 - 2026-12-14
 
 - Add digest-bound, explicit per-commit acceptance of published superseded journal snapshots when exact historical blob proof is unavailable. Preview every unproven postimage, require the exact full-SHA set and a reason, preserve the recover route when nothing is published, exclude detectable self remotes, and reject local-only content and stale content plans. Report qualified remote refs without binding their list into the digest, show pending work archives in previews, recheck publication and backup reachability before accepted alignment, and retain private decision and recovery evidence including gitlinks and deletions. Exact blob/mode proof and non-forced publication remain unchanged.

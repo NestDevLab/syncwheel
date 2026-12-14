@@ -193,9 +193,14 @@ or descriptor that disappears during the scan is skipped. A positive match
 holds, and an unusable `/proc` holds as `in_use_unknown`. Limited visibility is
 not proof that inaccessible processes are inactive.
 
-Before removal, run the fresh process scan first, then the ignored-file check
-and status as the last calls before Git removal. No scan or ledger write sits
-between those file observations and removal. Release Syncwheel's own
+Before removal, run the fresh process scan first, then repeat all mutable local
+proofs: worktree registration and HEAD, reflog, owner/coordination gates, nested
+repositories, recursively proven submodule contents, refs and stashes, and the
+fresh-index comparison that detects skip-worktree and assume-unchanged edits.
+A newly observed reflog-only commit holds this attempt; a new preview anchors it
+through the normal lifecycle. This recheck does not perform another process
+scan. End with ignored content and Git status as the last calls before removal;
+no scan or ledger write sits between those last file observations and removal. Release Syncwheel's own
 Git worktree lock and first try plain `git worktree remove`, preserving Git's
 native dirt and foreign-lock checks. Force is allowed only after Git specifically
 refuses submodule removal, with another full proof under the owned lock and a
@@ -203,7 +208,11 @@ fresh final probe. A single force cannot override a newly acquired foreign lock.
 The durable `removal` result records whether force was used and why. Cooperative
 writers are protected by ownership and visibility checks; an uncooperative writer
 can still race after the final observation, especially on the forced submodule
-path. No filesystem-wide atomic snapshot or cross-user visibility is claimed.
+path. The repeated local proofs are sequential, not atomic: an uncooperative
+writer can change an earlier observed submodule while a later proof runs. The
+post-process-scan interval through the removal invocation is measured on clean
+plain and submodule fixtures; it is an observation, not a guaranteed time bound.
+No filesystem-wide atomic snapshot or cross-user visibility is claimed.
 
 One removal error is reported with completed results and a nonzero exit; other
 items still run. If Git removed registration but left a folder, the dedicated
@@ -223,3 +232,9 @@ refusals and errors. If a matching unfinished operation is held by the plan,
 apply can release its stale own token without retiring the held folder. Preview
 never releases a lock; foreign tokens stay intact. Diagnostic text escapes
 undecodable filesystem bytes, including on strict UTF-8 output streams.
+
+A matching unfinished operation can release its own stale lock on apply even
+when delivery evidence is currently unknown; preview still changes nothing.
+Completed-record observations are isolated per item. Apply reports a refused or
+unreadable completed record in `failures` and continues with the remaining items,
+retaining the refused registry entry for retry.

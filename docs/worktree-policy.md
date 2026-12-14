@@ -190,3 +190,10 @@ Own locks are released on refusal/error and matching held retries; foreign locks
 are retained. Reflog recovery records only graph tips and resumes from refs that
 were created before an interrupted ledger event. Text diagnostics escape
 undecodable paths.
+
+After the fresh process scan, repeat mutable local proofs, including recursive
+submodule recovery, nested repositories, hidden working edits, HEAD and reflog.
+Finish with ignored files and status; new reflog-only commits hold for another
+preview and anchoring attempt. No second process scan is needed. Matching own
+locks can be released on unknown delivery retries, and unreadable completed
+records are reported per item without stopping unrelated observations.

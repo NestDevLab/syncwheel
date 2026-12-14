@@ -25,6 +25,10 @@ from syncwheel_manifest import (
     require_stack, safe_ref_segment,
 )
 
+def escape_diagnostic_text(value):
+    return str(value).encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover
@@ -648,10 +652,10 @@ class GovernedWorktrees:
             if not lane['code']:
                 continue
             label = lane['id'] or lane['branch'] or lane['path']
-            lines.append(
-                f"governed worktree {label}: {lane['code']}; {lane['remedy']}".encode('utf-8', 'backslashreplace').decode('utf-8')
-                + (f"; delivery hint: {lane['delivery_hint']['remedy']}".encode('utf-8', 'backslashreplace').decode('utf-8') if lane.get('delivery_hint') else '')
-            )
+            lines.append(escape_diagnostic_text(
+                f"governed worktree {label}: {lane['code']}; {lane['remedy']}"
+                + (f"; delivery hint: {lane['delivery_hint']['remedy']}" if lane.get('delivery_hint') else '')
+            ))
         return lines
 
     def emit_governed_worktree_warnings(self, manifest, json_mode=False, manifest_path=None, *, lanes=None):

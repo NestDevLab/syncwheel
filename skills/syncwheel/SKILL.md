@@ -973,3 +973,10 @@ without another slow observation. Record only reflog graph tips; recover refs
 from the exact unfinished operation prefix after interruption and list them in
 text output. Release only verified own lock tokens on refusal/error, including
 matching held retries; previews retain locks. Escape undecodable diagnostic paths.
+
+After the final process scan, repeat mutable local proofs without rescanning
+processes: nested repositories, recursive submodule contents/refs/stashes, hidden
+working edits via a fresh index, HEAD and reflog. Hold new reflog-only commits for
+normal preview/anchoring; finish with ignored files and status. Unknown delivery
+retries may release only their verified own token. Observe completed records per
+item and report refusals as failures rather than silently skipping them.

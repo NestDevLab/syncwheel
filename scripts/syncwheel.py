@@ -237,6 +237,7 @@ from syncwheel_coordination_state import (
 from syncwheel_manifest import coordination_state_ref
 
 from syncwheel_worktrees import (
+    escape_diagnostic_text,
     GovernedWorktrees,
     GOVERNED_WORKTREE_LOCK_STALE_SECONDS,
     GOVERNED_WORKTREE_LOCK_TIMEOUT_SECONDS,
@@ -10457,7 +10458,7 @@ def coordination_gc_preview(repo_root, manifest, fetch):
 
 def print_path_safe(*values, **kwargs):
     """Keep diagnostic text valid even on a strict UTF-8 output stream."""
-    print(*(str(value).encode('utf-8', 'backslashreplace').decode('utf-8') for value in values), **kwargs)
+    print(*(escape_diagnostic_text(value) for value in values), **kwargs)
 
 
 def command_gc(args):
