@@ -590,12 +590,31 @@ class JournalWorkflow:
         repo_root = self.repository.root
         if self.repository.current_branch(repo_root) != branch or self.repository.tip(repo_root, 'HEAD') != before:
             raise SyncwheelError('journal branch changed during recovery; STOP')
-        # Two-tree checkout refuses dirty overlaps and untracked obstructions itself.
-        self.repository.command(repo_root, 'read-tree', '-m', '-u', before, after)
-        moved = self.repository.command(repo_root, 'update-ref', f'refs/heads/{branch}', after, before, check=False)
-        if moved.returncode:
-            self.repository.command(repo_root, 'read-tree', '-m', '-u', after, before)
-            raise SyncwheelError('journal recovery ref lease lost; checkout restored: ' + moved.stderr.strip())
+        with self.index_lock() as (index_path, index_lock):
+            env = {'GIT_INDEX_FILE': str(index_lock)}
+            # Snapshot indexes can have empty stat caches. Refresh a private copy
+            # only after replay succeeds, preserving real index bytes on refusal.
+            refreshed = self.repository.command(
+                repo_root, 'update-index', '-q', '--refresh', env=env, check=False,
+            )
+            if refreshed.returncode not in (0, 1):
+                raise SyncwheelError('journal recovery index refresh failed: ' + refreshed.stderr.strip())
+            # Two-tree checkout still refuses dirty overlaps and obstructions.
+            self.repository.command(repo_root, 'read-tree', '-m', '-u', before, after, env=env)
+            moved = self.repository.command(repo_root, 'update-ref', f'refs/heads/{branch}', after, before, check=False)
+            if moved.returncode:
+                self.repository.command(repo_root, 'read-tree', '-m', '-u', after, before, env=env)
+                raise SyncwheelError('journal recovery ref lease lost; checkout restored: ' + moved.stderr.strip())
+            try:
+                os.replace(index_lock, index_path)
+            except OSError as exc:
+                rolled_back = self.repository.command(
+                    repo_root, 'update-ref', f'refs/heads/{branch}', before, after, check=False,
+                )
+                if rolled_back.returncode:
+                    raise SyncwheelError('journal recovery index alignment and ref rollback failed; STOP') from exc
+                self.repository.command(repo_root, 'read-tree', '-m', '-u', after, before, env=env)
+                raise SyncwheelError('journal recovery index alignment failed; branch rolled back') from exc
 
     def prefix_absorbed(self, first, last, tip):
         """Whether the net change of the snapshots ``first``..``last`` is already on ``tip``.

@@ -676,6 +676,30 @@ class JournalModeTest(unittest.TestCase):
         self.assertIsNone(result['expected_remote_tip'])
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/journal').split()[0], head)
 
+    def test_recover_ref_rejection_preserves_unrefreshed_index_and_checkout(self):
+        (self.repo / 'local.txt').write_text('local\n')
+        self.cli('journal', 'snapshot', '--apply')
+        head = self.git('rev-parse', 'HEAD')
+        self.publish_from_other_clone({'remote.txt': 'remote\n'})
+        index = (self.repo / '.git' / 'index').read_bytes()
+        module = self.load_module()
+        manifest, _ = module.load_manifest(self.repo)
+        real_git = module.git
+
+        def reject_ref(repo_root, *args, **kwargs):
+            if args[:2] == ('update-ref', 'refs/heads/journal'):
+                return subprocess.CompletedProcess([], 1, '', 'injected ref rejection')
+            return real_git(repo_root, *args, **kwargs)
+
+        with mock.patch.object(module, 'git', side_effect=reject_ref):
+            with self.assertRaisesRegex(module.SyncwheelError, 'ref lease lost'):
+                module.journal_recover(self.repo, manifest, apply=True)
+
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual((self.repo / '.git' / 'index').read_bytes(), index)
+        self.assertEqual((self.repo / 'local.txt').read_text(), 'local\n')
+        self.assertFalse((self.repo / 'remote.txt').exists())
+
     def test_publish_nothing_to_publish_never_pushes_or_moves_head(self):
         module = self.load_module()
         manifest, _ = module.load_manifest(self.repo)
