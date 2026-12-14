@@ -400,7 +400,7 @@ Missing delivered lanes can close their records when created before the merge;
 registered desks can retire present or absent folders through exact identity and
 registry proofs. Keep any pending desk release with `stack release-desk`.
 Journal admission excludes ledger metadata even without configured exclusions.
-Submodules need recursive clean-state and published-ref proofs. Retry interrupted
+Initialized submodules and non-empty worktree modules administration always hold. Retry interrupted
 retirement with the same selection; intent/terminal receipts preserve recovery.
 See [the full safety contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
 
@@ -971,21 +971,20 @@ HEAD-reflog-only commits with durable recovery refs unless the kept branch's
 reflog already retains them. Submodule reflogs need external recovery. Permission
 denied for any user's process is reported once per run as limited visibility;
 disappearing process/descriptor observations are skipped. Positive use and an
-unusable `/proc` hold cleanup. Plain Git removal is
-preferred. Force is limited to Git's submodule refusal with renewed proofs, and
-the result records it. A remaining unregistered folder needs explicit recovery;
-do not remove it with a raw recursive-delete fallback.
+unusable `/proc` hold cleanup. Never force delivered removal. Preserve remaining
+unregistered folders for explicit recovery; never recursively delete them.
 
-Delivered planning scans processes once for all matched paths. On apply, scan
-processes freshly before the last ignored-file and status calls, then remove
-without another slow observation. Record only reflog graph tips; recover refs
-from the exact unfinished operation prefix after interruption and list them in
-text output. Release only verified own lock tokens on refusal/error, including
-matching held retries; previews retain locks. Escape undecodable diagnostic paths.
-
-After the final process scan, repeat mutable local proofs without rescanning
-processes: nested repositories, recursive submodule contents/refs/stashes, hidden
-working edits via a fresh index, HEAD and reflog. Hold new reflog-only commits for
-normal preview/anchoring; finish with ignored files and status. Unknown delivery
-retries may release only their verified own token. Observe completed records per
-item and report refusals as failures rather than silently skipping them.
+Preview lists recognised cache inventories with counts and bytes. Preserve loose
+ignored files and private-looking names even inside real packages; templates are
+allowed. Symlinks are not traversed. Intent and receipt bind the inventory digest.
+Apply records a random destination inside a private sibling directory on the same
+filesystem, then renames atomically and repairs registration under the exact own
+lock. Keep it until immediately before plain Git removal; never override a
+foreign lock. Missing administration holds without rebuilding. Scan the moved folder first, including mapped
+files, and repeat every local proof. Changed/unreadable evidence moves back and
+holds; a reappeared original keeps both folders untouched. Interrupted operations
+report both paths and resume only via explicit `gc --apply --delivered`, restoring
+before a new preview. Plain gc and automatic preflights leave moved aliases alone.
+Report scan overhead. A local merge receipt plus reachable fetched target still
+qualifies during GitHub failure; without a receipt, retain the worktree. A process
+that cannot be inspected or discovers the private new path is not covered.

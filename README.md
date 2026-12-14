@@ -534,6 +534,22 @@ startup state. They do not start update maintenance or clean up stale authorizat
 validation can still calculate projections using temporary Git objects and
 checkouts; explicit fetch remains a separate, requested operation.
 
+Delivered worktrees can be previewed with `gc --delivered` and retired with
+`gc --apply --delivered`, retaining branches and remote refs. A local successful
+merge receipt plus a reachable fetched delivery target still qualifies during
+GitHub failure; without a receipt, the worktree stays. Initialized submodules and
+non-empty submodule administration always hold. Generated ignored content is
+inventoried by cache root with counts and bytes; loose/private-looking files hold.
+Apply uses a recoverable atomic rename into a private sibling directory under
+its own lock, repairs Git registration, then
+scans process use (including mapped files) and repeats every local proof. Changed
+or unreadable evidence moves back and holds. A reappeared original keeps both
+folders. Interrupted moves report both paths; resume explicitly with
+`gc --apply --delivered` and preview again. Prune skips the locked administration;
+missing administration holds without rebuilding. No forced removal is used. A process
+that cannot be inspected or discovers the private new path is not covered.
+See the [retirement contract](docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+
 To retire a known dead or abandoned lane deliberately, preview the operation
 first and provide a durable reason:
 

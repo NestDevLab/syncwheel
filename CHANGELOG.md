@@ -2,11 +2,20 @@
 
 ## 0.54.0
 
+- Retain every initialized submodule and non-empty submodule administration; remove
+  the forced retirement retry. Inventory recognised generated ignored files and
+  preserve loose/private-looking content, including inside packages.
+- Rename atomically under the own lock into a private sibling directory and repair
+  registration before re-proving retirement; retain administration across prune,
+  scan mapped files, retain late attached/detached work, restore on changed proof,
+  and expose both paths for interrupted moves. Local merge receipts and a reachable
+  fetched target remain sufficient when GitHub is unavailable.
+
 - Add exact-PR delivered worktree retirement through `gc`, preserving branches and
   remote refs across ordinary, active-active and journal repositories.
 - Report delivered candidates, holds and unknown evidence in JSON and text;
   support delivered-only and named-lane apply, local-only evidence, old roots,
-  detached recovery, recursive submodule proofs and resumable local receipts.
+  detached recovery, conservative submodule holds and resumable local receipts.
 - Keep previews free of repository writes and unrelated expired lanes untouched.
 - Reserve Syncwheel ledger metadata from journal admission even when journal
   excludes are empty (behaviour change).
@@ -27,8 +36,8 @@
   tip receipts after interrupted ref creation, release only owned locks on
   refusal, and escape undecodable diagnostic paths.
 
-- Repeat mutable local proofs after each final process scan, retaining late
-  submodule state, nested repositories, hidden edits and new reflog-only work.
+- Repeat mutable local proofs after process scans, retaining nested repositories,
+  hidden edits and new reflog-only work.
   Isolate completed-record failures and release matching own locks on unknown
   delivery retries; share diagnostic text escaping.
 

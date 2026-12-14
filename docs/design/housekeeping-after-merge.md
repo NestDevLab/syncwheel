@@ -96,14 +96,12 @@ protected until their recorded lease timestamp passes, even with `expiry: off`.
 Ignored caches allowed for regeneration are `__pycache__`, `*.pyc`, `.pytest_cache`,
 `.mypy_cache`, `.ruff_cache`, and `node_modules`.
 
-Initialized submodules are checked recursively: no local changes, valuable ignored
-files, stashes or operations, and every local ref and HEAD reachable from
-remote-tracking refs, including annotated tag objects. Otherwise
-`submodule_recovery_required` retains the worktree.
-The full proof is repeated under the retirement lock before removal; the final
-status and process probe follows immediately before Git removes the worktree.
-Plain removal is preferred; only Git's submodule refusal permits a forced retry
-with another full proof. Detached HEAD first receives a local recovery ref.
+Every initialized submodule, and any non-empty per-worktree `modules/` directory,
+is held as `submodule_recovery_required`, including deinitialized submodules.
+Preserve their administration outside this worktree before retrying. Uninitialized
+submodules with no local data are allowed through the proof; Git can still refuse
+the atomic move or subsequent repair. Worktree-specific refs and configuration are held too.
+Detached HEAD first receives a local recovery ref. Removal never uses force.
 
 Retirement removes only the directory and its Git registration. Local branches
 and remote refs stay; no push is performed. Delivered lanes take precedence over
@@ -142,7 +140,7 @@ make every checkpoint resumable, including after folder removal.
 A run reads merge facts and updated delivery targets once, before taking the
 registry lock. Immediately before each removal it repeats only local proofs.
 Deinitialized submodule data remaining under the worktree administration's
-`modules/` is held unless it maps to a checked and proven submodule. Worktree-local
+`modules/` is always held, even without an initialized checkout. Worktree-local
 `refs/worktree/*` and `refs/bisect/*` must be preserved before retirement.
 
 Plain `gc --apply` retains startup adoption/preflight/manifest-recovery checks,
@@ -177,15 +175,13 @@ commit graph, and recorded in
 operation prefix, recovering a ref created just before its event was interrupted.
 Text output lists every recovery ref. Commits already retained by the
 kept branch's own reflog need no extra anchor, including amended or rebased
-predecessors. Anchoring failures hold. Submodule administration is removed with
-the worktree, so its branch reflogs do not count as retained history: reflog-only
-submodule commits still require external recovery before retirement. A failed Git
+predecessors. Anchoring failures hold. Submodule administration always holds retirement; its side-branch reflogs can contain the only copy of local work. A failed Git
 worktree enumeration is unknown, never evidence that a folder is unregistered.
 
-Process checks cover cwd, root and open file descriptors. Planning scans `/proc`
+Process checks cover cwd, root, open file descriptors and memory-mapped files. Planning scans `/proc`
 once for all delivery-matched subjects, using path strings with component
-boundaries. Apply defers process checks to one fresh scan per removal attempt
-(or record-only closure), without repeating them in intermediate full proofs. Permission-denied
+boundaries. Apply scans freshly at the original and moved paths, or once for record-only
+closure, without repeating scans in intermediate full proofs. Permission-denied
 observations for any user do not hold; their distinct process count is reported
 once per run as `process_visibility.unreadable_processes` and in text. The
 existing `unreadable_other_users` field counts its foreign-user subset. A process
@@ -193,48 +189,47 @@ or descriptor that disappears during the scan is skipped. A positive match
 holds, and an unusable `/proc` holds as `in_use_unknown`. Limited visibility is
 not proof that inaccessible processes are inactive.
 
-Before removal, run the fresh process scan first, then repeat all mutable local
-proofs: worktree registration and HEAD, reflog, owner/coordination gates, nested
-repositories, recursively proven submodule contents, refs and stashes, and the
-fresh-index comparison that detects skip-worktree and assume-unchanged edits.
-A newly observed reflog-only commit holds this attempt; a new preview anchors it
-through the normal lifecycle. This recheck does not perform another process
-scan. End with ignored content and Git status as the last calls before removal;
-no scan or ledger write sits between those last file observations and removal. Release Syncwheel's own
-Git worktree lock and first try plain `git worktree remove`, preserving Git's
-native dirt and foreign-lock checks. Force is allowed only after Git specifically
-refuses submodule removal, with another full proof under the owned lock and a
-fresh final probe. A single force cannot override a newly acquired foreign lock.
-The durable `removal` result records whether force was used and why. Cooperative
-writers are protected by ownership and visibility checks; an uncooperative writer
-can still race after the final observation, especially on the forced submodule
-path. The repeated local proofs are sequential, not atomic: an uncooperative
-writer can change an earlier observed submodule while a later proof runs. The
-post-process-scan interval through the removal invocation is measured on clean
-plain and submodule fixtures; it is an observation, not a guaranteed time bound.
-No filesystem-wide atomic snapshot or cross-user visibility is claimed.
+Ignored content is enumerated and proven, not accepted from its ancestor's name.
+Python bytecode needs a compiled header; standalone `.pyc` needs adjacent source.
+Tool caches must have recognised layouts. Dependencies need package manifests
+(including scoped/pnpm packages), package-manager metadata, `.bin` or `.cache`.
+Loose files and non-package folders hold. Environment/private-key/keystore/database/
+dump names hold even in packages; environment templates are allowed. Symlinks are
+inventoried and removed as links, without traversing targets. Text/JSON previews
+list every cache root with counts and bytes. Intent and receipt retain digests;
+any inventory difference after the move holds.
 
-One removal error is reported with completed results and a nonzero exit; other
-items still run. If Git removed registration but left a folder, the dedicated
-`retirement_folder_remaining` hold requires preserving its contents and explicitly
-reconciling that folder before retrying. No raw directory deletion is attempted.
-Automatic gc in sync/publish conservatively excludes locally evidenced delivered
-branches from tombstone and backup deletion, without resuming completed intents.
+A successful local merge receipt with its prepared plan and a merge commit
+reachable from the fetched target still qualifies if GitHub observation fails.
+Without that receipt, failed forge observation keeps the worktree.
 
-Every gc caller also consults local merge facts and branch-kept terminal
-receipts, even when no worktree record remains. Later gc runs preserve these
-branches and exclude them from tombstone and backup deletion. Path observations
-use lossless decoding; an individual planning error holds that item while other
-items remain observable.
+Before moving, repeat all local proofs and durably record original path, random
+destination and operation. Keep the exact own lock throughout one atomic rename
+into a user-only sibling directory on the same filesystem, then use
+`git worktree repair` to update registration. Verify token and administration
+identity before and after the move. Locked administration survives native prune,
+including `--expire now`, during a half-completed rename. A rename error retains
+the original folder. No copies, forced moves or administration rebuilds are used.
+At the destination, scan processes first, including memory mappings; report
+`process_visibility.scan_seconds` and the extra destination scans separately as
+`process_visibility.moved_scan_seconds`. Then repeat HEAD/branch, HEAD reflog, status,
+fresh index/hidden edits, stash, operations, nested repositories, submodules and
+ignored inventory. Only unchanged evidence permits releasing the own lock immediately before plain
+`git worktree remove`; a newly acquired foreign lock is never overridden.
+On changed or unreadable evidence, atomically rename back and repair under the
+same lock, then hold. If the original reappears,
+touch neither folder and report both locations. A late attached commit also holds.
 
-Apply releases only the operation's verified own lock in `finally`, including
-refusals and errors. If a matching unfinished operation is held by the plan,
-apply can release its stale own token without retiring the held folder. Preview
-never releases a lock; foreign tokens stay intact. Diagnostic text escapes
-undecodable filesystem bytes, including on strict UTF-8 output streams.
+An interrupted move is a pending retirement alias, not a foreign worktree.
+`gc`, status and worktree diagnostics report both paths and the explicit resume
+command. Only `gc --apply --delivered` restores it (using `worktree repair` after
+a half-completed native rename); preview again after restoration. Plain gc and
+automatic preflights never move or remove pending aliases. Unknown or partially
+removed folders require recovery, never a recursive-delete fallback. If administration is missing,
+hold explicitly and preserve the folder for recovery; never recreate administration
+from an earlier copy. Relative `.git` pointers must repair successfully or the
+folder returns to its original location.
 
-A matching unfinished operation can release its own stale lock on apply even
-when delivery evidence is currently unknown; preview still changes nothing.
-Completed-record observations are isolated per item. Apply reports a refused or
-unreadable completed record in `failures` and continues with the remaining items,
-retaining the refused registry entry for retry.
+The proofs are sequential. A process that cannot be inspected, or a program that
+discovers and writes at the new private path, is not covered. No filesystem-wide
+atomic snapshot or cross-user visibility is claimed.

@@ -184,16 +184,17 @@ anchored before removal unless the kept branch's reflog already retains them;
 submodule reflogs require external recovery. Later gc runs retain branches
 covered by branch-kept receipts even after their worktree records are gone.
 
-Delivered planning scans process use once across all matched paths. Each apply
-removal attempt scans freshly before its last ignored-file and status checks.
-Own locks are released on refusal/error and matching held retries; foreign locks
-are retained. Reflog recovery records only graph tips and resumes from refs that
-were created before an interrupted ledger event. Text diagnostics escape
-undecodable paths.
+Delivered planning scans processes once for all matched paths. Apply repeats the
+original proofs, records a private move intent, renames atomically under its own lock, repairs registration, and scans
+again at the destination (including memory-mapped files) before repeating every
+local proof. Cache inventories include counts, sizes and digests in previews,
+intent and receipt; changes hold. Initialized submodules and non-empty native
+`modules/` administration always hold. No forced removal is available.
 
-After the fresh process scan, repeat mutable local proofs, including recursive
-submodule recovery, nested repositories, hidden working edits, HEAD and reflog.
-Finish with ignored files and status; new reflog-only commits hold for another
-preview and anchoring attempt. No second process scan is needed. Matching own
-locks can be released on unknown delivery retries, and unreadable completed
-records are reported per item without stopping unrelated observations.
+Changed/unreadable evidence moves back and holds under the same lock. Native prune skips locked administration throughout
+the rename/repair. Missing administration is held without rebuilding. A reappeared original path keeps
+both folders untouched. Interrupted moves report both locations; only explicit
+`gc --apply --delivered` restores them, followed by another preview. Plain gc and
+automatic preflights retain moved aliases. Local merge receipts and a reachable
+fetched target still qualify during GitHub failure; without a receipt, keep it.
+A process that cannot be inspected or discovers the private new path is not covered.
