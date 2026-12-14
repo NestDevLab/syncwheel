@@ -486,7 +486,7 @@ MANIFEST_VERSION_LEGACY = 1
 COORDINATION_REPAIR_PLAN_SCHEMA_VERSION = 1
 COORDINATION_COMPOSE_PLAN_SCHEMA_VERSION = 1
 COORDINATION_REPAIR_TREE_EQUIVALENT_PROOF = 'exact-tree-equality'
-COORDINATION_REPAIR_FAST_FORWARD_PROOF = 'exact-fast-forward-ancestry'
+COORDINATION_REPAIR_FAST_FORWARD_PROOF = _coordination.COORDINATION_REPAIR_FAST_FORWARD_PROOF
 COORDINATION_REPAIR_MISSING_REF_PROOF = 'exact-missing-ref-create'
 COORDINATION_REPAIR_DIGEST_MIGRATION_PROOF = 'exact-control-manifest-digest'
 COORDINATION_REPAIR_DIGEST_MIGRATION_CLASS = 'legacy-digest-migration'
@@ -498,7 +498,7 @@ COORDINATION_REPAIR_DIGEST_HEAL_CLASS = 'digest-heal'
 COORDINATION_REPAIR_DIGEST_HEAL_PRECONDITION = (
     'exact-recomputed-control-manifest-digest-and-state-only-cas'
 )
-COORDINATION_REPAIR_MAX_ADVANCE_COMMITS = 1024
+COORDINATION_REPAIR_MAX_ADVANCE_COMMITS = _coordination.COORDINATION_REPAIR_MAX_ADVANCE_COMMITS
 CONTROL_MANIFEST_GIT_IDENTITY_ENV = {
     'GIT_AUTHOR_NAME': 'Syncwheel Control',
     'GIT_AUTHOR_EMAIL': 'control@syncwheel.invalid',
@@ -7894,6 +7894,9 @@ def build_coordination_repair_state(
     child['managed_refs'][repaired_ref] = repaired_tip
     child['changed_refs'] = {repaired_ref: repaired_tip}
     child['publication_scope'] = f'repair:{repaired_ref}'
+    prior_evidence = child.get('repair_evidence')
+    if isinstance(prior_evidence, dict) and prior_evidence.get('schemaVersion') == _coordination.COORDINATION_REPAIR_MULTI_SCHEMA:
+        child.pop('repair_evidence')
     if operation_token is not None:
         child['operation_token'] = operation_token
     if claim_commit is not None:
@@ -8019,7 +8022,100 @@ def build_digest_heal_coordination_repair_state(
     return validate_coordination_state(child, previous_state['coordination_id'])
 
 
+def coordination_fast_forward_ref_proof(repo_root, config, state, repaired_ref, recorded, observed):
+    active_refs = coordination_snapshot_managed_ref_names(state['manifest'])
+    if repaired_ref not in active_refs:
+        raise SyncwheelError(
+            'coordination repair fast-forward proof requires an active managed ref'
+        )
+    fetch_coordination_ref_tip(repo_root, config, repaired_ref, observed)
+    if not commit_exists(repo_root, recorded):
+        raise SyncwheelError(
+            'coordination repair fast-forward proof requires the recorded commit object'
+        )
+    ancestry = git(
+        repo_root,
+        'merge-base',
+        '--is-ancestor',
+        recorded,
+        observed,
+        check=False,
+    )
+    if ancestry.returncode != 0:
+        raise SyncwheelError(
+            'coordination repair fast-forward proof failed: observed tip is not a descendant'
+        )
+    commits = [
+        item for item in git(
+            repo_root,
+            'rev-list',
+            '--reverse',
+            f'{recorded}..{observed}',
+        ).stdout.splitlines()
+        if item
+    ]
+    if not commits or len(commits) > COORDINATION_REPAIR_MAX_ADVANCE_COMMITS:
+        raise SyncwheelError(
+            'coordination repair fast-forward proof exceeds the bounded commit interval'
+        )
+    recorded_tree = ref_tree(repo_root, recorded)
+    observed_tree = ref_tree(repo_root, observed)
+    return {
+        'repairClass': 'fast-forward-state-evidence',
+        'expectedRecordedTree': recorded_tree,
+        'expectedRemoteTree': observed_tree,
+        'expectedAdvanceCommits': commits,
+        'expectedAdvanceCommitCount': len(commits),
+        'expectedAdvanceCommitsDigest': canonical_json_digest(commits),
+        'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
+        'precondition': 'exact-fast-forward-ancestry-and-state-only-cas',
+    }
+
+
+def coordination_multi_repair_plan(repo_root, manifest, config, previous, refs, observed, drifted, backend):
+    aligned = set(refs) - drifted
+    if aligned:
+        raise SyncwheelError('coordination repair named refs have not drifted: ' + ', '.join(sorted(aligned)))
+    if any(observed[ref] is None for ref in refs):
+        raise SyncwheelError('coordination repair missing-ref restore remains single-ref')
+    # Verify the committed control input, but preserve even a legacy/orphaned
+    # digest: digest migration/heal is a separate scalar operation after alignment.
+    coordination_state_manifest_digest_classification(repo_root, previous['state'], config['remote'])
+    proofs = {}
+    for ref in refs:
+        recorded = previous['state']['managed_refs'][ref]
+        proofs[ref] = {
+            'expectedRecordedTip': recorded,
+            'expectedRemoteTip': observed[ref],
+            **coordination_fast_forward_ref_proof(repo_root, config, previous['state'], ref, recorded, observed[ref]),
+        }
+    payload = {
+        'schemaVersion': _coordination.COORDINATION_REPAIR_MULTI_SCHEMA, 'operation': 'coordination-repair',
+        'coordinationId': config['id'], 'remote': config['remote'],
+        'stateRef': coordination_state_ref(config), 'expectedStateTip': previous['tip'],
+        'repairedRefs': refs, 'refProofs': proofs,
+        'guardedRefs': dict(sorted(observed.items())),
+        'localManifestDigest': coordination_manifest_digest(manifest, repo_root),
+        'status': 'repair-required', 'freezeBackend': backend,
+        'repairClass': 'multi-fast-forward-state-evidence',
+        'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
+        'precondition': 'exact-fast-forward-ancestry-and-state-only-cas',
+    }
+    payload['planDigest'] = canonical_json_digest(payload)
+    return payload, previous
+
+
 def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='github-lock'):
+    refs = [repaired_ref] if isinstance(repaired_ref, str) else repaired_ref
+    if not isinstance(refs, (list, tuple)) or not refs or any(not isinstance(ref, str) for ref in refs):
+        raise SyncwheelError('coordination repair requires named managed refs')
+    if len(set(refs)) != len(refs):
+        raise SyncwheelError('coordination repair refuses duplicate refs')
+    refs = sorted(refs)
+    multi = len(refs) > 1
+    if multi and freeze_backend != COORDINATION_REPAIR_FAST_FORWARD_BACKEND:
+        raise SyncwheelError('coordination repair multiple refs require fast-forward-state-cas')
+    repaired_ref = refs[0]
     require_sha1_repository(repo_root, 'coordination repair')
     config = coordination_config(manifest)
     if not config or config.get('mode') != 'active-active':
@@ -8038,7 +8134,7 @@ def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='
             raise SyncwheelError(f'coordination repair state has an invalid managed ref: {owned_ref!r}')
         # Partial publications record declared but unpublished peers as null.
         # Only the selected repair target must already have an exact tip.
-        if owned_tip is None and owned_ref != repaired_ref:
+        if owned_tip is None and owned_ref not in refs:
             continue
         if not isinstance(owned_tip, str) or not re.fullmatch(r'[0-9a-f]{40}', owned_tip):
             raise SyncwheelError(
@@ -8047,21 +8143,23 @@ def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='
     require_exclusive_coordination_ownership(
         repo_root, config, previous['state']['managed_refs']
     )
-    if repaired_ref not in previous['state']['managed_refs']:
-        raise SyncwheelError(f'coordination repair refuses unowned ref: {repaired_ref}')
+    for ref in refs:
+        if ref not in previous['state']['managed_refs']:
+            raise SyncwheelError(f'coordination repair refuses unowned ref: {ref}')
     observed_refs = remote_ref_tips(
         repo_root, config['remote'], list(previous['state']['managed_refs'])
     )
-    drifted_peers = {
-        ref: (tip, observed_refs[ref])
-        for ref, tip in previous['state']['managed_refs'].items()
-        if ref != repaired_ref and observed_refs[ref] != tip
-    }
+    drifted = {ref for ref, tip in previous['state']['managed_refs'].items()
+               if observed_refs[ref] != tip}
+    drifted_peers = drifted - set(refs)
     if drifted_peers:
         raise SyncwheelError(
             'coordination repair STOP: non-target managed refs differ from recorded state: '
-            + ', '.join(sorted(drifted_peers))
+            + ', '.join(sorted(drifted))
         )
+    if multi:
+        return coordination_multi_repair_plan(repo_root, manifest, config, previous,
+                                               refs, observed_refs, drifted, freeze_backend)
     expected_recorded = previous['state']['managed_refs'][repaired_ref]
     observed = observed_refs[repaired_ref]
     missing_ref_restore_required = observed is None
@@ -8186,53 +8284,9 @@ def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='
             'precondition': 'exact-tree-equivalence-and-state-only-cas',
         })
     if freeze_backend == COORDINATION_REPAIR_FAST_FORWARD_BACKEND and ref_repair_required:
-        active_refs = coordination_snapshot_managed_ref_names(previous['state']['manifest'])
-        if repaired_ref not in active_refs:
-            raise SyncwheelError(
-                'coordination repair fast-forward proof requires an active managed ref'
-            )
-        fetch_coordination_ref_tip(repo_root, config, repaired_ref, observed)
-        if not commit_exists(repo_root, expected_recorded):
-            raise SyncwheelError(
-                'coordination repair fast-forward proof requires the recorded commit object'
-            )
-        ancestry = git(
-            repo_root,
-            'merge-base',
-            '--is-ancestor',
-            expected_recorded,
-            observed,
-            check=False,
-        )
-        if ancestry.returncode != 0:
-            raise SyncwheelError(
-                'coordination repair fast-forward proof failed: observed tip is not a descendant'
-            )
-        commits = [
-            item for item in git(
-                repo_root,
-                'rev-list',
-                '--reverse',
-                f'{expected_recorded}..{observed}',
-            ).stdout.splitlines()
-            if item
-        ]
-        if not commits or len(commits) > COORDINATION_REPAIR_MAX_ADVANCE_COMMITS:
-            raise SyncwheelError(
-                'coordination repair fast-forward proof exceeds the bounded commit interval'
-            )
-        recorded_tree = ref_tree(repo_root, expected_recorded)
-        observed_tree = ref_tree(repo_root, observed)
-        payload.update({
-            'repairClass': 'fast-forward-state-evidence',
-            'expectedRecordedTree': recorded_tree,
-            'expectedRemoteTree': observed_tree,
-            'expectedAdvanceCommits': commits,
-            'expectedAdvanceCommitCount': len(commits),
-            'expectedAdvanceCommitsDigest': canonical_json_digest(commits),
-            'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
-            'precondition': 'exact-fast-forward-ancestry-and-state-only-cas',
-        })
+        payload.update(coordination_fast_forward_ref_proof(
+            repo_root, config, previous['state'], repaired_ref, expected_recorded, observed,
+        ))
     payload['planDigest'] = canonical_json_digest(payload)
     return payload, previous
 
@@ -8574,9 +8628,76 @@ def recover_landed_coordination_missing_ref_repair(
     }
 
 
+def coordination_multi_repair_evidence(plan):
+    return {
+        'schemaVersion': _coordination.COORDINATION_REPAIR_MULTI_SCHEMA, 'planDigest': plan['planDigest'],
+        'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
+        'refs': {ref: {
+            'recordedTip': proof['expectedRecordedTip'], 'observedTip': proof['expectedRemoteTip'],
+            'recordedTree': proof['expectedRecordedTree'], 'observedTree': proof['expectedRemoteTree'],
+            'advanceCommitCount': proof['expectedAdvanceCommitCount'],
+            'advanceCommitsDigest': proof['expectedAdvanceCommitsDigest'],
+        } for ref, proof in plan['refProofs'].items()},
+    }
+
+
+def apply_coordination_multi_repair_plan(repo_root, manifest, plan, backend=None):
+    required = {'operation', 'coordinationId', 'remote', 'stateRef', 'expectedStateTip',
+                'repairedRefs', 'refProofs', 'guardedRefs', 'localManifestDigest', 'status',
+                'precondition', 'freezeBackend', 'planDigest', 'repairClass', 'proof'}
+    if required - set(plan):
+        raise SyncwheelError('coordination multi-ref repair plan is missing: ' + ', '.join(sorted(required - set(plan))))
+    unsigned = {key: value for key, value in plan.items() if key != 'planDigest'}
+    if plan['planDigest'] != canonical_json_digest(unsigned):
+        raise SyncwheelError('coordination repair plan digest is invalid')
+    if plan['freezeBackend'] != COORDINATION_REPAIR_FAST_FORWARD_BACKEND:
+        raise SyncwheelError('coordination repair multiple refs require fast-forward-state-cas')
+    refs = plan['repairedRefs']
+    if not isinstance(refs, list) or len(refs) < 2:
+        raise SyncwheelError('coordination multi-ref repair requires at least two refs')
+    current, previous = coordination_repair_plan(repo_root, manifest, refs, plan['freezeBackend'])
+    for key in sorted(set(current) | set(plan)):
+        if current.get(key) != plan.get(key):
+            raise SyncwheelError(f'coordination repair STOP: reviewed plan drifted at {key}')
+    backend = backend or FastForwardStateCasCoordinationRepairBackend()
+    if backend.name != COORDINATION_REPAIR_FAST_FORWARD_BACKEND:
+        raise SyncwheelError('coordination repair backend does not match the reviewed plan')
+    config = coordination_config(manifest)
+    arguments = dict(repo_root=repo_root, coordination=config, remote=config['remote'],
+                     state_ref=plan['stateRef'], expected_state_tip=previous['tip'],
+                     guarded_refs=plan['guardedRefs'])
+    backend.preflight(**arguments)
+    child = copy.deepcopy(previous['state'])
+    child.update(publication_id=str(uuid.uuid4()), parent_state=previous['tip'],
+                 created_at=iso_utc_now(), syncwheel_version=VERSION,
+                 installation_id=installation_id(create=True), changed_refs={},
+                 publication_scope=_coordination.COORDINATION_REPAIR_MULTI_SCOPE,
+                 repair_evidence=coordination_multi_repair_evidence(plan))
+    for ref, proof in plan['refProofs'].items():
+        child['managed_refs'][ref] = proof['expectedRemoteTip']
+    validate_coordination_state(child, config['id'])
+    child_tip = create_coordination_state_commit(repo_root, child, previous['tip'])
+    result = backend.apply(**arguments, manifest=manifest, new_state_tip=child_tip)
+    observed = backend.observe(repo_root, config['remote'], [plan['stateRef'], *plan['guardedRefs']])
+    if observed.get(plan['stateRef']) != child_tip:
+        raise SyncwheelError('coordination repair outcome is unknown: state CAS was not observed')
+    if any(observed.get(ref) != tip for ref, tip in plan['guardedRefs'].items()):
+        raise SyncwheelError('coordination repair post-verification failed: guarded refs drifted')
+    backend.postflight(**{**arguments, 'expected_state_tip': child_tip})
+    verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
+    parents = git(repo_root, 'rev-list', '--parents', '-n', '1', child_tip).stdout.split()
+    if verified != child or parents[1:] != [previous['tip']]:
+        raise SyncwheelError('coordination repair post-verification failed: invalid multi-ref child state')
+    return {'status': 'repaired', 'state_tip': child_tip, 'parent_state': previous['tip'],
+            'plan_digest': plan['planDigest'], 'backend': backend.name,
+            'backend_result': result, 'proof': plan['proof']}
+
+
 def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, manifest_path=None):
     if not isinstance(plan, dict):
         raise SyncwheelError('coordination repair plan must be a JSON object')
+    if plan.get('schemaVersion') == 2:
+        return apply_coordination_multi_repair_plan(repo_root, manifest, plan, backend)
     required_plan_keys = {
         'schemaVersion', 'operation', 'coordinationId', 'remote', 'stateRef',
         'expectedStateTip', 'repairedRef', 'expectedRecordedTip',
@@ -12619,6 +12740,10 @@ def command_coordination_claims_backfill(args):
         child['publication_scope'] = 'claims-backfill'
         child['operation_token'] = operation_token
         child['projection_status'] = state.get('projection_status')
+        evidence = child.get('repair_evidence')
+        if isinstance(evidence, dict) and evidence.get('schemaVersion') == _coordination.COORDINATION_REPAIR_MULTI_SCHEMA:
+            child.pop('repair_evidence')
+        validate_coordination_state(child, config['id'])
         state_commit = create_coordination_state_commit(repo_root, child, published['tip'])
         state_ref = coordination_state_ref(config)
         lease_args = [f'--force-with-lease={state_ref}:{published["tip"]}']
@@ -12675,7 +12800,8 @@ def command_coordination_repair(args):
         raise SyncwheelError(f'cannot read coordination repair plan: {exc}') from exc
     if not isinstance(plan, dict):
         raise SyncwheelError('coordination repair plan must be a JSON object')
-    if args.ref and args.ref != plan.get('repairedRef'):
+    planned_refs = plan.get('repairedRefs') if plan.get('schemaVersion') == 2 else [plan.get('repairedRef')]
+    if args.ref and (len(set(args.ref)) != len(args.ref) or sorted(args.ref) != planned_refs):
         raise SyncwheelError('--ref does not match the reviewed repair plan')
     if args.freeze_backend != plan.get('freezeBackend'):
         raise SyncwheelError('--freeze-backend does not match the reviewed repair plan')

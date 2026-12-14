@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.24`
+Current version: `0.53.25`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -295,6 +295,38 @@ Apply repeats the ancestry and drift checks, then appends only state evidence
 under the same exact state-ref lease. It never updates the managed branch and
 refuses non-descendants, intervals above 1024 commits, plan drift, ownership
 uncertainty, or concurrent ref changes.
+
+If several managed refs advanced independently, name every drifted ref in one
+reviewed fast-forward repair:
+
+```bash
+syncwheel coordination repair --freeze-backend fast-forward-state-cas \
+  --ref refs/heads/integration/shared --ref refs/heads/pr/feature > repair-plan.json
+syncwheel coordination repair --freeze-backend fast-forward-state-cas \
+  --apply --plan-file repair-plan.json
+```
+
+The named set must exactly equal the drifted set; duplicates, omitted drift,
+aligned extra refs, missing refs, inactive refs or any failed per-ref proof refuse
+the entire plan. Other backends and digest migration/heal remain single-ref. A fast-forward
+batch preserves even a legacy or orphaned parent digest; migrate or heal it
+separately after aligning the managed refs.
+Apply recomputes every proof, rechecks ownership and all guarded refs, then
+pushes one state child under one state-ref lease. Only the selected managed tips
+change; `changed_refs` stays empty and the parent's snapshot, digest, claims,
+tombstones and unselected tips remain unchanged. No code ref is pushed.
+
+Single-ref plans, digests and evidence retain schema 1. Multi-ref plans use
+schema 2 with ordered `repairedRefs` and a `refProofs` map; their evidence uses
+schema 2 with a `refs` map and scope `repair-evidence-set:v2`. Older versions
+cannot apply these plans. Earlier state readers treat the new evidence as
+opaque: they can read the unchanged outer state format but do not validate the
+multi-ref proofs. Supporting readers validate version 2 evidence strictly only
+in scope `repair-evidence-set:v2`. Evidence carried into another scope by an
+older writer is inert history: it remains readable and is never used as proof
+for that publication. Current writers remove or replace inherited set evidence;
+backfill validates its child before pushing. The repair proof remains in the
+parent history.
 
 When coordination state still owns a ref that was deleted remotely, use
 `--freeze-backend missing-ref-create-cas`. The reviewed plan requires the ref

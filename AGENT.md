@@ -137,6 +137,20 @@ provider journal is prepared. The provider never publishes the resulting draft.
 - After rebuilds, diff the result against the expected post-fix state so stale manifest projections
   do not silently revert work.
 
+For several fast-forwarded managed refs, preview `coordination repair` with
+`--freeze-backend fast-forward-state-cas` and one `--ref` per drifted ref. Name
+exactly the drifted set; omitted, aligned extra or duplicate refs are refused.
+Review every proof in the version 2 `refProofs` map, then apply that exact plan.
+One state-only CAS repairs the entire set; missing refs and digest migration/heal
+remain single-ref. Single-ref schema 1 plans remain compatible. Older readers
+can read the outer state but do not validate version 2 evidence; older executors
+cannot apply multi-ref plans. Validate version 2 evidence strictly only in scope
+`repair-evidence-set:v2`; under any other scope inherited evidence is inert
+history, never an authorization proof. Children written by older backfill
+writers remain readable. Current writers remove or replace inherited set
+evidence; backfill validates its child before publication. The proof remains
+in the repair parent.
+
 ## Install The Skill
 
 When Agentwheel is available:
