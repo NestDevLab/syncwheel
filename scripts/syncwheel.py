@@ -7290,6 +7290,9 @@ class _DeliveredApi:
     def _governed_worktrees(self, root):
         return _governed_worktrees(root)
 
+    def _desk_lifecycle(self, root):
+        return _desk_lifecycle(root)
+
     def get_worktrees(self, root):
         return get_worktrees(root)
 
@@ -7323,17 +7326,35 @@ def _delivered_worktrees(repo_root, manifest, manifest_path):
     return DeliveredWorktrees(_DeliveredApi(), repo_root, manifest, manifest_path)
 
 
+def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, worktrees, registry):
+    from syncwheel_delivered import receipt_evidence
+    try:
+        evidence = receipt_evidence(load_ledger_events(repo_root, manifest_path))
+    except SyncwheelError:
+        return
+    if not evidence:
+        return
+    recorded = {r.get('branch'): r.get('HEAD') for r in worktrees if r.get('branch')}
+    missing = {l['branch'] for l in registry['lanes']} - recorded.keys()
+    if missing:
+        refs = git(repo_root, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)',
+                   *['refs/heads/' + b for b in sorted(missing)], check=False)
+        recorded.update(dict(line.split(' ', 1) for line in refs.stdout.splitlines()))
+    stacks = {s['id']: s for s in manifest.get('stacks', [])}
+    default = (manifest.get('defaults') or {}).get('base_branch')
+    if manifest.get('repository_mode') == 'journal':
+        default = manifest['journal']['branch']
+    for lane in diagnostics:
+        base = stacks.get(lane.get('target'), {}).get('target_branch') or default
+        if recorded.get(lane.get('branch')) and any(
+                e.get('head') == recorded[lane['branch']] and e.get('base') == base for e in evidence):
+            lane['code'] = 'delivery_candidate'
+            lane['remedy'] = (f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; "
+                              'gc verifies the full delivery and local safety proof before retirement')
+
+
 def governed_worktree_diagnostics(repo_root, manifest, manifest_path=None):
-    diagnostics = _governed_worktrees(repo_root).governed_worktree_diagnostics(manifest, manifest_path)
-    if any(event.get('type') == 'github_pr_merge_receipt'
-           for event in load_ledger_events(repo_root, manifest_path)):
-        delivered = _delivered_worktrees(repo_root, manifest, manifest_path).plan(False)
-        candidates = {c['lane'] for c in delivered['candidates']}
-        for lane in diagnostics['lanes']:
-            if lane.get('id') and lane['id'] in candidates:
-                lane['code'] = 'delivered'
-                lane['remedy'] = f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; add --apply to retire and keep the branch"
-    return diagnostics
+    return _governed_worktrees(repo_root).governed_worktree_diagnostics(manifest, manifest_path)
 
 
 def governed_worktree_warning_lines(repo_root, manifest, manifest_path=None):
@@ -7685,11 +7706,11 @@ def append_governed_worktree_cleanup_event(repo_root, lane, manifest_path=None):
 
 def reconcile_governed_worktrees(
     repo_root, manifest, manifest_path=None, candidate_ids=None, repair_all_paths=False,
-    *, protect_foreign_lanes=False, target_stacks=None,
+    *, protect_foreign_lanes=False, target_stacks=None, exclude_ids=None,
 ):
     return _governed_worktrees(repo_root).reconcile_governed_worktrees(
         manifest, manifest_path, candidate_ids, repair_all_paths,
-        protect_foreign_lanes=protect_foreign_lanes, target_stacks=target_stacks,
+        protect_foreign_lanes=protect_foreign_lanes, target_stacks=target_stacks, exclude_ids=exclude_ids,
     )
 
 
@@ -10405,8 +10426,9 @@ def command_gc(args):
     delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
         reconcile_governed_worktrees(repo_root, manifest, manifest_path,
-                                    candidate_ids={c['id'] for c in governed_candidates})
-        if args.apply and governed_candidates else {'reaped': [], 'failures': []}
+                                    candidate_ids={c['id'] for c in governed_candidates} if named_lanes else None,
+                                    exclude_ids=delivered_ids)
+        if args.apply and not only_delivered else {'reaped': [], 'failures': []}
     )
     if only_delivered:
         plan = {'enabled': False, 'candidates': [], 'skipped': ['delivered worktrees only']}
@@ -22102,18 +22124,21 @@ def main():
     )
     try:
         if args.func == command_gc:
-            # Local retirement owns its locks and ledger; startup convergence must
-            # not write manifests, reconcile foreign lanes, or change journal data.
             args.repo = args.repo or os.environ.get(ENV_REPO)
-            SYNCWHEEL_OWNS_REF_MOVES = bool(args.apply)
-            SYNCWHEEL_REF_AUTH_REPO = resolve_repo_root(args.repo)
-            diagnostic_scope = _READONLY_DIAGNOSTICS.set(not args.apply)
-            authorization_scope = _EXPLICIT_REF_AUTHORIZATION.set(bool(args.apply))
-            try:
-                return command_gc(args)
-            finally:
-                _EXPLICIT_REF_AUTHORIZATION.reset(authorization_scope)
-                _READONLY_DIAGNOSTICS.reset(diagnostic_scope)
+            selected_root, selected_path = resolve_command_manifest_selection(args)
+            selected_manifest, _ = _manifest_storage.load_manifest(selected_root, selected_path)
+            isolated_gc = (not args.apply or args.delivered
+                           or (selected_manifest and selected_manifest.get('repository_mode') == 'journal'))
+            if isolated_gc:
+                SYNCWHEEL_OWNS_REF_MOVES = bool(args.apply)
+                SYNCWHEEL_REF_AUTH_REPO = selected_root
+                diagnostic_scope = _READONLY_DIAGNOSTICS.set(not args.apply)
+                authorization_scope = _EXPLICIT_REF_AUTHORIZATION.set(bool(args.apply))
+                try:
+                    return command_gc(args)
+                finally:
+                    _EXPLICIT_REF_AUTHORIZATION.reset(authorization_scope)
+                    _READONLY_DIAGNOSTICS.reset(diagnostic_scope)
         if args.func == command_repo_acceptance:
             return command_repo_acceptance(args)
         if args.func in {command_worktree_policy, command_actor_recovery}:
@@ -22558,6 +22583,9 @@ class _GovernedWorktreeRepository:
 
     def governed_lane_remedy(self, *args, **kwargs):
         return governed_lane_remedy(*args, **kwargs)
+
+    def delivered_worktree_hints(self, *args):
+        return delivered_worktree_hints(*args)
 
     def governed_worktree_registry_io_checkpoint(self, *args, **kwargs):
         return governed_worktree_registry_io_checkpoint(*args, **kwargs)

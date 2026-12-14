@@ -635,6 +635,9 @@ class GovernedWorktrees:
                     'code': 'unregistered_worktree',
                     'remedy': 'inspect it manually; Syncwheel will not remove an unregistered worktree',
                 })
+        hints = getattr(self.observer, 'delivered_worktree_hints', None)
+        if hints:
+            hints(repo_root, manifest, manifest_path, diagnostics, worktrees, registry)
         return {'registry_path': str(path), 'lanes': diagnostics}
 
     def governed_worktree_warning_lines(self, manifest, manifest_path=None, lanes=None):
@@ -1522,7 +1525,7 @@ class GovernedWorktrees:
 
     def reconcile_governed_worktrees(
         self, manifest, manifest_path=None, candidate_ids=None, repair_all_paths=False,
-        *, protect_foreign_lanes=False, target_stacks=None,
+        *, protect_foreign_lanes=False, target_stacks=None, exclude_ids=None,
     ):
         repo_root = self.repository.root
         with self.governed_worktree_registry_lock():
@@ -1530,7 +1533,9 @@ class GovernedWorktrees:
                 self.prune_governed_worktree_stale_locks(manifest_path)
             registry, _ = self.load_governed_worktree_registry()
             persist = self.governed_worktree_registry_cas_persister(registry)
-            protect_lane = self.automatic_cleanup_hold() if protect_foreign_lanes else None
+            foreign_hold = self.automatic_cleanup_hold() if protect_foreign_lanes else None
+            protect_lane = (lambda lane: lane['id'] in (exclude_ids or set())
+                            or (foreign_hold and foreign_hold(lane))) if exclude_ids or foreign_hold else None
             self.recover_governed_worktree_registry_from_ledger(
                 registry,
                 persist,

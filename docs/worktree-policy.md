@@ -163,8 +163,12 @@ Preview `gc --delivered`; apply with `gc --apply --delivered`. Add `--lane <id>`
 to select exactly the named governed lanes. Delivered lanes retain their branch
 and take precedence over expired cleanup. Unknown/remote owner leases still
 protect the worktree until their recorded timestamp passes; a live local foreign
-owner always holds it. Worktree diagnostics suggest this command when local
-receipt evidence is sufficient, without adding network calls.
+owner always holds it. Worktree diagnostics suggest this command when a local
+receipt head matches, without adding network calls or full retirement probes.
+The full proof belongs to `gc`. A missing lane can close its record when its
+branch is delivered and its creation predates the merge, even with expiry off;
+its branch stays intact. Registered replay desks use the same local registry
+lock and retain pending desk releases for their own recovery command.
 
 See the [delivery proof, safety checks, journal boundary and crash recovery
 contract](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).

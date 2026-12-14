@@ -358,6 +358,11 @@ and for plain stack desks. Journal `gc` is restricted to delivered retirement.
 Exact merged PR head/base, merge ancestry on the updated delivery target, and
 HEAD reflog timing are required. `--no-fetch` uses only local receipts and refs.
 Read every `held` or `unknown` code and remedy; never substitute plain ancestry.
+Status hints use cheap local receipt/head matches and only suggest a preview.
+Missing delivered lanes can close their records when created before the merge;
+registered desks can retire present or absent folders through exact identity and
+registry proofs. Keep any pending desk release with `stack release-desk`.
+Journal admission excludes ledger metadata even without configured exclusions.
 Submodules need recursive clean-state and published-ref proofs. Retry interrupted
 retirement with the same selection; intent/terminal receipts preserve recovery.
 See [the full safety contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).

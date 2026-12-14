@@ -168,7 +168,7 @@ class DeliveredTest(unittest.TestCase):
         self.assertEqual(self.g(self.repo, 'rev-parse', ref), proof['head'])
 
     def test_primary_current_directory_and_outside_root_holds(self):
-        self.assert_hold(self.repo, 'primary_checkout')
+        self.assertEqual(self.engine.local_probe(self.engine.records()[0], None)['code'], 'primary_checkout')
         path = self.worktree()
         self.merge(path)
         previous = Path.cwd()
@@ -178,6 +178,7 @@ class DeliveredTest(unittest.TestCase):
         finally:
             os.chdir(previous)
         outside = self.worktree('outside', path=self.tmp / 'outside')
+        self.merge(outside)
         self.assert_hold(outside, 'outside_root')
 
     def test_dirty_untracked_ignored_operation_and_git_lock_holds(self):
@@ -567,6 +568,315 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         (self.tmp / 'module-excludes').write_text('private.secret\n')
         (child / 'private.secret').write_text('keep')
         self.assert_hold(path, 'submodule_recovery_required')
+
+
+    def register_desk(self, path):
+        stack = {'id': path.name, 'branch': self.g(path, 'branch', '--show-current')}
+        api._desk_lifecycle(self.repo).register_created(self.manifest_path, stack, path)
+        return api.load_governed_worktree_registry(self.repo)[0]['desks'][-1]
+
+    def missing_lane(self, name='missing'):
+        path = self.worktree(name)
+        proof = self.merge(path)
+        lane = self.lane(path)
+        self.g(self.repo, 'worktree', 'remove', str(path))
+        return path, lane, proof
+
+    def test_unknown_evidence_never_runs_local_probes(self):
+        path = self.worktree()
+        with mock.patch.object(self.engine, 'local_probe', side_effect=AssertionError('unexpected probe')), \
+             mock.patch.object(delivered, 'content_hold', side_effect=AssertionError('unexpected content scan')), \
+             mock.patch.object(delivered, 'require_no_visible_lane_users', side_effect=AssertionError('unexpected process scan')):
+            plan = self.engine.plan(False)
+        self.assertIn(str(path), [item['path'] for item in plan['unknown']])
+        self.assertEqual(plan['held'], [])
+
+    def test_missing_lane_keeps_branch_closes_record_and_repeats_as_noop(self):
+        path, lane, proof = self.missing_lane()
+        refs = self.g(self.repo, 'show-ref')
+        before = self.snapshot()
+        plan = self.engine.plan(False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(self.candidate(path, plan)['folder_absent'])
+        result = self.engine.retire_delivered_worktrees(plan, fetch=False)
+        self.assertEqual(result['failures'], [])
+        self.assertEqual(self.g(self.repo, 'show-ref'), refs)
+        self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
+        self.assertTrue(result['retired'][0]['folder_already_absent'])
+        self.assertTrue(result['retired'][0]['branch_kept'])
+        before = self.snapshot()
+        self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_lane_created_after_merge_live_owner_and_parent_unavailable_hold(self):
+        path, lane, proof = self.missing_lane()
+        registry, _ = api.load_governed_worktree_registry(self.repo)
+        registry['lanes'][0]['created_at'] = '2090-01-01T00:00:00Z'
+        api.save_governed_worktree_registry(self.repo, registry)
+        plan = self.engine.plan(False)
+        self.assertIn('created_after_merge', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+
+    def test_missing_lane_owner_and_storage_are_protected(self):
+        path, lane, proof = self.missing_lane()
+        registry, _ = api.load_governed_worktree_registry(self.repo)
+        registry['lanes'][0]['owner'] = f'other@{socket.gethostname()}:{os.getpid()}'
+        api.save_governed_worktree_registry(self.repo, registry)
+        plan = self.engine.plan(False)
+        self.assertIn('live_owner', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+        registry['lanes'][0]['owner'] = 'fixture'
+        api.save_governed_worktree_registry(self.repo, registry)
+        path.parent.rename(self.tmp / 'unmounted')
+        plan = self.engine.plan(False)
+        self.assertIn('parent_unavailable', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+
+    def test_missing_lane_registration_moved_or_prunable_is_held(self):
+        import shutil
+        path = self.worktree()
+        self.merge(path)
+        self.lane(path)
+        moved = path.parent / 'moved'
+        self.g(self.repo, 'worktree', 'move', str(path), str(moved))
+        plan = self.engine.plan(False)
+        self.assertFalse(plan['candidates'])
+        self.assertIn('registration_present', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+        shutil.rmtree(moved)
+        plan = self.engine.plan(False)
+        self.assertFalse(plan['candidates'])
+        self.assertIn('registration_present', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+
+    def test_missing_lane_reappearance_stops_before_writes(self):
+        path, lane, proof = self.missing_lane()
+        plan = self.engine.plan(False)
+        path.mkdir()
+        (path / 'precious').write_text('keep')
+        before = self.snapshot()
+        result = self.engine.retire_delivered_worktrees(plan, fetch=False)
+        self.assertEqual(result['failures'][0]['code'], 'folder_reappeared')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_lane_branch_missing_or_changed_is_unknown(self):
+        path, lane, proof = self.missing_lane()
+        self.g(self.repo, 'update-ref', 'refs/heads/' + lane['branch'], self.base)
+        self.assertFalse(self.engine.plan(False)['candidates'])
+        self.g(self.repo, 'update-ref', '-d', 'refs/heads/' + lane['branch'])
+        self.assertFalse(self.engine.plan(False)['candidates'])
+        self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [lane])
+
+    def test_missing_lane_modes_targets_and_expiry_off(self):
+        path, lane, proof = self.missing_lane()
+        profile = self.repo / '.syncwheel/profile.local.json'
+        profile.write_text(json.dumps({'worktree_policy': {'expiry': 'off'}}))
+        for mode in ('delivery', 'journal'):
+            for stacks in ([], [{'id': 'selected', 'branch': 'published', 'target_branch': 'main', 'target_remote': 'origin'}]):
+                self.manifest.update(repository_mode=mode, stacks=stacks,
+                                     journal={'branch': 'main', 'remote': 'origin'})
+                registry, _ = api.load_governed_worktree_registry(self.repo)
+                registry['lanes'][0]['target'] = 'selected'
+                api.save_governed_worktree_registry(self.repo, registry)
+                self.candidate(path)
+        self.manifest.update(version=2, coordination={'mode': 'active-active'})
+        self.candidate(path)
+        diagnostics = api.governed_worktree_diagnostics(self.repo, self.manifest, self.manifest_path)
+        self.assertIn('gc --delivered', diagnostics['lanes'][0]['remedy'])
+        self.assertNotIn('stack add', diagnostics['lanes'][0]['remedy'])
+
+    def test_missing_lane_crash_resume_at_each_checkpoint(self):
+        for stage in ('after_intent', 'before_remove', 'after_remove', 'after_lane_terminal', 'after_terminal', 'after_registry'):
+            with self.subTest(stage=stage):
+                path, lane, proof = self.missing_lane('missing-' + stage)
+                def crash(name):
+                    if name == 'delivered_' + stage:
+                        raise RuntimeError('death')
+                with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=crash):
+                    with self.assertRaises(RuntimeError):
+                        self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
+                self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['failures'], [])
+                self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
+
+    def test_registered_desks_present_and_absent_keep_branches_and_foreign_desk(self):
+        foreign = self.worktree('foreign-desk')
+        foreign_record = self.register_desk(foreign)
+        foreign_admin = Path(foreign_record['admin'])
+        def foreign_bytes():
+            return {str(p): p.read_bytes() for root in (foreign, foreign_admin)
+                    for p in root.rglob('*') if p.is_file()}
+        protected = foreign_bytes()
+        for absent in (False, True):
+            with self.subTest(absent=absent):
+                path = self.worktree('desk-' + str(absent))
+                self.merge(path)
+                desk = self.register_desk(path)
+                if absent:
+                    self.g(self.repo, 'worktree', 'remove', str(path))
+                refs = self.g(self.repo, 'show-ref')
+                before = self.snapshot()
+                plan = self.engine.plan(False)
+                self.candidate(path, plan)
+                self.assertEqual(self.snapshot(), before)
+                result = self.engine.retire_delivered_worktrees(plan, fetch=False)
+                self.assertEqual(result['failures'], [])
+                self.assertFalse(path.exists())
+                self.assertEqual(self.g(self.repo, 'show-ref'), refs)
+                self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['desks'], [foreign_record])
+                self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
+                self.assertTrue(foreign.exists())
+                self.assertEqual(foreign_bytes(), protected)
+
+    def test_registered_desk_partial_match_and_pending_release_hold(self):
+        path = self.worktree()
+        proof = self.merge(path)
+        desk = self.register_desk(path)
+        registry, _ = api.load_governed_worktree_registry(self.repo)
+        registry['desks'][0]['identity'] = [0, 0]
+        api.save_governed_worktree_registry(self.repo, registry)
+        self.assert_hold(path, 'desk_registration_mismatch')
+        registry['desks'][0] = desk
+        api.save_governed_worktree_registry(self.repo, registry)
+        plan = {'stack': desk['stack'], 'manifest': desk['manifest'], 'sourceRef': 'refs/heads/' + desk['branch']}
+        digest = api.canonical_json_digest(plan)
+        kinds = ('tip', 'index', 'staged', 'working', 'receipt')
+        plan.update(planDigest=digest, recoveryRefs={k: f"refs/syncwheel/desk-recovery/{desk['stack']}/{digest}/{k}" for k in kinds})
+        directory = api._desk_lifecycle(self.repo).intent_directory()
+        directory.mkdir()
+        (directory / (digest + '.json')).write_text(json.dumps({'plan': plan, 'objects': {k: proof['head'] for k in kinds}}))
+        self.assert_hold(path, 'desk_release_pending')
+        self.g(self.repo, 'worktree', 'remove', str(path))
+        observed = self.engine.plan(False)
+        self.assertIn('desk_release_pending', [i['code'] for i in observed['held'] if i['path'] == str(path)])
+
+    def test_absent_desk_not_delivered_branch_moved_admin_parent_and_lane_overlap_hold(self):
+        path = self.worktree()
+        proof = self.merge(path)
+        desk = self.register_desk(path)
+        self.g(self.repo, 'worktree', 'remove', str(path))
+        self.g(self.repo, 'update-ref', 'refs/heads/' + desk['branch'], self.base)
+        plan = self.engine.plan(False)
+        self.assertIn('delivery_unknown', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+        self.g(self.repo, 'update-ref', 'refs/heads/' + desk['branch'], proof['head'])
+        Path(desk['admin']).mkdir(parents=True)
+        plan = self.engine.plan(False)
+        self.assertIn('registration_present', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+        Path(desk['admin']).rmdir()
+        registry, _ = api.load_governed_worktree_registry(self.repo)
+        registry['lanes'].append({'id': 'overlap', 'owner': 'fixture', 'path': str(path), 'branch': desk['branch'],
+                                  'state': 'active', 'full': False, 'base': self.base,
+                                  'created_at': '2020-01-01T00:00:00Z', 'lease_expires_at': '2020-01-02T00:00:00Z'})
+        api.save_governed_worktree_registry(self.repo, registry)
+        plan = self.engine.plan(False)
+        self.assertIn('desk_registration_mismatch', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+
+    def test_desk_crash_resume_present_and_missing(self):
+        for absent in (False, True):
+            for stage in ('after_intent', 'before_remove', 'after_remove', 'after_terminal', 'after_registry'):
+                with self.subTest(absent=absent, stage=stage):
+                    path = self.worktree('desk-' + str(absent) + '-' + stage)
+                    self.merge(path)
+                    self.register_desk(path)
+                    if absent:
+                        self.g(self.repo, 'worktree', 'remove', str(path))
+                    def crash(name):
+                        if name == 'delivered_' + stage:
+                            raise RuntimeError('death')
+                    with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=crash):
+                        with self.assertRaises(RuntimeError):
+                            self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
+                    self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['failures'], [])
+                    self.assertEqual(api.load_governed_worktree_registry(self.repo)[0].get('desks'), [])
+
+    def test_forge_and_target_fetches_are_batched_once_before_apply_lock(self):
+        proofs = []
+        for index in range(3):
+            path = self.worktree('batch-' + str(index))
+            proofs.append(self.merge(path, receipt=False))
+        profile = {'github_pr_merge': {'repository': 'example/project'}}
+        real_git = delivered.git
+        with mock.patch.object(api, 'github_pr_merge_local_profile', return_value=profile), \
+             mock.patch.object(api, 'github_adapter_request', return_value={'repository': 'example/project', 'deliveries': proofs}) as forge, \
+             mock.patch.object(delivered, 'git', wraps=real_git) as calls:
+            plan = self.engine.plan(True)
+            result = self.engine.retire_delivered_worktrees(plan, fetch=True)
+        self.assertEqual(len(result['retired']), 3)
+        self.assertEqual(result['failures'], [])
+        self.assertEqual(forge.call_count, 1)
+        self.assertEqual(sum(call.args[1] == 'fetch' for call in calls.call_args_list if len(call.args) > 1), 1)
+
+    def test_status_with_receipts_and_many_plain_worktrees_has_bounded_git_calls(self):
+        path, lane, proof = self.missing_lane()
+        args = api.build_parser().parse_args(['status', '--json', '--repo', str(self.repo)])
+        def observe():
+            with mock.patch.object(api, 'run', wraps=api.run) as calls, \
+                 mock.patch.object(delivered.DeliveredWorktrees, 'plan', side_effect=AssertionError('status must not plan gc')), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                api.command_status(args)
+            return sum(call.args and call.args[0][0] == 'git' for call in calls.call_args_list)
+        before = observe()
+        for index in range(12):
+            self.worktree('status-' + str(index))
+        after = observe()
+        self.assertLessEqual(after, before + 2)
+
+    def test_hidden_submodule_git_data_and_worktree_refs_hold(self):
+        path = self.worktree()
+        child = self.submodule(path)
+        self.merge(path)
+        module_admin = Path(self.g(child, 'rev-parse', '--absolute-git-dir'))
+        self.g(path, 'submodule', 'deinit', '-f', 'module')
+        self.assert_hold(path, 'submodule_recovery_required')
+        (module_admin / 'HEAD').rename(module_admin / 'HEAD.saved')
+        self.assert_hold(path, 'submodule_recovery_required')
+        other = self.worktree('own-ref')
+        proof = self.merge(other)
+        self.g(other, 'update-ref', 'refs/worktree/private', proof['head'])
+        self.assert_hold(other, 'worktree_refs')
+        self.g(other, 'update-ref', '-d', 'refs/worktree/private')
+        self.g(other, 'update-ref', 'refs/bisect/private', proof['head'])
+        self.assert_hold(other, 'worktree_refs')
+
+    def test_plain_gc_preserves_recovery_and_preflights(self):
+        with mock.patch.object(api, 'reconcile_governed_worktrees', return_value={'reaped': [], 'failures': []}) as reconcile:
+            self.command_gc('apply')
+        self.assertEqual(reconcile.call_count, 1)
+        self.assertIsNone(reconcile.call_args.kwargs['candidate_ids'])
+        self.assertIn('exclude_ids', reconcile.call_args.kwargs)
+
+    def test_plain_gc_main_keeps_pending_adoption_and_manifest_recovery_checks(self):
+        for name in ('stack_adoption_preflight', 'recover_control_manifest_before_command'):
+            with self.subTest(check=name), \
+                 mock.patch.object(api, name, side_effect=api.SyncwheelError('pending sentinel')) as check, \
+                 mock.patch.object(sys, 'argv', ['syncwheel', 'gc', '--apply', '--no-fetch', '--repo', str(self.repo)]), \
+                 contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(api.main(), 2)
+                self.assertTrue(check.called)
+
+    def test_unavailable_ledger_only_omits_advisory_hints(self):
+        path = self.worktree()
+        self.lane(path)
+        with mock.patch.object(api, 'load_ledger_events', side_effect=api.SyncwheelError('incomplete tail')):
+            diagnostics = api.governed_worktree_diagnostics(self.repo, self.manifest, self.manifest_path)
+        self.assertEqual(diagnostics['lanes'][0]['id'], path.name)
+
+    def test_journal_gc_ledger_is_excluded_without_configured_excludes(self):
+        manifest = {'version': 1, 'repository_mode': 'journal', 'syncwheel_tracking': 'git-tracked',
+                    'syncwheel_worktree_root': 'var/syncwheel',
+                    'journal': {'branch': 'main', 'remote': 'origin', 'include': ['**'],
+                                'exclude': [], 'max_file_bytes': 1000000}}
+        self.manifest_path.write_text(json.dumps(manifest))
+        for absent in (False, True):
+            with self.subTest(absent=absent):
+                path = self.worktree('journal-desk-' + str(absent))
+                self.merge(path)
+                self.register_desk(path)
+                if absent:
+                    self.g(self.repo, 'worktree', 'remove', str(path))
+                result = json.loads(self.cli('gc', '--apply', '--no-fetch', '--json'))
+                self.assertEqual(result['delivered_worktrees']['failures'], [])
+                self.assertEqual(len(result['delivered_worktrees']['retired']), 1)
+                self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['desks'], [])
+        ignore = self.repo / '.gitignore'
+        ignore.write_text(ignore.read_text().replace('.syncwheel/ledger/\n', ''))
+        admission = api.journal_admission(self.repo, manifest['journal'])
+        self.assertFalse(any(i['path'].startswith('.syncwheel/ledger/') for i in admission[0]))
+        self.assertTrue(any(i['path'].startswith('.syncwheel/ledger/') for i in admission[1]))
 
 
 class DeliveredAdapterTest(unittest.TestCase):

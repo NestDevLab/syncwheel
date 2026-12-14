@@ -78,8 +78,12 @@ The last worktree HEAD reflog entry must precede or equal `mergedAt`. Ancestry
 alone, a PR merged into an intermediate branch, a fresh lane at the base, and a
 worktree opened or moved to an old delivered head after its merge are insufficient.
 `--no-fetch` reads only local receipts and refs, never the forge, and reports that
-limitation. Diagnostics use local evidence only and suggest `gc --delivered`
-when sufficient evidence is available.
+limitation. Diagnostics compare local receipt heads with recorded worktree heads or lane
+branch tips and suggest a `gc --delivered` preview. They do not run the full
+delivery, content, submodule or process proof. Worktrees without matching delivery
+evidence are `unknown` and receive no local safety probes; `held` means a
+delivery match was found but retirement was refused. Missing desks without
+delivery evidence are also held, because their registry records need recovery.
 
 Eligible paths are registered worktrees within the current Syncwheel root, plus
 governed lanes whose exact recorded path and branch match Git registration under
@@ -109,3 +113,36 @@ of flags. It does not write the manifest, change journal content, delete branche
 or backups, or run coordination/tombstone cleanup. Other journal command
 restrictions remain in force. Merge-time automatic settlement is separate work;
 this release does not automatically close a stack after merging its PR.
+
+## Missing folders and registered desks
+
+A governed lane whose folder and Git registration are already absent can retire
+its record while keeping its branch. Its local branch tip must be the exact
+merged PR head, with the same base and merge ancestry proof. Its `created_at`
+must precede the merge instead of relying on the removed HEAD reflog. The path's
+parent must exist; a moved, locked or prunable registration for its path or branch
+holds the lane. Foreign owner and coordination protections still apply with
+expiry disabled. A reappeared folder stops apply before any retirement write.
+The receipt records `folder_already_absent: true`.
+
+Registered replay desks retire their records together with their folders.
+Present desks require exact path, branch, Git administration and recorded inode
+identities. Missing desks require both path and administration absent, a present
+parent, no registration for the branch or path, no overlapping lane, and no
+pending desk release. They have no creation timestamp, so record-only retirement
+does not impose the lane timestamp rule. A pending `stack release-desk` must be
+resumed through that command. Local branches and earlier recovery receipts/refs
+remain unchanged. The shared desk lifecycle registry lock, CAS and local ledger
+make every checkpoint resumable, including after folder removal.
+
+A run reads merge facts and updated delivery targets once, before taking the
+registry lock. Immediately before each removal it repeats only local proofs.
+Deinitialized submodule data remaining under the worktree administration's
+`modules/` is held unless it maps to a checked and proven submodule. Worktree-local
+`refs/worktree/*` and `refs/bisect/*` must be preserved before retirement.
+
+Plain `gc --apply` retains startup adoption/preflight/manifest-recovery checks,
+registry recovery from the ledger and stale-lock pruning, excluding delivered
+lanes from legacy reap. Delivered-only and journal apply own only their local
+retirement lifecycle. All previews remain write-free. Journal admission always
+excludes Syncwheel ledger metadata, even without a configured journal exclusion.

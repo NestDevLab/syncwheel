@@ -47,7 +47,9 @@ first error line, with the desk rebuild command.
 
 After merging, inspect `gc --delivered` and apply `gc --apply --delivered` to
 retire exactly proved delivered folders while keeping their branches. Add
-`--lane <id>` to select named lanes only. Read held/unknown remedies before retrying;
+`--lane <id>` to select named lanes only. A missing delivered lane or registered desk may retire only its record; its
+branch remains. A status hint is only an invitation to preview gc. Read
+held/unknown remedies before retrying;
 do not replace missing PR or reflog evidence with plain ancestry. `--no-fetch`
 uses local evidence only. Journal repositories support this delivered-only `gc`
 without changing the journal or manifest. See
