@@ -801,6 +801,198 @@ class RetirementReviewTest(unittest.TestCase):
         self.assertEqual((path / 'precious').read_text(), 'keep')
 
 
+    def test_review5_final_scan_rechecks_every_mutable_local_proof(self):
+        cases = [(kind, submodule, submodule) for submodule in (False, True)
+                 for kind in ('nested', 'skip', 'assume', 'head', 'reflog', 'reflog-tip')]
+        cases += [(kind, True, forced) for forced in (False, True)
+                  for kind in ('sub-ignored', 'sub-stash', 'sub-private', 'sub-skip')]
+        for kind, submodule, forced in cases:
+            with self.subTest(kind=kind, submodule=submodule, forced=forced):
+                c = fixtures.DeliveredTest(); c.setUp()
+                try:
+                    path = c.worktree()
+                    child = c.submodule(path) if submodule else None
+                    c.merge(path)
+                    plan = c.engine.plan(False)
+                    force, acted, scans = False, False, 0
+                    real = c.engine.append_retirement_event
+                    def event(event_kind, payload, key):
+                        nonlocal force
+                        if key.endswith(':force-removal'): force = True
+                        return real(event_kind, payload, key)
+                    def mutate():
+                        if kind == 'nested':
+                            nested = path / 'node_modules/private'
+                            nested.mkdir(parents=True)
+                            c.g(nested, 'init', '-q')
+                            (nested / 'valuable').write_text('private repository')
+                        elif kind in ('skip', 'assume', 'sub-skip'):
+                            root, file = (child, 'module') if kind == 'sub-skip' else (path, 'feature')
+                            flag = '--assume-unchanged' if kind == 'assume' else '--skip-worktree'
+                            c.g(root, 'update-index', flag, file)
+                            (root / file).write_text('hidden working edits')
+                        elif kind == 'reflog-tip':
+                            admin = Path(c.g(path, 'rev-parse', '--absolute-git-dir'))
+                            log = admin / 'logs/HEAD'
+                            lines = log.read_text().splitlines()
+                            fields = lines[-1].split(' ', 2); fields[1] = c.base
+                            lines[-1] = ' '.join(fields); log.write_text('\n'.join(lines) + '\n')
+                        elif kind in ('head', 'reflog'):
+                            if kind == 'reflog': c.g(path, 'checkout', '-q', '--detach', env=OLD)
+                            (path / 'experiment').write_text('private commit')
+                            c.g(path, 'add', 'experiment'); c.g(path, 'commit', '-qm', 'late commit', env=OLD)
+                            if kind == 'reflog': c.g(path, 'checkout', '-q', path.name, env=OLD)
+                        elif kind == 'sub-ignored':
+                            admin = Path(c.g(child, 'rev-parse', '--absolute-git-dir'))
+                            (admin / 'info').mkdir(exist_ok=True)
+                            (admin / 'info/exclude').write_text('*.key\n')
+                            (child / 'private.key').write_text('ignored private content')
+                        elif kind == 'sub-stash':
+                            (child / 'module').write_text('stashed private content')
+                            c.g(child, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                'stash', 'push', '-qm', 'late stash')
+                        elif kind == 'sub-private':
+                            head = c.g(child, 'rev-parse', 'HEAD')
+                            c.g(child, 'checkout', '-qb', 'private')
+                            (child / 'private').write_text('unpublished commit')
+                            c.g(child, 'add', 'private')
+                            c.g(child, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                'commit', '-qm', 'late private commit')
+                            c.g(child, 'checkout', '-q', '--detach', head)
+                    def scan(folder):
+                        nonlocal acted, scans
+                        scans += 1
+                        if not acted and (not forced or force):
+                            mutate(); acted = True
+                        return {'code': None}
+                    with mock.patch.object(retirement, 'require_no_visible_lane_users', side_effect=scan), \
+                         mock.patch.object(c.engine, 'append_retirement_event', side_effect=event):
+                        result = c.engine.retire_delivered_worktrees(plan, fetch=False)
+                    self.assertTrue(acted)
+                    self.assertEqual(result['retired'], [])
+                    self.assertEqual(len(result['failures']), 1)
+                    self.assertTrue(path.exists())
+                    self.assertEqual(scans, 2 if forced else 1)
+                    self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+                finally:
+                    c.doCleanups()
+
+    def test_review5_unknown_delivery_releases_only_matching_pending_lock(self):
+        c = self.case
+        path = c.worktree(); c.merge(path)
+        def stop(stage):
+            if stage == 'delivered_after_lock': raise RuntimeError('interrupted')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+            with self.assertRaises(RuntimeError): self.retire()
+        intent = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        c.g(c.repo, 'worktree', 'lock', '--reason', intent['lock'], str(path))
+        c.g(c.repo, 'update-ref', 'refs/remotes/origin/main', c.base)
+        before = c.snapshot()
+        plan = c.engine.plan(False)
+        self.assertIn(str(path), [item['path'] for item in plan['unknown']])
+        self.assertEqual(c.snapshot(), before)
+        result = self.retire(plan)
+        self.assertEqual(result['retired'], [])
+        self.assertEqual(result['unlocked_pending'][0]['operation'], intent['operation'])
+        self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+        c.g(c.repo, 'worktree', 'lock', '--reason', 'foreign', str(path))
+        self.retire(c.engine.plan(False))
+        self.assertIn('locked foreign', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+
+    def test_review5_completed_records_isolate_planning_errors_and_report_apply_refusals(self):
+        c = self.case
+        paths = []
+        for name in ('completed-a', 'completed-b'):
+            path = c.worktree(name); c.merge(path); c.lane(path); paths.append(path)
+            def stop(stage):
+                if stage == 'delivered_after_terminal': raise RuntimeError('before registry')
+            with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+                with self.assertRaises(RuntimeError):
+                    c.engine.retire_delivered_worktrees(c.engine.plan(False), lanes=[name], fetch=False)
+        real = c.engine.prove_local
+        def unreadable(item, *args, **kwargs):
+            if item['path'] == str(paths[0]): raise OSError('unreadable completed evidence')
+            return real(item, *args, **kwargs)
+        with mock.patch.object(c.engine, 'prove_local', side_effect=unreadable):
+            plan = c.engine.plan(False)
+        self.assertEqual([item['path'] for item in plan['completed']], [str(paths[1])])
+        self.assertIn('planning_unavailable', [item['code'] for item in plan['held'] if item['path'] == str(paths[0])])
+        plan = c.engine.plan(False)
+        def refuse(item, *args, **kwargs):
+            if item['path'] == str(paths[0]): return retirement.hold('coordination_lease', 'wait for writer')
+            return real(item, *args, **kwargs)
+        with mock.patch.object(c.engine, 'prove_local', side_effect=refuse):
+            result = self.retire(plan)
+        self.assertEqual([item['path'] for item in result['retired']], [str(paths[1])])
+        self.assertEqual(result['failures'][0]['code'], 'coordination_lease')
+        self.assertEqual([lane['path'] for lane in api.load_governed_worktree_registry(c.repo)[0]['lanes']], [str(paths[0])])
+        plan = c.engine.plan(False)
+        with mock.patch.object(c.engine, 'prove_local', side_effect=unreadable):
+            result = self.retire(plan)
+        self.assertEqual(result['failures'][0]['code'], 'retirement_failed')
+        self.assertEqual(len(self.retire()['retired']), 1)
+
+    def test_review5_absent_and_completed_records_require_the_fresh_process_scan(self):
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                c = fixtures.DeliveredTest(); c.setUp()
+                try:
+                    if completed:
+                        path = c.worktree(); c.merge(path); lane = c.lane(path)
+                        def stop(stage):
+                            if stage == 'delivered_after_terminal': raise RuntimeError('before registry')
+                        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+                            with self.assertRaises(RuntimeError): c.engine.retire_delivered_worktrees(c.engine.plan(False), fetch=False)
+                    else:
+                        path, lane, _ = c.missing_lane()
+                    plan = c.engine.plan(False)
+                    refs = c.g(c.repo, 'show-ref')
+                    with mock.patch.object(retirement, 'require_no_visible_lane_users', return_value={
+                            'code': 'visible_process', 'remedy': 'late process using deleted folder'}) as scan:
+                        result = c.engine.retire_delivered_worktrees(plan, fetch=False)
+                    self.assertEqual(scan.call_count, 1)
+                    self.assertEqual(result['retired'], [])
+                    self.assertEqual(result['failures'][0]['code'], 'visible_process')
+                    self.assertEqual(api.load_governed_worktree_registry(c.repo)[0]['lanes'], [lane])
+                    self.assertEqual(c.g(c.repo, 'show-ref'), refs)
+                finally:
+                    c.doCleanups()
+
+    def test_review5_remaining_final_proof_window_and_last_git_observations(self):
+        import time
+        windows = {'plain': [], 'submodule': []}
+        for submodule in (False, True):
+            for sample in range(3):
+                c = fixtures.DeliveredTest(); c.setUp()
+                try:
+                    path = c.worktree()
+                    if submodule: c.submodule(path)
+                    c.merge(path)
+                    plan = c.engine.plan(False)
+                    scan_end, commands, durations = None, [], []
+                    def scan(folder):
+                        nonlocal scan_end
+                        scan_end = time.perf_counter(); commands.clear()
+                        return {'code': None}
+                    real = retirement.git
+                    def observe(root, *args, **kwargs):
+                        if args[:2] == ('worktree', 'remove'):
+                            durations.append(time.perf_counter() - scan_end)
+                            self.assertEqual(commands[-2:], ['ls-files', 'status'])
+                        if scan_end is not None: commands.append(args[0])
+                        return real(root, *args, **kwargs)
+                    with mock.patch.object(retirement, 'require_no_visible_lane_users', side_effect=scan), \
+                         mock.patch.object(retirement, 'git', side_effect=observe):
+                        result = c.engine.retire_delivered_worktrees(plan, fetch=False)
+                    self.assertEqual(result['failures'], [])
+                    self.assertEqual(len(result['retired']), 1)
+                    self.assertEqual(len(durations), 2 if submodule else 1)
+                    windows['submodule' if submodule else 'plain'].append(durations[-1])
+                finally:
+                    c.doCleanups()
+        print('\nFINAL_PROOF_WINDOW_SECONDS ' + json.dumps(windows), flush=True)
+
+
 class ForgeBatchReviewTest(unittest.TestCase):
     def graph(self):
         sha = 'a' * 40
@@ -969,6 +1161,33 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
             self.assertEqual(list(self.proc.iterdir()), [self.process])
             self.assertIsNone(self.inspect()['code'])
             self.assertEqual(self.inspect()['unreadable'], {123})
+
+    def test_review5_vanished_cwd_still_checks_positive_root_and_descriptor(self):
+        import syncwheel_retire_copy as processes
+        real = processes.os.readlink
+        def vanished(path, *args, **kwargs):
+            if str(path) == str(self.process / 'cwd'):
+                raise FileNotFoundError('cwd disappeared during inspection')
+            return real(path, *args, **kwargs)
+        for name in ('root', 'fd/1'):
+            with self.subTest(name=name):
+                link = self.process / name
+                previous = link.readlink() if link.exists() else None
+                if previous is not None: link.unlink()
+                link.symlink_to(self.worktree)
+                with mock.patch.object(processes.os, 'readlink', side_effect=vanished):
+                    result = self.inspect()
+                self.assertEqual(result['code'], 'visible_process')
+                self.assertEqual(result['unreadable'], set())
+                link.unlink()
+                if previous is not None: link.symlink_to(previous)
+
+    def test_review5_existing_empty_process_root_is_unknown(self):
+        import shutil
+        shutil.rmtree(self.process)
+        self.assertTrue(self.proc.is_dir())
+        self.assertEqual(list(self.proc.iterdir()), [])
+        self.assertEqual(self.inspect()['code'], 'in_use_unknown')
 
     def test_foreign_visibility_limit_is_reported_once_per_run(self):
         c = fixtures.DeliveredTest(); c.setUp(); self.addCleanup(c.doCleanups)

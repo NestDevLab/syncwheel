@@ -606,7 +606,10 @@ class DeliveredWorktrees:
                 section['held' if failure else 'candidates'].append({**item, **(failure or {})})
             for item in completed:
                 lane, desk = lanes.get(item['path']), desks.get(item['path'])
-                failure = self.prove_local(item, lane, desk, registry)
+                try:
+                    failure = self.prove_local(item, lane, desk, registry)
+                except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+                    failure = hold('planning_unavailable', f'restore readable completed record evidence and preview again: {exc}')
                 if failure:
                     section['held'].append({**item, **failure})
                 else:
@@ -616,7 +619,7 @@ class DeliveredWorktrees:
         completed = verified_completed
         section['held_pending'] = [intent for path, intent in pending.items()
                                    if any(item['path'] == path and item.get('same_operation')
-                                          for item in section['held'])]
+                                          for item in section['held'] + section['unknown'])]
         section['process_visibility'] = {'unreadable_other_users': len(self.unreadable_others),
                                                    'unreadable_processes': len(self.unreadable_processes)}
         section['completed'] = completed
@@ -675,7 +678,7 @@ class DeliveredWorktrees:
             if not (lane or desk) or os.path.lexists(path):
                 continue
             item = {**terminal, 'folder_absent': True, 'same_operation': True}
-            if self.matches_intent(item, terminal) and terminal.get('generation') == identity(lane) and terminal.get('desk_generation') == identity(desk):
+            if terminal.get('generation') == identity(lane) and terminal.get('desk_generation') == identity(desk):
                 result.append(item)
         return result
 
@@ -685,7 +688,7 @@ class DeliveredWorktrees:
     def append_retirement_event(self, kind, payload, key):
         return self.api.append_ledger_event(self.root, kind, payload, self.manifest_path, idempotency_key=key)
 
-    def cheap_final_probe(self, item):
+    def cheap_final_probe(self, item, lane, desk, registry):
         records = self.records()
         current = next((r for r in records if str(Path(r['path']).resolve()) == item['path']), None)
         if (not current or current.get('HEAD') != item['head']
@@ -694,6 +697,13 @@ class DeliveredWorktrees:
         usage = self.process_proof(item['path'], fresh=True)
         if usage:
             return usage
+        # Every mutable local proof follows the slow scan. Process checks are
+        # already deferred here; the last ignored/status calls stay next to remove.
+        failure = self.prove_local(item, lane, desk, registry)
+        if failure:
+            return failure
+        if item.get('reflog_commits'):
+            return hold('head_reflog_recovery_required', 'HEAD reflog changed during the final scan; preview again to anchor its new commits')
         ignored = ignored_hold(item['path'])
         if ignored:
             return ignored
@@ -760,7 +770,7 @@ class DeliveredWorktrees:
                 'path': item['path'], 'operation': intent['operation'], 'removal': removal,
             }, intent['operation'] + (':force-removal' if force else ':plain-removal'))
             self.checkpoint('before_final_probe')
-            failure = self.cheap_final_probe(item)
+            failure = self.cheap_final_probe(item, lane, desk, registry)
             if failure:
                 return failure
             # The normal path keeps Git's own dirt/lock checks. A single force
@@ -799,17 +809,23 @@ class DeliveredWorktrees:
                 except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
                     failures.append({'path': intent['path'], **hold('lock_release_failed', str(exc))})
             for terminal in completed:
-                lane = next((l for l in registry['lanes'] if l['id'] == terminal.get('lane')), None)
-                desk = next((d for d in registry.get('desks', []) if d['path'] == terminal['path']), None)
-                if (self.prove_local(terminal, lane, desk, registry)
-                        or self.process_proof(terminal['path'], fresh=True)):
-                    continue
-                if lane:
-                    registry['lanes'].remove(lane)
-                if desk:
-                    registry['desks'].remove(desk)
-                persist()
-                results.append(terminal)
+                try:
+                    lane = next((l for l in registry['lanes'] if l['id'] == terminal.get('lane')), None)
+                    desk = next((d for d in registry.get('desks', []) if d['path'] == terminal['path']), None)
+                    failure = self.prove_local(terminal, lane, desk, registry)
+                    if not failure:
+                        failure = self.process_proof(terminal['path'], fresh=True)
+                    if failure:
+                        failures.append({'path': terminal['path'], **failure})
+                        continue
+                    if lane:
+                        registry['lanes'].remove(lane)
+                    if desk:
+                        registry['desks'].remove(desk)
+                    persist()
+                    results.append(terminal)
+                except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+                    failures.append({'path': terminal['path'], **hold('retirement_failed', f'completed record could not be finalized: {exc}')})
             for path, item in sorted(candidates.items()):
                 intent = previous = None
                 try:
