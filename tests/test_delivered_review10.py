@@ -13,7 +13,6 @@ import unittest
 from unittest import mock
 
 import test_delivered_worktrees as fixtures
-import test_delivered_review9 as round9
 import syncwheel as api
 import syncwheel_delivered as retirement
 from syncwheel_restored import kept_lane, pending_checkout, release_command
@@ -162,12 +161,11 @@ import syncwheel_delivered as d
 repo = Path(sys.argv[2])
 manifest, manifest_path = api.require_manifest(repo, str(repo), None, None)
 d.require_no_visible_lane_users = lambda path: {'code': None, 'unreadable_others': set()}
-d.inspect_retirement_users = lambda paths: {str(p): {'code': None, 'unreadable_others': set()} for p in paths}
 def stop(stage):
     if stage == 'delivered_after_intent': os.kill(os.getpid(), signal.SIGKILL)
 api.governed_worktree_cleanup_checkpoint = stop
 engine = d.DeliveredWorktrees(api, repo, manifest, manifest_path)
-engine.retire_delivered_worktrees(engine.plan(False), delete_retired=False)
+engine.retire_delivered_worktrees(engine.plan(False))
 """
         child = subprocess.run([sys.executable, '-c', bootstrap, str(Path(api.__file__).parent), str(c.repo)],
                                cwd=c.tmp, text=True, capture_output=True, timeout=30)
@@ -179,6 +177,9 @@ engine.retire_delivered_worktrees(engine.plan(False), delete_retired=False)
         api.delivered_worktree_hints(c.repo, c.manifest, c.manifest_path, diagnostics,
                                     c.engine.records(), api.load_governed_worktree_registry(c.repo)[0])
         self.assertEqual(diagnostics, [])
+        self.assertEqual(self.gc()[0], 0)
+        self.assertEqual(self.gc()[0], 0)
+        self.assertTrue(path.exists())
         real_git = retirement.git
         def fail_lock(repo, *args, **kwargs):
             if args[:2] == ('worktree', 'lock'):
@@ -187,31 +188,12 @@ engine.retire_delivered_worktrees(engine.plan(False), delete_retired=False)
         # Keeping the folder in place on both attempts exposes duplicate intents.
         with mock.patch.object(retirement, 'git', side_effect=fail_lock):
             for _ in range(2):
-                self.assertEqual(self.gc()[0], 1)
+                self.assertEqual(self.gc(delivered=True)[0], 1)
         intents = [event for event in self.events() if event['type'] == retirement.INTENT]
         self.assertEqual(len(intents), 1)
-        self.assertEqual(self.gc()[0], 0)
-        self.assertEqual(self.gc()[0], 0)
+        self.assertEqual(self.gc(delivered=True)[0], 0)
+        self.assertEqual(self.gc(delivered=True)[0], 0)
         self.assertEqual(len([event for event in self.events() if event['type'] == retirement.INTENT]), 1)
         self.assertEqual(len(c.engine.operations(self.events())), 1)
         self.assertFalse(path.exists())
         self.assertTrue((Path(operation['destination']) / 'feature').is_file())
-
-
-class ProcessRoundTenTest(unittest.TestCase):
-    def setUp(self):
-        self.c = round9.ParentMountReviewTest()
-        self.c.setUp()
-        self.addCleanup(self.c.doCleanups)
-
-    def test_mapped_device_mismatch_still_holds_translated_path(self):
-        c = self.c
-        major, minor = (int(value) for value in c.device.split(':'))
-        (c.process / 'maps').write_text(f'1000-2000 rw-p 0 {major + 1:x}:{minor:x} 1 /sandbox/worktree/mapped\n')
-        self.assertEqual(c.inspect()['code'], 'visible_process')
-
-    def test_foreign_namespace_with_own_root_holds_unknown(self):
-        c = self.c
-        (c.process / 'root').unlink()
-        (c.process / 'root').symlink_to('/jail')
-        self.assertEqual(c.inspect()['code'], 'in_use_unknown')

@@ -388,22 +388,23 @@ syncwheel gc --lane <lane>
 syncwheel gc --apply --lane <lane>
 ```
 
-Delivered worktrees use two phases. Preview `gc --delivered`; apply
-`gc --apply --delivered` to set the complete folder and administration aside,
-registered and locked, while retaining branches and remote refs. Restore with
-`worktree restore-retired <id>` (preview) and `--apply`. `worktree list` shows IDs,
-dates, bytes, delete-after dates and restore commands, also as JSON.
+Delivered retirement frees no disk space. Preview `gc --delivered`; only
+`gc --apply --delivered` sets the complete folder and administration aside under
+an owned lock, retaining its branch. Restore with `worktree restore-retired <id>`
+(preview) and `--apply`. `worktree list` shows the original path, branch, date,
+size (computed with lstat only) and restore command, also as JSON.
 
-Only a later explicit delivered apply can delete, after the grace period (7 days
-by default; positive `worktree policy` preference `retirement_grace_days`).
-`--grace-days 0` shortens the wait but bypasses no check and never deletes a folder
-first set aside in the same run. Strict content checks run only in phase 2;
-changed or unqualified private-looking content holds with restore instructions. Plain gc
-and automatic preflights never delete set-aside folders. There is no timer.
-Restored subjects stay kept, even after edits or lease expiry, until explicitly
-released by name; the preview prints the applicable command.
-Unproven deletion stays held. Files placed inside recognised node_modules
-packages or generated caches can be deleted in phase 2.
+Set-aside and restored folders stay protected from ordinary cleanup, expiry,
+automatic preflights, branch pruning and bulk delivered gc, regardless of lease,
+head or files. Restored subjects require an explicitly named successful release
+or new set-aside. Suggested release commands preview first and warn that release
+removes ignored files too; the restored lane's preview lists them.
+
+To free space, restore and release the lane, or remove it manually after checking
+it. Deletion is future work. Main's ordinary expired-lane cleanup, named release,
+and coordination worktree/branch/backup gc remain unchanged, ignored files
+included, except for this protection. Plain gc and automatic steps never set
+folders aside. Missing delivered lanes/desks can close only their records.
 Read [the full contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
 
 ## Locate the CLI
@@ -966,10 +967,8 @@ complete source delivery, unsupported-recovery stops and agent-resource drift.
 It preserves repository approval and managed-state controls; the native-maintenance
 exception remains in its existing reference.
 
-Delivered retirement preserves the complete folder and administration in phase 1.
-Never force removal, create reflog anchors, or run strict content proofs there.
-Only explicit delivered gc can start phase 2 after its grace and strict proof.
-Keep the own lock throughout rename/repair. Before deletion, restore using the
-printed ID; after deletion starts, finish forward only. Never run Git inside a
-partially deleted folder or reconstruct missing administration. Report limited
-process visibility honestly; there is no filesystem-wide snapshot guarantee.
+Delivered retirement only sets folders aside and restores them. It never frees
+disk space. Use explicit `gc --apply --delivered` for set-aside/resume, keep the
+own lock throughout rename/repair, and preserve complete missing administration
+for recovery rather than reconstructing it. Only a successful named action ends
+restored retention. Never substitute ordinary cleanup for delivered retirement.

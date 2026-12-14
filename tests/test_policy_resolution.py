@@ -24,8 +24,8 @@ class PolicyResolutionTest(unittest.TestCase):
         self.assertEqual(resolved['effective'], DEFAULT_PREFERENCES)
         self.assertEqual(set(resolved['sources'].values()), {'default'})
         self.assertEqual(resolve_policy({}, {}), {
-            'effective': {'expiry': 'enforced', 'writer_exclusivity': 'legacy', 'retirement_grace_days': 7},
-            'sources': {'expiry': 'default', 'writer_exclusivity': 'default', 'retirement_grace_days': 'default'},
+            'effective': {'expiry': 'enforced', 'writer_exclusivity': 'legacy'},
+            'sources': {'expiry': 'default', 'writer_exclusivity': 'default'},
             'global': {}, 'repo': {},
         })
 
@@ -121,12 +121,12 @@ class PolicyResolutionTest(unittest.TestCase):
     def test_existing_worktree_api_keeps_its_schema_and_projects_wired_presets(self):
         result = resolve_policy(document(expiry='off'), document(writer_exclusivity='block'))
         self.assertEqual(result, {
-            'effective': {'expiry': 'off', 'writer_exclusivity': 'block', 'retirement_grace_days': 7},
-            'sources': {'expiry': 'global', 'writer_exclusivity': 'repo', 'retirement_grace_days': 'default'},
+            'effective': {'expiry': 'off', 'writer_exclusivity': 'block'},
+            'sources': {'expiry': 'global', 'writer_exclusivity': 'repo'},
             'global': {'expiry': 'off'}, 'repo': {'writer_exclusivity': 'block'},
         })
         self.assertEqual(resolve_policy(document(preset='minimal'))['effective'],
-                         {'expiry': 'off', 'writer_exclusivity': 'warn', 'retirement_grace_days': 7})
+                         {'expiry': 'off', 'writer_exclusivity': 'warn'})
 
 
 if __name__ == '__main__':

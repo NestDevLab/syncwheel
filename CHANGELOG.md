@@ -2,45 +2,20 @@
 
 ## 0.54.0
 
-- End restored retention only after successful release or durable set-aside,
-  preserving named retry protection. Print release previews with ignored-file
-  warnings and inventory. Coalesce plain pre-lock intents by checkout identity;
-  hold translated mappings despite device discrepancies and foreign process roots.
-
-- Isolate administration deletion in private custody and retain any directory
-  whose identity, token or gitdir is unproven, including during resume.
-- Check process-only filters, ident and encoding. Accept only the small numbered
-  mypy SQLite/header, empty editor-message and valid pnpm JSON rules; retain holds
-  for administrative refreshes, nontrivial editor messages, sparse absences and
-  unproved virtual node_modules instead of adding replacement proofs.
-
-- Retain restored lanes/desks/plain worktrees until explicitly named release,
-  independently of their renewed lease, working state or branch tip. Match lane
-  generations and desk identities rather than hiding new subjects at old paths.
-- Require contributions beyond a known branch starting point unless the branch
-  is the PR head. Translate parent mounts using actual process use and hold when
-  readable paths cannot be translated reliably.
-
-- Store stat snapshots once in private, digest-bound files instead of repeating
-  them in ledger events. Keep restore independent of snapshots and clean terminal
-  leftovers on retry. Recheck stats after the final rename while still restorable.
-- Qualify shipped credential/key-like package content against installer metadata;
-  retain newer/unqualified files and always retain strict private names.
-
-- Set exactly delivered worktrees aside intact under an owned lock, retaining
-  branches and remote refs; close matching lane/desk records. Add preview-first
-  `worktree restore-retired` and list operation IDs, dates, bytes and restore steps.
-- Delete only in a later explicit delivered gc after a configurable grace period
-  and one strict stat/content proof. Resume interrupted deletion forward without
-  running Git inside partial folders. No automatic deletion or timer.
-- Keep phase 1 proofs limited to delivery, ownership, processes, Git status,
-  operations and initialized submodules. Remove immediate deletion and reflog
-  anchoring; retain private content and complete administration for restoration.
-- Tighten phase 2 administration, filtered bytes and namespace process checks;
-  recognise modern Python/JavaScript caches and report newer package files.
-- Support missing delivered lanes/desks, local receipts during forge failure,
-  delivered-only journal gc and write-free previews. Preserve branch-kept receipts
-  across subsequent gc runs. Reserve ledger metadata from journal admission.
+- Set exactly delivered worktrees aside intact by atomic rename and Git repair,
+  retaining branches, ignored files and complete administration. Only explicit
+  `gc --apply --delivered` sets aside or resumes; no folder deletion or disk-space
+  reclamation is included. Close matching lane/desk records, including records
+  whose delivered folder is already gone.
+- Add preview-first `worktree restore-retired` and a read-only list of original
+  paths, branches, dates, lstat sizes and restore commands. Preserve interrupted
+  set-aside/restore operations under an owned lock.
+- Protect set-aside/restored folders from ordinary cleanup and branch pruning
+  until a successful named action. Preview release with an ignored-file warning
+  and inventory; coalesce plain pre-lock intents by checkout identity. Distinguish
+  new lanes/desks at old paths and require proven own branch contributions.
+- Use exact local merge receipts or bounded forge evidence, support delivered-only
+  journal gc and keep ledger metadata outside journal admission.
 
 ## 0.53.26 - 2026-12-14
 

@@ -30,23 +30,6 @@ from syncwheel_manifest import (
 )
 
 
-def nonnegative_days(value):
-    try:
-        result = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError('expected a nonnegative number of days')
-    if result < 0:
-        raise argparse.ArgumentTypeError('expected a nonnegative number of days')
-    return result
-
-
-def positive_days(value):
-    result = nonnegative_days(value)
-    if result == 0:
-        raise argparse.ArgumentTypeError('zero is allowed only as gc --grace-days 0')
-    return result
-
-
 def worktree_policy_field(value):
     fields = tuple(field.replace('_', '-') for field in POLICY_VALUES)
     if value not in fields:
@@ -81,13 +64,13 @@ def add_worktree_policy_parser(parent, commands, *, scope, common=None, name='wo
             if execution:
                 parser.add_argument('--preset', choices=tuple(PRESETS))
             for field, values in fields.items():
-                parser.add_argument('--' + field.replace('_', '-'), **({'type': positive_days} if values is None else {'choices': values}))
+                parser.add_argument('--' + field.replace('_', '-'), choices=values)
         if action == 'clear':
             # Python 3.11 applies choices to the empty list for nargs='*'.
             # Validate each supplied field instead, preserving clear-all.
             parser.add_argument('fields', nargs='*', type=(execution_policy_field if execution else worktree_policy_field), metavar='FIELD',
                                 help=('preference field or preset; omit to clear this scope' if execution else
-                                      'worktree preference field; omit to clear all'))
+                                      'expiry or writer-exclusivity; omit to clear both'))
         if action not in {'status', 'release-status'}:
             parser.add_argument('-a', '--apply', action='store_true')
 
@@ -613,8 +596,7 @@ def build_parser(commands, version):
         parents=[common],
     )
     gc_p.add_argument('-F', '--no-fetch', dest='fetch', action='store_false')
-    gc_p.add_argument('--grace-days', type=nonnegative_days, help='override the deferred retirement wait for this explicit delivered run only')
-    gc_p.add_argument('--delivered', action='store_true', help='apply only branch-preserving delivered worktree retirement')
+    gc_p.add_argument('--delivered', action='store_true', help='set delivered worktrees aside intact; never delete them')
     gc_p.add_argument('-a', '--apply', action='store_true')
     gc_p.add_argument('-j', '--json', action='store_true')
     gc_p.add_argument(

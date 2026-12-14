@@ -57,10 +57,6 @@ class DeliveredTest(unittest.TestCase):
                                          return_value={'code': None, 'unreadable_others': set()})
         process_view.start()
         self.addCleanup(process_view.stop)
-        batch_view = mock.patch.object(delivered, 'inspect_retirement_users', side_effect=lambda paths: {
-            str(path): {'code': None, 'unreadable_others': set()} for path in paths})
-        batch_view.start()
-        self.addCleanup(batch_view.stop)
         self.engine = delivered.DeliveredWorktrees(api, self.repo, self.manifest, self.manifest_path)
         self.forge = mock.patch.object(api, 'github_adapter_request', side_effect=AssertionError('unexpected forge read'))
         self.forge.start()
@@ -138,7 +134,7 @@ class DeliveredTest(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def cli(self, *args):
-        bootstrap = "import sys,runpy; from pathlib import Path; script=sys.argv.pop(1); sys.path.insert(0,str(Path(script).parent)); import syncwheel_delivered as d; d.require_no_visible_lane_users=lambda path: {'code':None,'unreadable_others':set()}; d.inspect_retirement_users=lambda paths: {str(path): {'code':None,'unreadable_others':set()} for path in paths}; sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"
+        bootstrap = "import sys,runpy; from pathlib import Path; script=sys.argv.pop(1); sys.path.insert(0,str(Path(script).parent)); import syncwheel_delivered as d; d.require_no_visible_lane_users=lambda path: {'code':None,'unreadable_others':set()}; sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"
         result = subprocess.run([sys.executable, '-c', bootstrap, str(Path(api.__file__)), *args, '--repo', str(self.repo)],
                                 cwd=self.tmp, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -170,9 +166,9 @@ class DeliveredTest(unittest.TestCase):
         self.g(self.repo, 'worktree', 'remove', str(path))
         return path, lane, proof
 
-    def aside(self, path=None, grace=None, selected=()):
-        plan = self.engine.plan(False, grace_days=grace, selected_lanes=selected)
-        result = self.engine.retire_delivered_worktrees(plan, lanes=selected, fetch=False, delete_retired=True)
+    def aside(self, selected=()):
+        plan = self.engine.plan(False, selected_lanes=selected)
+        result = self.engine.retire_delivered_worktrees(plan, lanes=selected)
         self.assertEqual(result['failures'], [], result)
         return result['newly_set_aside'][0]
 
@@ -182,7 +178,7 @@ class DeliveredTest(unittest.TestCase):
         admin = Path(self.g(path, 'rev-parse', '--absolute-git-dir'))
         (admin / 'SAVED_HEAD').write_text(self.g(path, 'rev-parse', 'HEAD') + '\n')
         before_refs = self.g(self.repo, 'show-ref')
-        operation = self.aside(grace=0)
+        operation = self.aside()
         self.assertFalse(path.exists())
         self.assertEqual((Path(operation['destination']) / 'private.secret').read_text(), 'private result')
         self.assertTrue(admin.exists()); self.assertTrue((admin / 'SAVED_HEAD').exists())
@@ -191,25 +187,7 @@ class DeliveredTest(unittest.TestCase):
         self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['lanes'], [])
         self.assertEqual(self.g(self.repo, 'status', '--porcelain'), '')
 
-    def test_clean_worktree_requires_a_later_explicit_run_to_delete(self):
-        path = self.worktree(); self.merge(path)
-        operation = self.aside(grace=0)
-        self.assertTrue(Path(operation['destination']).exists())
-        result = self.engine.retire_delivered_worktrees(self.engine.plan(False, grace_days=0), delete_retired=True)
-        self.assertEqual(result['failures'], [], result)
-        self.assertEqual(len(result['deleted']), 1)
-        self.assertFalse(Path(operation['destination']).exists())
-        self.assertEqual(self.g(self.repo, 'rev-parse', 'feature'), operation['head'])
 
-    def test_private_files_hold_only_phase_two_and_remain_restorable(self):
-        path = self.worktree(); self.merge(path)
-        (path / 'private.secret').write_text('keep')
-        operation = self.aside(grace=0)
-        result = self.engine.retire_delivered_worktrees(self.engine.plan(False, grace_days=0), delete_retired=True)
-        self.assertEqual(result['failures'][0]['code'], 'ignored_content')
-        self.assertIn('restore-retired', result['failures'][0]['remedy'])
-        self.engine.restore_retired(operation['operation'], apply=True)
-        self.assertEqual((path / 'private.secret').read_text(), 'keep')
 
     def test_restore_keeps_files_index_history_and_stash(self):
         path = self.worktree(); self.merge(path); self.lane(path)
@@ -244,21 +222,10 @@ class DeliveredTest(unittest.TestCase):
         self.assertEqual(self.g(path, 'branch', '--show-current'), '')
 
     def test_plain_gc_never_deletes_an_existing_aside(self):
-        path = self.worktree(); self.merge(path); operation = self.aside(grace=0)
-        self.engine.retire_delivered_worktrees(self.engine.plan(False, grace_days=0), delete_retired=False)
+        path = self.worktree(); self.merge(path); operation = self.aside()
+        self.command_gc('apply')
         self.assertTrue(Path(operation['destination']).exists())
 
-    def test_grace_period_preference_override_and_clock_rollback(self):
-        path = self.worktree(); self.merge(path); operation = self.aside()
-        started = datetime.datetime.fromisoformat(operation['set_aside_at'])
-        with mock.patch.object(self.engine, 'now', return_value=started + datetime.timedelta(days=6)):
-            self.assertFalse(self.engine.plan(False)['set_aside'][0]['eligible'])
-        with mock.patch.object(api, 'retirement_grace_days', return_value=14), mock.patch.object(self.engine, 'now', return_value=started + datetime.timedelta(days=8)):
-            self.assertFalse(self.engine.plan(False)['set_aside'][0]['eligible'])
-        with mock.patch.object(self.engine, 'now', return_value=started - datetime.timedelta(seconds=1)):
-            self.assertFalse(self.engine.plan(False, grace_days=0)['set_aside'][0]['eligible'])
-        with mock.patch.object(self.engine, 'now', return_value=started + datetime.timedelta(days=7)):
-            self.assertTrue(self.engine.plan(False)['set_aside'][0]['eligible'])
 
     def test_missing_lane_closes_only_its_record(self):
         path, lane, _ = self.missing_lane()
@@ -300,7 +267,7 @@ class DeliveredTest(unittest.TestCase):
         (path / 'feature').write_text('changed')
         self.assert_hold(path, 'dirty')
 
-    def test_grace_preference_and_restore_cli_are_preview_first(self):
+    def test_restore_cli_and_listing_are_preview_first(self):
         path = self.worktree(); self.merge(path); operation = self.aside()
         preview = json.loads(self.cli('worktree', 'restore-retired', operation['operation'], '--json'))
         self.assertFalse(preview['applied'])

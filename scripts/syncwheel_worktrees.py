@@ -1565,7 +1565,7 @@ class GovernedWorktrees:
 
     def reconcile_governed_worktrees(
         self, manifest, manifest_path=None, candidate_ids=None, repair_all_paths=False,
-        *, protect_foreign_lanes=False, target_stacks=None, exclude_ids=None,
+        *, protect_foreign_lanes=False, target_stacks=None,
     ):
         repo_root = self.repository.root
         with self.governed_worktree_registry_lock():
@@ -1576,7 +1576,7 @@ class GovernedWorktrees:
             foreign_hold = self.automatic_cleanup_hold() if protect_foreign_lanes else None
             from syncwheel_restored import kept_lane
             keep_events = self.ledger.load_ledger_events(repo_root, manifest_path)
-            protect_lane = lambda lane: (bool(kept_lane(keep_events, lane)) or lane['id'] in (exclude_ids or set())
+            protect_lane = lambda lane: (bool(kept_lane(keep_events, lane))
                                          or (foreign_hold and foreign_hold(lane)))
             self.recover_governed_worktree_registry_from_ledger(
                 registry,

@@ -14,8 +14,6 @@ from unittest import mock
 import test_delivered_worktrees as fixtures
 import syncwheel as api
 import syncwheel_delivered as retirement
-from syncwheel_delivered_checks import checkout_bytes_hold
-from syncwheel_retired_snapshot import snapshot_path
 
 
 OLD = {'GIT_COMMITTER_DATE': '2020-01-01T00:00:00Z'}
@@ -35,7 +33,6 @@ script = sys.argv.pop(1)
 sys.path.insert(0, str(Path(script).parent))
 import syncwheel_delivered as retirement
 retirement.require_no_visible_lane_users = lambda path: {{'code': None, 'unreadable_others': set()}}
-retirement.inspect_retirement_users = lambda paths: {{str(path): {{'code': None, 'unreadable_others': set()}} for path in paths}}
 import syncwheel_worktrees as worktrees
 for name in ('reconcile_governed_worktrees', 'governed_worktree_cleanup_candidates'):
     real = getattr(worktrees.GovernedWorktrees, name)
@@ -53,7 +50,7 @@ runpy.run_path(script, run_name='__main__')
 
 
     def test_b1_restored_lane_survives_bulk_and_preflight_matrix_after_lease_expires(self):
-        commands = [('gc', '--no-fetch'), ('gc', '--apply', '--no-fetch'),
+        commands = [('gc', '--no-fetch'), ('gc', '--apply', '--no-fetch'), ('gc', '--apply', '--delivered', '--no-fetch'),
                     ('stack', 'set', 'other', 'main'), ('sync',), ('publish',),
                     ('reconcile', '--apply', '--no-fetch', '--rebuild', 'none', '--skip-integration')]
         for variant in ('clean', 'dirty', 'ignored', 'commit', 'amended'):
@@ -95,11 +92,11 @@ runpy.run_path(script, run_name='__main__')
             if stage == 'delivered_after_restore_unlock': raise RuntimeError('interrupted restore')
         with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
             with self.assertRaises(RuntimeError): c.engine.restore_retired(operation['operation'], apply=True)
-        c.engine.retire_delivered_worktrees(c.engine.plan(False), delete_retired=False)
+        c.engine.retire_delivered_worktrees(c.engine.plan(False))
         self.assertTrue(path.exists())
         c.engine.restore_retired(operation['operation'], apply=True)
         selected = c.engine.plan(False, selected_lanes=['feature'])
-        result = c.engine.retire_delivered_worktrees(selected, lanes=['feature'], delete_retired=True)
+        result = c.engine.retire_delivered_worktrees(selected, lanes=['feature'])
         self.assertEqual(result['failures'], [], result); self.assertFalse(path.exists())
 
 
@@ -121,7 +118,7 @@ runpy.run_path(script, run_name='__main__')
                 operation = c.aside(); c.engine.restore_retired(operation['operation'], apply=True)
                 self.assertEqual(c.engine.plan(False)['kept'][0]['code'], 'restored_kept')
                 plan = c.engine.plan(False, selected_lanes=[operation['operation']])
-                result = c.engine.retire_delivered_worktrees(plan, lanes=[operation['operation']], delete_retired=True)
+                result = c.engine.retire_delivered_worktrees(plan, lanes=[operation['operation']])
                 self.assertEqual(result['failures'], [], result); self.assertFalse(path.exists())
             finally: c.doCleanups()
 
@@ -166,54 +163,3 @@ runpy.run_path(script, run_name='__main__')
         operation = result['newly_set_aside'][0]; shutil.rmtree(operation['admin'])
         with self.assertRaisesRegex(api.SyncwheelError, 'git worktree repair'):
             c.engine.restore_retired(operation['operation'], apply=True)
-
-
-
-class ParentMountReviewTest(unittest.TestCase):
-    def setUp(self):
-        import tempfile
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name); self.work = self.base / 'worktree'; self.work.mkdir()
-        self.proc = self.base / 'proc'; self.process = self.proc / '321'
-        (self.process / 'ns').mkdir(parents=True); (self.process / 'fd').mkdir()
-        (self.proc / 'self/ns').mkdir(parents=True)
-        (self.proc / 'self/ns/mnt').symlink_to('mnt:[1]'); (self.process / 'ns/mnt').symlink_to('mnt:[2]')
-        info = self.work.stat(); self.device = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
-        (self.proc / 'self/mountinfo').write_text(f'1 0 {self.device} / / rw - ext4 fixture rw\n')
-        (self.process / 'root').symlink_to('/')
-        (self.process / 'cwd').symlink_to('/sandbox')
-        (self.process / 'maps').write_text('')
-        self.mounts = f'1 0 {self.device} / / rw - ext4 fixture rw\n2 1 {self.device} {self.base} /sandbox rw - ext4 fixture rw\n'
-        (self.process / 'mountinfo').write_text(self.mounts)
-
-    def inspect(self):
-        from syncwheel_retire_copy import inspect_lane_users
-        return inspect_lane_users(self.work, self.proc)
-
-    def test_b4_parent_mount_alone_does_not_hold(self):
-        self.assertIsNone(self.inspect()['code'])
-
-    def test_b4_parent_mount_cwd_inside_holds(self):
-        (self.process / 'cwd').unlink(); (self.process / 'cwd').symlink_to('/sandbox/worktree')
-        self.assertEqual(self.inspect()['code'], 'visible_process')
-
-    def test_b4_parent_mount_open_descriptor_inside_holds(self):
-        (self.process / 'fd/1').symlink_to('/sandbox/worktree/file')
-        self.assertEqual(self.inspect()['code'], 'visible_process')
-
-    def test_b4_direct_bind_of_worktree_holds(self):
-        with (self.process / 'mountinfo').open('a') as stream:
-            stream.write(f'3 1 {self.device} {self.work} /direct rw - ext4 fixture rw\n')
-        self.assertEqual(self.inspect()['code'], 'visible_process')
-
-    def test_b4_parent_mount_mapping_inside_holds(self):
-        major, minor = (int(value) for value in self.device.split(':'))
-        (self.process / 'maps').write_text(f'1000-2000 rw-p 0 {major:x}:{minor:x} 1 /sandbox/worktree/mapped\n')
-        self.assertEqual(self.inspect()['code'], 'visible_process')
-
-    def test_b4_untranslatable_paths_remain_held(self):
-        (self.process / 'mountinfo').write_text(f'2 1 {self.device} {self.base} /sandbox rw - ext4 fixture rw\n')
-        (self.process / 'cwd').unlink(); (self.process / 'cwd').symlink_to('/unknown')
-        self.assertEqual(self.inspect()['code'], 'in_use_unknown')
-        (self.process / 'mountinfo').write_text('2 1 999:999 /foreign /sandbox rw - ext4 fixture rw\n')
-        self.assertEqual(self.inspect()['code'], 'in_use_unknown')

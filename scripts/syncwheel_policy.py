@@ -9,8 +9,7 @@ from syncwheel_errors import SyncwheelError
 
 
 POLICY_KEY = 'worktree_policy'
-WORKTREE_FIELDS = ('expiry', 'writer_exclusivity', 'retirement_grace_days')
-NUMERIC_FIELDS = {'retirement_grace_days': 7}
+WORKTREE_FIELDS = ('expiry', 'writer_exclusivity')
 PR_GUARD_DEFAULTS = {'pr_base_alignment': 'forge', 'pr_primary_index': 'advisory'}
 FIELD_VALUES = {
     'expiry': ('off', 'enforced'),
@@ -86,7 +85,7 @@ def configuration_values(document, label, *, fields=None, allow_presets=True):
     preset = value.get('preset') if allow_presets else None
     if allow_presets and 'preset' in value and (not isinstance(preset, str) or preset not in PRESETS):
         raise SyncwheelError(f'invalid {label}.{POLICY_KEY} preset: {preset!r}')
-    expanded = {field: PRESETS[preset][field] for field in selected if field in PRESETS[preset]} if preset else {}
+    expanded = {field: PRESETS[preset][field] for field in selected} if preset else {}
     for field, setting in value.items():
         if field == 'preset':
             if not isinstance(setting, str) or setting not in PRESETS:
@@ -94,8 +93,7 @@ def configuration_values(document, label, *, fields=None, allow_presets=True):
             if allow_presets:
                 continue
             raise SyncwheelError(f'{label} presets require execution-policy')
-        valid = (type(setting) is int and setting >= 1) if field in NUMERIC_FIELDS else (field in FIELD_VALUES and setting in FIELD_VALUES[field])
-        if not valid:
+        if field not in FIELD_VALUES or setting not in FIELD_VALUES[field]:
             raise SyncwheelError(f'invalid {label}.{POLICY_KEY} setting: {field}={setting!r}')
         if field in selected:
             expanded[field] = setting
@@ -111,9 +109,9 @@ def resolve_preferences(global_document, repo_document=None, lane_document=None,
     No preset changes Git/CAS/ownership, authority or forge enforcement.
     """
     selected = tuple(FIELD_VALUES if fields is None else fields)
-    if any(field not in FIELD_VALUES and field not in NUMERIC_FIELDS for field in selected):
+    if any(field not in FIELD_VALUES for field in selected):
         raise SyncwheelError('unsupported policy field selection')
-    effective = {field: DEFAULT_PREFERENCES.get(field, NUMERIC_FIELDS.get(field)) for field in selected}
+    effective = {field: DEFAULT_PREFERENCES[field] for field in selected}
     sources = dict.fromkeys(selected, 'default')
     details = {field: {'scope': 'default', 'kind': 'default'} for field in selected}
     layers = {}
@@ -136,7 +134,7 @@ def resolve_preferences(global_document, repo_document=None, lane_document=None,
     if not isinstance(floor, dict):
         raise SyncwheelError('mandatory policy floor must be an object')
     for field, minimum in floor.items():
-        if field not in selected or field not in FIELD_VALUES or minimum not in FIELD_VALUES[field]:
+        if field not in selected or minimum not in FIELD_VALUES[field]:
             raise SyncwheelError(f'invalid mandatory policy floor: {field}={minimum!r}')
         order = FIELD_VALUES[field]
         current = effective[field]
