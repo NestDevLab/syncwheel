@@ -39,7 +39,11 @@ add `--apply` only for an authorized commit or fast-forward push. To catch up
 with other writers, use `journal pull` (plan) and `journal pull --apply`, never
 a raw `git merge` or `git pull`. Snapshot and publish fetch first and automatically
 replay unpublished diverged snapshots using isolated recovery. Conflicts stop
-with exit code 2 and preserve local state; publish never force-pushes. Resolve
+with exit code 2 and preserve local state; publish never force-pushes. For snapshots
+published elsewhere and superseded remotely, preview `journal realign`, then use
+`journal realign --apply` only when authorized. It proves historical content
+equivalence and archives uncommitted files before aligning; patches are not
+reapplied and nothing is pushed. Resolve
 journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
 each parked `conflict` entry into the working tree keeping both sides' intent,
 then `journal publish --apply`. Ask a human only when the sides contradict. Scheduler
