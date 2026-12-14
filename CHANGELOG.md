@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.24 - 2026-12-14
+
+- Add digest-bound, explicit per-commit acceptance of published superseded journal snapshots when exact historical blob proof is unavailable. Preview every unproven postimage, require the exact full-SHA set and a reason, reject local-only content and stale plans, recheck remote publication and backup reachability before aligning, and retain private decision and recovery evidence. Automatic proof and non-forced publication remain unchanged.
+
 ## 0.53.23 - 2026-12-14
 
 - Add explicit journal realignment for snapshots published elsewhere whose exact content is already present or superseded in remote journal history. Refuse unique snapshots, save uncommitted files as private binary patches and a backup ref, then align under the managed ref guard without pushing.

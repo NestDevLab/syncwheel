@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.23`
+Current version: `0.53.24`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -1730,17 +1730,44 @@ ref. Each changed path's resulting blob and mode (including absence) must match
 an entry in the remote journal's ancestry since the common base, including that
 base. A historical match proves supersession when newer remote work changed it.
 This is exact content equivalence, not a heuristic that any later edit supersedes
-local work. Unproven snapshots are all listed by commit and path, and the command
-refuses without changing the branch, index or files. No-op snapshots carry no
+local work. Unproven snapshots produce an `acceptance-required` preview (exit 2),
+with full SHAs, subjects, publishing refs, and each path's blob and mode in the
+snapshot and remote tip. Preview writes no receipt, backup, index or working
+files; only the existing remote fetch runs. No-op snapshots carry no
 unique content. Merge snapshots, unmerged indexes, sparse/assume-unchanged index
 entries and dirty submodules are refused.
+
+When exact proof cannot establish supersession, review every unproven commit
+and explicitly accept only those already published on another remote ref:
+
+```bash
+syncwheel journal realign --apply \
+  --accept-superseded <full-40-hex-commit> \
+  --accept-superseded <another-full-40-hex-commit> \
+  --reason "Published snapshots were superseded" --plan-digest <preview-planDigest>
+```
+
+All three flags are required when anything is unproven. The accepted set must
+exactly equal the preview's unproven set: no partial list, duplicates,
+abbreviations, ranges, refs, `all`, unknown or already-proven commits. A blank
+reason is refused. Acceptance flags are refused when all snapshots are proven.
+Unique local-only commits cannot be accepted: publish them on another remote ref
+first. Publication is checked again immediately before moving the local branch.
+The digest binds the branch, remote, local head, remote tip and exact unproven
+entries; a changed plan requires a fresh preview and decision. Automatic proof
+remains exact; acceptance does not infer semantic or line-level equivalence.
 
 Apply saves the staged and unstaged changes as private binary `staged.patch` and
 `unstaged.patch` files under the Git directory, including untracked files as
 additions. It also saves the original index and a receipt. A local
 `refs/backup/syncwheel/journal-realign/...` ref pins a backup commit whose first
 parent is the original local head, second parent preserves the staged index, and
-tree preserves the working files. The archive and patches are private; they may
+tree preserves the working files. Before moving, Syncwheel verifies that this
+ref resolves to the saved backup and contains every accepted commit. The private
+receipt records accepted SHAs, path blobs and modes, publishing refs, reason,
+time and digest. JSON results and terminal recovery instructions give exact
+`git show` commands for the old head and each accepted path; reading requires no
+force or branch mutation. The archive and patches are private; they may
 contain unfinished or sensitive local work and are never published.
 
 Only after preserving that state does Syncwheel move the local branch to the

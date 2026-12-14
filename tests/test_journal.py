@@ -480,6 +480,292 @@ class JournalModeTest(unittest.TestCase):
         self.assertEqual((self.repo / '.git/index').read_bytes(), index)
         self.assertEqual((self.repo / 'notes.txt').read_text(), 'never merged\n')
 
+    def acceptance_fixture(self):
+        config = {'pins': dict.fromkeys(('alpha', 'beta', 'gamma', 'delta'), 'base'), 'revision': 1}
+        self.local_commit('shared.json', json.dumps(config) + '\n')
+        self.git('push', '-q', 'origin', 'journal')
+        commits = [self.local_commit('notes.txt', 'absorbed\n')]
+        config['pins'].update(alpha='new-alpha', beta='new-beta')
+        commits.append(self.local_commit('shared.json', json.dumps(config) + '\n'))
+        commits.append(self.local_commit('local.txt', 'present\n'))
+        config['pins'].update(gamma='new-gamma', delta='new-delta')
+        commits.append(self.local_commit('shared.json', json.dumps(config) + '\n'))
+        commits.append(self.local_commit('summary.txt', 'complete\n'))
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/snapshots')
+        # A forward commit withdraws the pins on that published ref.
+        withdrawn = dict(config, pins=dict.fromkeys(config['pins'], 'base'))
+        tree = self.root / 'withdrawn'
+        subprocess.run(['git', 'clone', '-q', '-b', 'snapshots', str(self.remote), str(tree)], check=True)
+        (tree / 'shared.json').write_text(json.dumps(withdrawn) + '\n')
+        subprocess.run(['git', 'add', '.'], cwd=tree, check=True)
+        subprocess.run(['git', '-c', 'user.name=Other', '-c', 'user.email=other@example.invalid',
+                        'commit', '-qm', 'withdraw pins'], cwd=tree, check=True)
+        subprocess.run(['git', 'push', '-q', 'origin', 'snapshots'], cwd=tree, check=True)
+        self.publish_from_other_clone({'notes.txt': 'absorbed\n', 'local.txt': 'present\n',
+                                       'summary.txt': 'complete\n'})
+        withdrawn['revision'] = 2
+        tip = self.publish_from_other_clone({'shared.json': json.dumps(withdrawn) + '\n'})
+        return commits, tip
+
+    def realign_state(self):
+        return {
+            'head': self.git('rev-parse', 'HEAD'),
+            'index': (self.repo / '.git/index').read_bytes(),
+            'refs': self.git('for-each-ref', '--format=%(refname) %(objectname)',
+                             'refs/heads/', 'refs/backup/'),
+            'files': {str(p.relative_to(self.repo)): p.read_bytes() for p in self.repo.rglob('*')
+                      if p.is_file() and '.git' not in p.relative_to(self.repo).parts},
+            'receipts': list((self.repo / '.git/syncwheel/journal-realign').glob('**/*')),
+        }
+
+    def acceptance_plan(self):
+        return json.loads(self.cli('journal', 'realign', expected=2).stdout)
+
+    def acceptance_args(self, plan, commits=None, reason='Published pins withdrawn by forward change'):
+        args = ['journal', 'realign', '--apply', '--plan-digest', plan['planDigest'], '--reason', reason]
+        for commit in commits if commits is not None else [item['commit'] for item in plan['unproven']]:
+            args += ['--accept-superseded', commit]
+        return args
+
+    def test_realign_acceptance_preview_exactly_two_full_postimages_and_no_writes(self):
+        commits, tip = self.acceptance_fixture()
+        (self.repo / 'notes.txt').write_text('unfinished\n')
+        (self.repo / 'untracked.txt').write_text('untracked\n')
+        state = self.realign_state()
+        plan = self.acceptance_plan()
+        self.assertEqual(self.realign_state(), state)
+        self.assertEqual(plan['status'], 'acceptance-required')
+        self.assertEqual(plan['commits'], commits)
+        self.assertEqual([item['commit'] for item in plan['unproven']], [commits[1], commits[3]])
+        self.assertEqual(set(plan['equivalent_remote_revisions']), {commits[i] for i in (0, 2, 4)})
+        self.assertRegex(plan['planDigest'], r'^[0-9a-f]{64}$')
+        self.assertEqual(self.acceptance_plan()['planDigest'], plan['planDigest'])
+        for item in plan['unproven']:
+            self.assertEqual(item['subject'], 'local snapshot')
+            self.assertEqual(item['publishing_refs'], ['refs/heads/snapshots'])
+            self.assertEqual(item['unproven_paths'], ['shared.json'])
+            self.assertEqual(item['paths']['shared.json'], {
+                'commit': {'mode': '100644', 'blob': self.git('rev-parse', item['commit'] + ':shared.json')},
+                'remote_tip': {'mode': '100644', 'blob': self.git('rev-parse', tip + ':shared.json')},
+            })
+
+    def test_realign_acceptance_refuses_missing_partial_extra_abbreviated_duplicate_proven_unknown(self):
+        commits, _tip = self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        required = [commits[1], commits[3]]
+        cases = [([], 'missing: '), ([required[0]], required[1]),
+                 (required + [commits[0]], 'extra: ' + commits[0]),
+                 ([required[0][:12], required[1]], 'full 40-hex'),
+                 (required + [required[0]], 'duplicate'),
+                 ([commits[0], required[1]], 'extra: ' + commits[0]),
+                 (required + ['f' * 40], 'extra: ' + 'f' * 40)]
+        cases += [([value, required[1]], 'full 40-hex') for value in ('all', 'HEAD', 'a..b')]
+        state = self.realign_state()
+        for accepted, message in cases:
+            with self.subTest(accepted=accepted):
+                result = self.cli(*self.acceptance_args(plan, accepted), expected=2)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.realign_state(), state)
+        result = self.cli('journal', 'realign', '--apply', expected=2)
+        self.assertIn('acceptance-required', result.stderr)
+        self.assertEqual(self.realign_state(), state)
+
+    def test_realign_acceptance_requires_reason_digest_and_every_flag(self):
+        self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        state = self.realign_state()
+        for reason in ('', '   ', '\t\n'):
+            with self.subTest(reason=reason):
+                result = self.cli(*self.acceptance_args(plan, reason=reason), expected=2)
+                self.assertIn('non-empty --reason', result.stderr)
+        args = self.acceptance_args(plan)
+        for flag in ('--reason', '--plan-digest'):
+            incomplete = list(args)
+            offset = incomplete.index(flag)
+            del incomplete[offset:offset + 2]
+            self.cli(*incomplete, expected=2)
+        preview_flags = list(args)
+        preview_flags.remove('--apply')
+        self.assertIn('require --apply', self.cli(*preview_flags, expected=2).stderr)
+        self.assertEqual(self.realign_state(), state)
+
+    def test_realign_acceptance_digest_stale_after_remote_move(self):
+        self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        self.publish_from_other_clone({'later.txt': 'later\n'})
+        state = self.realign_state()
+        self.assertIn('stale', self.cli(*self.acceptance_args(plan), expected=2).stderr)
+        self.assertEqual(self.realign_state(), state)
+
+    def test_realign_acceptance_digest_stale_after_local_commit(self):
+        self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        self.local_commit('new.txt', 'new\n')
+        state = self.realign_state()
+        self.assertIn('stale', self.cli(*self.acceptance_args(plan), expected=2).stderr)
+        self.assertEqual(self.realign_state(), state)
+
+    def test_realign_acceptance_refuses_local_only_unique_commit_even_if_named(self):
+        commits, _tip = self.acceptance_fixture()
+        unique = self.local_commit('unique.txt', 'only local\n')
+        plan = self.acceptance_plan()
+        self.assertEqual(plan['unproven'][-1]['commit'], unique)
+        self.assertEqual(plan['unproven'][-1]['publishing_refs'], [])
+        state = self.realign_state()
+        result = self.cli(*self.acceptance_args(plan), expected=2)
+        self.assertIn('local-only unique commits: ' + unique, result.stderr)
+        self.assertIn('publish them on another remote ref first', result.stderr)
+        self.assertEqual(self.realign_state(), state)
+
+    def test_realign_acceptance_refuses_deleted_publishing_ref_between_preview_and_apply(self):
+        self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        self.git('push', '-q', 'origin', ':refs/heads/snapshots')
+        state = self.realign_state()
+        self.assertIn('stale', self.cli(*self.acceptance_args(plan), expected=2).stderr)
+        self.assertEqual(self.realign_state(), state)
+        fresh = self.acceptance_plan()
+        self.assertIn('publish them', self.cli(*self.acceptance_args(fresh), expected=2).stderr)
+
+    def test_realign_acceptance_archives_dirty_state_verifies_backup_receipt_and_publish(self):
+        commits, tip = self.acceptance_fixture()
+        self.arm_ref_guard()
+        plan = self.acceptance_plan()
+        (self.repo / 'notes.txt').write_text('staged\n')
+        self.git('add', 'notes.txt')
+        (self.repo / 'notes.txt').write_text('unstaged\n')
+        (self.repo / 'untracked.bin').write_bytes(b'\x00saved\xff')
+        index = (self.repo / '.git/index').read_bytes()
+        output = self.cli(*self.acceptance_args(plan))
+        result = json.loads(output.stdout)
+        self.assertTrue(result['changed'])
+        self.assertEqual(self.git('rev-parse', 'HEAD'), tip)
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertEqual(self.git('rev-parse', result['backup_ref'] + '^1'), commits[-1])
+        for commit in (commits[1], commits[3]):
+            self.git('merge-base', '--is-ancestor', commit, result['backup_ref'])
+        receipt = json.loads((Path(result['archive']) / 'receipt.json').read_text())
+        self.assertEqual(receipt, result)
+        self.assertEqual(receipt['accepted_commits'], sorted([commits[1], commits[3]]))
+        self.assertEqual(receipt['unproven'], plan['unproven'])
+        self.assertEqual(receipt['planDigest'], plan['planDigest'])
+        self.assertEqual(receipt['reason'], 'Published pins withdrawn by forward change')
+        self.assertIn('time', receipt)
+        self.assertEqual((Path(result['archive']) / 'index').read_bytes(), index)
+        self.assertEqual((Path(result['archive']) / 'receipt.json').stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.git('show', result['backup_ref'] + ':notes.txt'), 'unstaged')
+        self.assertEqual(self.git('show', result['backup_ref'] + '^2:notes.txt'), 'staged')
+        self.assertEqual(subprocess.check_output(['git', 'show', result['backup_ref'] + ':untracked.bin'],
+                                                cwd=self.repo), b'\x00saved\xff')
+        self.assertIn(result['read_original_head'], output.stderr)
+        for command in result['read_accepted_content']:
+            self.assertIn(command, output.stderr)
+            self.assertEqual(subprocess.check_output(shlex.split(command), cwd=self.repo),
+                             subprocess.check_output(['git', 'show', shlex.split(command)[-1]], cwd=self.repo))
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/journal').split()[0], tip)
+        (self.repo / 'notes.txt').write_text('after realign\n')
+        published = json.loads(self.cli('journal', 'publish', '--apply').stdout)
+        self.assertTrue(published['changed'])
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/journal').split()[0],
+                         self.git('rev-parse', 'HEAD'))
+
+    def test_realign_accepted_deletion_reports_absence_and_reads_previous_content(self):
+        self.local_commit('deleted file.txt', 'original\n')
+        self.git('push', '-q', 'origin', 'journal')
+        self.git('rm', '-q', 'deleted file.txt')
+        self.git('commit', '-qm', 'delete old file')
+        commit = self.git('rev-parse', 'HEAD')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/snapshots')
+        self.publish_from_other_clone({'deleted file.txt': 'remote revision\n'})
+        plan = self.acceptance_plan()
+        entries = plan['unproven'][0]['paths']['deleted file.txt']
+        self.assertEqual(entries['commit'], {'mode': None, 'blob': None})
+        self.assertEqual(entries['remote_tip']['mode'], '100644')
+        output = self.cli(*self.acceptance_args(plan))
+        result = json.loads(output.stdout)
+        commands = result['read_accepted_content']
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(shlex.split(commands[0]), ['git', '--literal-pathspecs', 'show', commit,
+                                                   '--', 'deleted file.txt'])
+        deletion = subprocess.check_output(shlex.split(commands[0]), cwd=self.repo)
+        self.assertIn(b'deleted file mode 100644', deletion)
+        self.assertEqual(subprocess.check_output(shlex.split(commands[1]), cwd=self.repo), b'original\n')
+        for command in commands:
+            self.assertIn(command, output.stderr)
+        self.git('merge-base', '--is-ancestor', commit, result['backup_ref'])
+
+    def acceptance_workflow(self, plan):
+        module = self.load_module()
+        workflow = module.JournalWorkflow(module._JournalRepository(self.repo))
+        manifest = json.loads((self.repo / '.syncwheel/manifest.json').read_text())
+        kwargs = {'apply': True, 'accept_superseded': [item['commit'] for item in plan['unproven']],
+                  'reason': 'Published pins withdrawn', 'plan_digest': plan['planDigest']}
+        return workflow, manifest, kwargs
+
+    def test_realign_acceptance_interruption_after_backup_retains_original_content(self):
+        commits, _tip = self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        (self.repo / 'notes.txt').write_text('unfinished\n')
+        state = self.realign_state()
+        workflow, manifest, kwargs = self.acceptance_workflow(plan)
+        with mock.patch.object(workflow, 'recover_move', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(Exception, 'retained backup.*interrupted'):
+                workflow.realign(manifest, **kwargs)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), commits[-1])
+        self.assertEqual((self.repo / '.git/index').read_bytes(), state['index'])
+        self.assertEqual((self.repo / 'notes.txt').read_text(), 'unfinished\n')
+        receipts = list((self.repo / '.git/syncwheel/journal-realign').glob('*/receipt.json'))
+        self.assertEqual(len(receipts), 1)
+        receipt = json.loads(receipts[0].read_text())
+        self.assertEqual(receipt['status'], 'prepared')
+        for commit in receipt['accepted_commits']:
+            self.git('merge-base', '--is-ancestor', commit, receipt['backup_ref'])
+
+    def test_realign_acceptance_rechecks_publication_right_before_move(self):
+        self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        workflow, manifest, kwargs = self.acceptance_workflow(plan)
+        fetch = workflow.fetch_recovery_refs
+        calls = 0
+        def withdraw():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                self.git('push', '-q', 'origin', ':refs/heads/snapshots')
+            return fetch()
+        head = self.git('rev-parse', 'HEAD')
+        with mock.patch.object(workflow, 'fetch_recovery_refs', side_effect=withdraw):
+            with mock.patch.object(workflow, 'recover_move') as move:
+                with self.assertRaisesRegex(Exception, 'publishing refs changed'):
+                    workflow.realign(manifest, **kwargs)
+                move.assert_not_called()
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(calls, 3)
+
+    def test_realign_acceptance_refuses_unreachable_backup_before_move(self):
+        self.acceptance_fixture()
+        plan = self.acceptance_plan()
+        workflow, manifest, kwargs = self.acceptance_workflow(plan)
+        tip = workflow.repository.tip
+        def corrupt(root, ref):
+            return '0' * 40 if ref.startswith('refs/backup/') else tip(root, ref)
+        with mock.patch.object(workflow.repository, 'tip', side_effect=corrupt):
+            with mock.patch.object(workflow, 'recover_move') as move:
+                with self.assertRaisesRegex(Exception, 'backup does not resolve'):
+                    workflow.realign(manifest, **kwargs)
+                move.assert_not_called()
+
+    def test_realign_fully_proven_needs_no_flags_and_refuses_acceptance_flags(self):
+        first, _head, _tip = self.realign_fixture()
+        state = self.realign_state()
+        for flags in (['--accept-superseded', first], ['--reason', 'unused'], ['--plan-digest', 'unused']):
+            with self.subTest(flags=flags):
+                self.assertIn('require unproven', self.cli('journal', 'realign', '--apply', *flags, expected=2).stderr)
+                self.assertEqual(self.realign_state(), state)
+        self.assertEqual(json.loads(self.cli('journal', 'realign').stdout)['unproven'], [])
+        self.assertTrue(json.loads(self.cli('journal', 'realign', '--apply').stdout)['changed'])
+        self.assertIn('require unproven', self.cli('journal', 'realign', '--apply', '--reason', 'unused', expected=2).stderr)
+
     def test_realign_preserves_ignored_obstruction_before_any_ref_move(self):
         _first, head, _tip = self.realign_fixture()
         self.publish_from_other_clone({'ignored.txt': 'remote\n', 'blocked': 'remote file\n'})

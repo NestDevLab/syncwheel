@@ -42,8 +42,17 @@ replay unpublished diverged snapshots using isolated recovery. Conflicts stop
 with exit code 2 and preserve local state; publish never force-pushes. For snapshots
 published elsewhere and superseded remotely, preview `journal realign`, then use
 `journal realign --apply` only when authorized. It proves historical content
-equivalence and archives uncommitted files before aligning; patches are not
-reapplied and nothing is pushed. Resolve
+equivalence and archives uncommitted files before aligning. An unproven preview
+returns `acceptance-required` and exit 2, listing full SHAs, subjects, publishing
+refs and per-path blob/mode pairs. To accept superseded snapshots already
+published elsewhere, use `--apply`, repeat `--accept-superseded <full-40-hex-SHA>`
+for exactly the unproven set, and supply a non-empty `--reason` and the preview's
+`--plan-digest`. Local-only unique commits remain refused: publish them first.
+Changed heads, tips or unproven entries require a new preview. Acceptance flags
+are refused for fully proven snapshots. Publication and backup reachability are
+rechecked before the branch moves; the private receipt records the decision and
+exact `git show` recovery commands. Patches are not reapplied and nothing is
+pushed. Resolve
 journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
 each parked `conflict` entry into the working tree keeping both sides' intent,
 then `journal publish --apply`. Ask a human only when the sides contradict. Scheduler

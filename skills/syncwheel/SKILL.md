@@ -233,6 +233,18 @@ reported directory) into the working tree keeping both sides' intent, run
 `journal publish --apply`, and delete the parked directory. Ask only when the two
 sides contradict each other.
 
+For snapshots already published elsewhere and superseded remotely, preview
+`journal realign`. Exact historical blob/mode matches need no acceptance flags.
+An `acceptance-required` preview exits 2 and lists every unproven SHA and path.
+Apply only after reviewing that list: repeat `--accept-superseded <full-40-hex-SHA>`
+for exactly those commits, with a non-empty `--reason` and the preview's
+`--plan-digest`. Local-only unique commits must be published elsewhere first;
+stale plans and acceptance flags for fully proven snapshots are refused.
+Realignment rechecks remote publication, verifies the backup contains every
+accepted commit, archives dirty/untracked files privately and never pushes.
+Use the receipt's `git show` commands to read the old content; archived changes
+are not reapplied.
+
 A deployment channel pins an exact base revision plus an ordered branch
 composition of exact stack revisions, commit lists, base provenance, and
 dependency closure/order. It is separate from a stack, from the full integration
