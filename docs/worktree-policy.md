@@ -183,3 +183,10 @@ are skipped; a positive match or unusable `/proc` holds. Reflog-only commits are
 anchored before removal unless the kept branch's reflog already retains them;
 submodule reflogs require external recovery. Later gc runs retain branches
 covered by branch-kept receipts even after their worktree records are gone.
+
+Delivered planning scans process use once across all matched paths. Each apply
+removal attempt scans freshly before its last ignored-file and status checks.
+Own locks are released on refusal/error and matching held retries; foreign locks
+are retained. Reflog recovery records only graph tips and resumes from refs that
+were created before an interrupted ledger event. Text diagnostics escape
+undecodable paths.

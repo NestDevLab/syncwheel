@@ -966,3 +966,10 @@ unusable `/proc` hold cleanup. Plain Git removal is
 preferred. Force is limited to Git's submodule refusal with renewed proofs, and
 the result records it. A remaining unregistered folder needs explicit recovery;
 do not remove it with a raw recursive-delete fallback.
+
+Delivered planning scans processes once for all matched paths. On apply, scan
+processes freshly before the last ignored-file and status calls, then remove
+without another slow observation. Record only reflog graph tips; recover refs
+from the exact unfinished operation prefix after interruption and list them in
+text output. Release only verified own lock tokens on refusal/error, including
+matching held retries; previews retain locks. Escape undecodable diagnostic paths.
