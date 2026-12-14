@@ -1,5 +1,5 @@
 {
-  "source": "Python 3.12, six local shards, 2026-09-21; multi-ref repair tests: Python 3.12.3, targeted nice 19, 2026-12-14; additional tests: Python 3.12.3, targeted nice 19, 2026-12-14 (subsecond measurements use CI default 1s)",
+  "source": "Python 3.12, six local shards, 2026-09-21; multi-ref repair tests: Python 3.12.3, targeted nice 19, 2026-12-14; additional tests: Python 3.12.3, targeted nice 19, 2026-12-14 (subsecond measurements use CI default 1s); post-publication repair tests: Python 3.12.3, targeted nice 19, 2026-12-14",
   "minimum_seconds": 1.0,
   "weights": {
     "test_a14_refuses_dirt_added_after_reset_destination_preflight": 8.5,
@@ -291,9 +291,12 @@
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_failed_mixed_or_repeated_results_without_new_tips_are_uncertain": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_failed_push_requires_every_new_tip_or_stays_uncertain": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_landed_push_with_lost_reply_is_repaired": 14.2,
+    "test_coordination_multi_repair.MultiRefRepairTest.test_repair_postflight_guard_and_claim_errors_are_phase_aware": 17.5,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_rejection_matching_does_not_invent_a_winning_writer": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_remote_failure_observes_old_or_new_tips": 1.0,
     "test_coordination_multi_repair.MultiRefRepairTest.test_repair_successful_push_to_two_urls_is_repaired": 10.8,
+    "test_coordination_multi_repair.MultiRefRepairTest.test_repair_successors_at_each_read_and_after_lost_reply": 34.3,
+    "test_coordination_multi_repair.MultiRefRepairTest.test_repair_unreadable_or_unrelated_later_state_reports_only_proven_facts": 39.6,
     "test_coordination_multi_repair.MultiRefRepairTest.test_single_ref_repair_keeps_legacy_plan_and_evidence_shape": 3.4,
     "test_journal.JournalModeTest.test_delivery_commands_are_forbidden": 1.1,
     "test_journal.JournalModeTest.test_park_conflicts_leaves_overlapping_edits_for_the_resolver": 1.7,
@@ -496,6 +499,7 @@
     "test_stack_land.StackLandTest.test_overrides_need_a_reason_and_are_recorded_in_the_plan": 3.6,
     "test_stack_land.StackLandTest.test_plan_then_exact_lease_fast_forward_and_idempotent_receipt": 12.3,
     "test_stack_land.StackLandTest.test_pr_requirement_returns_a_non_mutating_pr_route": 2.8,
+    "test_startup_update_policy.StartupUpdatePolicyTest.test_cache_refresh_after_downgrade_and_offline_upgrade": 1.0,
     "test_startup_update_policy.StartupUpdatePolicyTest.test_upgraded_install_refreshes_cache_and_unchanged_version_reuses_it": 1.0,
     "test_syncwheel.SyncwheelFixtureTest.test_a_stolen_uninitialized_lock_keeps_its_creator_out_of_the_critical_section": 1.8,
     "test_syncwheel.SyncwheelFixtureTest.test_automatic_branch_advanced_remedy_reanchors_and_completes_with_gc": 3.7,
