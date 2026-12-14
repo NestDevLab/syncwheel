@@ -109,9 +109,9 @@ them.
 
 For repositories providing packages, rules, skills, plugins, settings,
 instructions, hooks or runtime harness artifacts, use the owning artifact
-manager and its configured distribution workspace. When Agentwheel owns these
-resources, use its existing fleet/profile and source package or configuration;
-do not copy generated resources directly into runtime homes.
+manager and its configured distribution workspace. Use that manager's declared
+source package or configuration and target profile; do not copy generated
+resources directly into runtime homes.
 
 Runtime harness edits are not durable delivery. Change the owning source package
 or manager configuration, follow the approved source-delivery process, run an
