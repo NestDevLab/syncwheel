@@ -10752,6 +10752,8 @@ def command_journal_realign(args):
     print(json.dumps(result, indent=2))
     if result.get('backup_ref'):
         print('Read original head: ' + result['read_original_head'], file=sys.stderr)
+        print('Read saved worktree: ' + result['read_saved_worktree'], file=sys.stderr)
+        print(result['submodule_recovery'], file=sys.stderr)
         for command in result['read_accepted_content']:
             print('Read accepted content: ' + command, file=sys.stderr)
     return 2 if result.get('status') == 'acceptance-required' else 0

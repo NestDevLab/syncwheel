@@ -44,16 +44,24 @@ published elsewhere and superseded remotely, preview `journal realign`, then use
 `journal realign --apply` only when authorized. It proves historical content
 equivalence and archives uncommitted files before aligning. An unproven preview
 returns `acceptance-required` and exit 2, listing full SHAs, subjects, publishing
-refs and per-path blob/mode pairs. To accept superseded snapshots already
-published elsewhere, use `--apply`, repeat `--accept-superseded <full-40-hex-SHA>`
+refs as `{remote, ref}`, per-path blob/mode pairs and `saved_paths` to be archived,
+not reapplied. Both previews perform the same obstruction/index checks. If no
+snapshot is published, use `journal recover`; a self remote is not publication.
+To accept superseded snapshots already published elsewhere, use `--apply`, repeat `--accept-superseded <full-40-hex-SHA>`
 for exactly the unproven set, and supply a non-empty `--reason` and the preview's
-`--plan-digest`. Local-only unique commits remain refused: publish them first.
-Changed heads, tips or unproven entries require a new preview. Acceptance flags
-are refused for fully proven snapshots. Publication and backup reachability are
-rechecked before the branch moves; the private receipt records the decision and
-exact `git show` recovery commands. Patches are not reapplied and nothing is
-pushed. Resolve
-journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
+`--plan-digest`. In a mixed set, keep local-only work unless you judge it
+superseded; only then publish it elsewhere before acceptance. Changed heads,
+tips or unproven path/blob/mode entries require a new preview. Publishing ref
+lists are excluded from the digest, but every accepted commit must remain
+published at each recheck. The automatic path keeps its original fetch sequence.
+Acceptance flags are refused for fully proven snapshots. Accepted realignment
+rechecks publication; backup reachability is verified before the branch moves.
+The private receipt records the decision and
+exact recovery commands: `git show` for blobs and root-anchored deletions,
+`git ls-tree` for gitlinks, and `git diff <backup-ref>^1 <backup-ref>` for saved
+working edits. Backups cannot hold submodule commits; retain those repositories
+separately. Successful receipts omit `remedy`. Patches are not reapplied and
+nothing is pushed. Resolve journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
 each parked `conflict` entry into the working tree keeping both sides' intent,
 then `journal publish --apply`. Ask a human only when the sides contradict. Scheduler
 install/remove is also plan-first and Linux-only.

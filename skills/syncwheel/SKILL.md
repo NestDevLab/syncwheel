@@ -235,15 +235,25 @@ sides contradict each other.
 
 For snapshots already published elsewhere and superseded remotely, preview
 `journal realign`. Exact historical blob/mode matches need no acceptance flags.
-An `acceptance-required` preview exits 2 and lists every unproven SHA and path.
+An `acceptance-required` preview exits 2 and lists every unproven SHA and path,
+`{remote, ref}` publication evidence and `saved_paths` to archive without reapplying.
+Both previews check obstructions and index flags. If nothing is published, use
+`journal recover`; remotes sharing this Git common directory do not count.
 Apply only after reviewing that list: repeat `--accept-superseded <full-40-hex-SHA>`
 for exactly those commits, with a non-empty `--reason` and the preview's
-`--plan-digest`. Local-only unique commits must be published elsewhere first;
-stale plans and acceptance flags for fully proven snapshots are refused.
-Realignment rechecks remote publication, verifies the backup contains every
-accepted commit, archives dirty/untracked files privately and never pushes.
-Use the receipt's `git show` commands to read the old content; archived changes
-are not reapplied.
+`--plan-digest`. In a mixed set, keep local-only work unless judged superseded;
+only then publish it elsewhere before accepting it. Digest inputs exclude the
+publishing ref list, but every accepted commit must remain published. Stale
+content plans and acceptance flags for fully proven snapshots are refused.
+The proven path retains its original fetch/recheck sequence.
+Accepted realignment rechecks remote publication and verifies the backup contains
+every accepted commit. Realignment archives dirty/untracked files privately and
+never pushes.
+Use the receipt's recovery commands: `git show` for blobs and root-anchored
+deletions, `git ls-tree` for gitlinks, and `git diff` from the saved head to the
+backup for working edits. The backup stores gitlinks, not submodule commits;
+retain submodule repositories separately. Successful receipts omit `remedy`.
+Archived changes are not reapplied.
 
 A deployment channel pins an exact base revision plus an ordered branch
 composition of exact stack revisions, commit lists, base provenance, and
