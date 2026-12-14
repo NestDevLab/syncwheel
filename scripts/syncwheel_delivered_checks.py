@@ -41,10 +41,11 @@ def fingerprint(root, *, writable=False):
     return {'entries': entries, 'files': files, 'bytes': size}
 
 
-def fingerprint_changes(before, after):
+def fingerprint_changes(before, after, *, renamed_root=False):
     original, current = before['entries'], after['entries']
     names = sorted(name for name in original.keys() | current.keys()
-                   if original.get(name) != current.get(name))
+                   if (original.get(name, [])[:-1] != current.get(name, [])[:-1]
+                       if renamed_root and name == '.' else original.get(name) != current.get(name)))
     return {'paths': names[:10], 'total': len(names)}
 
 

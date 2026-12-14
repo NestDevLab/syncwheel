@@ -17,6 +17,7 @@ import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
+from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot
 from syncwheel_retire_copy import (
     inspect_lane_users as require_no_visible_lane_users,
     inspect_lane_users_many as inspect_retirement_users,
@@ -29,6 +30,7 @@ INTENT = 'delivered_worktree_retirement_intent'
 TERMINAL = 'delivered_worktree_retired'
 RESTORING = 'delivered_worktree_restoring'
 RESTORED = 'delivered_worktree_restored'
+CHECKING = 'delivered_worktree_deletion_checking'
 DELETING = 'delivered_worktree_deletion_started'
 DELETED = 'delivered_worktree_deleted'
 
@@ -418,6 +420,8 @@ class DeliveredWorktrees:
                 if failure:
                     view['remedy'] += '; ' + view['restore_command']
                 view['ignored_inventory'] = [{k: v for k, v in entry.items() if k != 'observation'} for entry in intent.get('ignored_inventory', [])]
+            if intent['state'] == 'checking_delete':
+                view['remedy'] = 'Deletion has not started; ' + view['restore_command'] + ' --apply'
             section['set_aside'].append(view)
         for intent in pending.values():
             section['protected_branches'].append(intent.get('branch'))
@@ -508,17 +512,21 @@ class DeliveredWorktrees:
         return section
 
     @staticmethod
-    def pending(events):
+    def operations(events):
         operations = {}
         stages = {INTENT: 'preparing', TERMINAL: 'set_aside', RESTORING: 'restoring',
-                  RESTORED: 'restored', DELETING: 'deleting', DELETED: 'deleted'}
+                  RESTORED: 'restored', CHECKING: 'checking_delete', DELETING: 'deleting', DELETED: 'deleted'}
         for event in events:
             payload = event.get('payload') or {}
             operation = payload.get('operation')
             if event.get('type') in stages and operation:
                 operations[operation] = {**operations.get(operation, {}), **payload,
                                          'state': 'closed_absent' if payload.get('state') == 'closed_absent' else stages[event['type']]}
-        return {key: value for key, value in operations.items()
+        return operations
+
+    @staticmethod
+    def pending(events):
+        return {key: value for key, value in DeliveredWorktrees.operations(events).items()
                 if value['state'] not in {'restored', 'deleted', 'closed_absent'}}
 
     def now(self):
@@ -673,11 +681,12 @@ class DeliveredWorktrees:
             self.restore_operation(operation, registry, persist)
             return self.operation_failure(operation, 'working state changed during the move')
         moment = self.now()
-        terminal = {**operation, 'state': 'set_aside', 'set_aside_at': moment.isoformat(),
-                    'delete_after': (moment + datetime.timedelta(days=days)).isoformat(),
-                    'folder_fingerprint': fingerprint(destination), 'admin_fingerprint': fingerprint(Path(operation['admin']))}
-        terminal['bytes'] = terminal['folder_fingerprint']['bytes'] + terminal['admin_fingerprint']['bytes']
-        self.append_retirement_event(TERMINAL, terminal, operation['operation'] + ':set-aside')
+        delta = {'operation': operation['operation'], 'set_aside_at': moment.isoformat(),
+                 'delete_after': (moment + datetime.timedelta(days=days)).isoformat(),
+                 **save_snapshot(operation, fingerprint(destination), fingerprint(Path(operation['admin'])))}
+        self.checkpoint('after_snapshot')
+        self.append_retirement_event(TERMINAL, delta, operation['operation'] + ':set-aside')
+        terminal = {**operation, **delta, 'state': 'set_aside'}
         self.checkpoint('after_set_aside')
         self.remove_registration(terminal, registry, persist)
         self.checkpoint('after_registry')
@@ -687,8 +696,12 @@ class DeliveredWorktrees:
         if operation['state'] == 'deleting':
             raise SyncwheelError('deletion has started; only gc --apply --delivered can finish it')
         original, destination = Path(operation['path']), Path(operation['destination'])
-        source = destination if destination.exists() else original
-        if original.exists() and (destination.exists() or operation['state'] not in {'preparing', 'restoring'}):
+        aliases = [destination] + ([Path(operation['delete_path'])] if operation.get('delete_path') else [])
+        present = [path for path in aliases if os.path.lexists(path)]
+        if len(present) > 1:
+            raise SyncwheelError('both retirement locations exist; neither folder was touched')
+        source = present[0] if present else original
+        if original.exists() and (present or operation['state'] not in {'preparing', 'restoring'}):
             raise SyncwheelError('original path exists; neither folder was touched')
         for collection, saved in (('lanes', operation.get('saved_lane')), ('desks', operation.get('saved_desk'))):
             if saved and any(row != saved and row.get('id', row.get('path')) == saved.get('id', saved.get('path'))
@@ -704,7 +717,7 @@ class DeliveredWorktrees:
         usage = self.process_proof(source, fresh=True)
         if usage:
             raise SyncwheelError(usage['remedy'])
-        self.append_retirement_event(RESTORING, operation, operation['operation'] + ':restore-intent')
+        self.append_retirement_event(RESTORING, {'operation': operation['operation']}, operation['operation'] + ':restore-intent')
         self.checkpoint('before_restore_move')
         if source != original:
             self.rename_retirement_folder(source, original)
@@ -736,7 +749,9 @@ class DeliveredWorktrees:
         git(self.root, 'worktree', 'unlock', str(original))
         self.checkpoint('after_restore_unlock')
         result = {**operation, 'reattached': reattached, 'state': 'restored'}
-        self.append_retirement_event(RESTORED, result, operation['operation'] + ':restored')
+        self.append_retirement_event(RESTORED, {'operation': operation['operation'], 'reattached': reattached}, operation['operation'] + ':restored')
+        self.checkpoint('after_restored')
+        remove_snapshot(operation)
         try:
             destination.parent.rmdir()
         except OSError:
@@ -744,14 +759,18 @@ class DeliveredWorktrees:
         return result
 
     def restore_retired(self, identifier, *, apply=False):
-        operations = self.pending(self.api.load_ledger_events(self.root, self.manifest_path))
+        operations = self.operations(self.api.load_ledger_events(self.root, self.manifest_path))
         matches = [operation for operation in operations.values() if operation['operation'] == identifier]
         if len(matches) != 1:
             raise SyncwheelError('unknown retired worktree id; use gc --delivered to list ids')
         operation = matches[0]
-        if operation['state'] == 'deleting':
-            raise SyncwheelError('deletion has started; finish with gc --apply --delivered')
-        if os.path.lexists(operation['path']) and (os.path.lexists(operation['destination']) or operation['state'] not in {'preparing', 'restoring'}):
+        if operation['state'] in {'deleting', 'deleted', 'closed_absent'}:
+            raise SyncwheelError('deletion has started or this folder is already absent; use gc --apply --delivered')
+        if operation['state'] == 'restored':
+            if apply:
+                remove_snapshot(operation)
+            return {**self.retired_view(operation, self.grace_days()), 'applied': apply, 'already_restored': True}
+        if os.path.lexists(operation['path']) and (os.path.lexists(operation.get('delete_path') or operation['destination']) or operation['state'] not in {'preparing', 'restoring'}):
             raise SyncwheelError('original path exists; neither folder was touched')
         if not apply:
             return {**self.retired_view(operation, self.grace_days()), 'applied': False}
@@ -763,6 +782,7 @@ class DeliveredWorktrees:
     def deletion_proof(self, operation):
         from syncwheel_delivered_checks import administration_hold, checkout_bytes_hold, fingerprint, fingerprint_changes, working_tree_hold
         from syncwheel_retired_inventory import ignored_inventory
+        snapshot = load_snapshot(operation)
         path = Path(operation['destination'])
         self.require_checkout(operation, path)
         failure = self.process_proof(path, fresh=True)
@@ -778,7 +798,7 @@ class DeliveredWorktrees:
             return hold('dirty', 'restore and preserve the changed working state')
         for label, root in (('folder', path), ('admin', Path(operation['admin']))):
             observed = fingerprint(root, writable=True)
-            changed = fingerprint_changes(operation[label + '_fingerprint'], observed)
+            changed = fingerprint_changes(snapshot[label], observed)
             if changed['total']:
                 return hold('retired_content_changed', label + ' changed: ' + ', '.join(changed['paths']) + f"; total {changed['total']}")
             if label == 'folder':
@@ -793,6 +813,31 @@ class DeliveredWorktrees:
                 operation['ignored_inventory'] = [{k: v for k, v in entry.items() if k != 'observation'} for entry in inventory]
         return None
 
+    def start_deletion(self, operation):
+        from syncwheel_delivered_checks import fingerprint, fingerprint_changes
+        delta = {'operation': operation['operation'],
+                 'delete_path': str(Path(operation['destination']).with_name('proven-deleting'))}
+        self.append_retirement_event(CHECKING, delta, operation['operation'] + ':delete-check')
+        operation.update(delta, state='checking_delete')
+        self.checkpoint('before_delete_rename')
+        self.operation_lock(operation)
+        self.rename_retirement_folder(operation['destination'], operation['delete_path'])
+        self.checkpoint('after_delete_rename')
+        snapshot = load_snapshot(operation)
+        for label, root in (('folder', Path(operation['delete_path'])), ('admin', Path(operation['admin']))):
+            observed = fingerprint(root, writable=True)
+            # Our own rename changes only the checkout directory's ctime.
+            changed = fingerprint_changes(snapshot[label], observed, renamed_root=label == 'folder')
+            if changed['total']:
+                return self.operation_failure(operation, label + ' changed after final rename: '
+                        + ', '.join(changed['paths']) + f"; total {changed['total']}", 'retired_content_changed')
+        self.checkpoint('after_final_stat')
+        self.operation_lock(operation)
+        self.append_retirement_event(DELETING, {'operation': operation['operation']}, operation['operation'] + ':delete-started')
+        operation['state'] = 'deleting'
+        self.checkpoint('after_delete_started')
+        return self.finish_deletion(operation)
+
     def finish_deletion(self, operation):
         # This path deliberately executes no Git command, even when .git is gone.
         source, deleting, admin = map(Path, (operation['destination'], operation['delete_path'], operation['admin']))
@@ -801,7 +846,6 @@ class DeliveredWorktrees:
         if source.exists():
             self.operation_lock(operation)
             self.rename_retirement_folder(source, deleting)
-        self.checkpoint('after_delete_rename')
         if os.path.lexists(deleting):
             info = deleting.lstat()
             if [info.st_dev, info.st_ino] != operation['checkout_identity'] or not stat.S_ISDIR(info.st_mode):
@@ -815,7 +859,9 @@ class DeliveredWorktrees:
                 raise SyncwheelError('administration identity changed during deletion')
             shutil.rmtree(admin)
         self.checkpoint('after_admin_deleted')
-        self.append_retirement_event(DELETED, operation, operation['operation'] + ':deleted')
+        self.append_retirement_event(DELETED, {'operation': operation['operation']}, operation['operation'] + ':deleted')
+        self.checkpoint('after_deleted')
+        remove_snapshot(operation)
         try:
             source.parent.rmdir()
         except OSError:
@@ -825,11 +871,18 @@ class DeliveredWorktrees:
     def retire_delivered_worktrees(self, section, lanes=None, fetch=True, *, delete_retired=False):
         results, deleted, failures = [], [], []
         days = section.get('grace_days', self.grace_days())
-        existing = list(self.pending(self.api.load_ledger_events(self.root, self.manifest_path)).values())
+        operations = self.operations(self.api.load_ledger_events(self.root, self.manifest_path))
+        existing = [operation for operation in operations.values() if operation['state'] not in {'restored', 'deleted', 'closed_absent'}]
         selected = lambda operation: not lanes or operation.get('lane') in lanes
         with self.deferred_process_checks(), self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             persist = self.service.governed_worktree_registry_cas_persister(registry)
+            for operation in operations.values():
+                if operation['state'] in {'restored', 'deleted'} and selected(operation):
+                    try:
+                        remove_snapshot(operation)
+                    except OSError as exc:
+                        failures.append(self.operation_failure(operation, 'snapshot cleanup incomplete: ' + str(exc)))
             for operation in existing:
                 if not selected(operation):
                     continue
@@ -844,10 +897,11 @@ class DeliveredWorktrees:
                             if failure:
                                 failures.append(self.operation_failure(operation, failure['remedy'], failure['code']))
                                 continue
-                            operation = {**operation, 'state': 'deleting', 'delete_path': str(Path(operation['destination']).with_name('proven-deleting'))}
-                            self.append_retirement_event(DELETING, operation, operation['operation'] + ':delete-started')
-                            self.checkpoint('after_delete_started')
-                            deleted.append(self.finish_deletion(operation))
+                            result = self.start_deletion(operation)
+                            (failures if result.get('code') else deleted).append(result)
+                    elif operation['state'] == 'checking_delete' and delete_retired:
+                        failures.append(self.operation_failure(operation,
+                            'interrupted before deletion; restore before planning another retirement'))
                     elif operation['state'] == 'deleting' and delete_retired:
                         deleted.append(self.finish_deletion(operation))
                 except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:

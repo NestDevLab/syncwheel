@@ -26,6 +26,15 @@ def private_name(name):
                 or value.endswith(('.p12', '.pfx', '.jks', '.keystore', '.kdbx', '.dump', '.sql', '.rdb')))
 
 
+def always_private_in_package(name):
+    value = name.casefold()
+    return bool(value.startswith('.env') or value in {'.npmrc', '.envrc'}
+                or value.endswith('.env') or '.env.' in value
+                or (value.startswith('id_') and not value.endswith('.pub'))
+                or re.search(r'\.(db|sqlite|sqlite3|mdb|db3|duckdb)(-(wal|shm|journal))?$', value)
+                or value.endswith(('.kdbx', '.dump', '.sql', '.rdb')))
+
+
 def compiled_python(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
         header = stream.read(16)
@@ -37,8 +46,9 @@ def compiled_python(path):
 def ignored_inventory(path, git, observation=None):
     """Reuse a single stat observation; group nested caches under their top root.
 
-    Newer installed files are evidence to display, not proof of private work.
-    No fresh-install measurement currently qualifies holding them on age alone.
+    Shipped credential/key-like names inside a real package need installer
+    metadata at least as new as the entry. Strict private names always hold.
+    Age alone does not hold other installed files.
     """
     path = Path(path)
     observation = observation if observation is not None else fingerprint(path)
@@ -70,6 +80,15 @@ def ignored_inventory(path, git, observation=None):
             return True
         count = 2 if relative[0].startswith('@') else 1
         return regular('/'.join((*parts[:index + 1], *relative[:count], 'package.json')))
+
+    def package_start(parts):
+        for index, part in enumerate(parts[:-1]):
+            if part == 'node_modules':
+                count = 2 if parts[index + 1].startswith('@') else 1
+                prefix = parts[:index + 1 + count]
+                if regular('/'.join((*prefix, 'package.json'))):
+                    return index + 1
+        return None
 
     def generated(name, parts, index, mode):
         if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
@@ -119,18 +138,25 @@ def ignored_inventory(path, git, observation=None):
         mode = entries[name][2]
         known_mypy_database = (index is not None and parts[index] == '.mypy_cache'
                                and len(parts[index + 1:]) == 2 and parts[-1] == 'cache.db')
-        private = any(private_name(part) for part in parts[:-1]) or (private_name(parts[-1]) and not known_mypy_database)
+        root = str(Path(*parts[:index + 1])) if index is not None else name
+        stamps = [entries[root + '/' + marker][4] for marker in INSTALLER_METADATA
+                  if regular(root + '/' + marker)] if index is not None and parts[index] == 'node_modules' else []
+        start = package_start(parts) if index is not None and parts[index] == 'node_modules' else None
+        if start is None:
+            private = any(private_name(part) for part in parts[:-1]) or (private_name(parts[-1]) and not known_mypy_database)
+        else:
+            shipped = bool(stamps and entries[name][4] <= max(stamps))
+            private = (any(private_name(part) for part in parts[:start])
+                       or any(always_private_in_package(part) for part in parts[start:])
+                       or (not shipped and any(private_name(part) for part in parts[start:])))
         if private or not generated(name, parts, index, mode):
             bad.add(name)
-        root = str(Path(*parts[:index + 1])) if index is not None else name
         entry = roots.setdefault(root, {'path': root, 'files': 0, 'bytes': 0, 'newer_files': [], 'observation': {}})
         entry['observation'][name] = entries[name]
         if not stat.S_ISDIR(mode):
             entry['files'] += 1
             entry['bytes'] += entries[name][3]
             if index is not None and parts[index] == 'node_modules':
-                stamps = [entries[root + '/' + marker][4] for marker in INSTALLER_METADATA
-                          if regular(root + '/' + marker)]
                 if stamps and entries[name][4] > max(stamps):
                     entry['newer_files'].append(name)
     result = sorted(roots.values(), key=lambda entry: entry['path'])

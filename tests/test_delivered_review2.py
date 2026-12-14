@@ -111,7 +111,7 @@ class DeferredLifecycleReviewTest(unittest.TestCase):
                 finally: c.doCleanups()
 
     def test_phase_two_interruptions_resume_forward(self):
-        for stage in ('after_delete_started', 'after_delete_rename', 'during_delete', 'after_folder_deleted', 'after_admin_deleted'):
+        for stage in ('after_delete_started', 'during_delete', 'after_folder_deleted', 'after_admin_deleted'):
             with self.subTest(stage=stage):
                 c = fixtures.DeliveredTest(); c.setUp()
                 try:
@@ -131,9 +131,10 @@ class DeferredLifecycleReviewTest(unittest.TestCase):
         import sys
         import time
         stages = [('aside', stage) for stage in ('after_intent', 'before_move', 'after_rename', 'after_repair',
-                  'after_detach', 'after_set_aside', 'after_registry')]
+                  'after_detach', 'after_snapshot', 'after_set_aside', 'after_registry')]
         stages += [('restore', stage) for stage in ('before_restore_move', 'after_restore_move', 'before_restore_unlock', 'after_restore_unlock')]
-        stages += [('delete', stage) for stage in ('after_delete_started', 'after_delete_rename', 'during_delete',
+        stages += [('check', stage) for stage in ('before_delete_rename', 'after_delete_rename', 'after_final_stat')]
+        stages += [('delete', stage) for stage in ('after_delete_started', 'during_delete',
                    'inside_rmtree', 'after_folder_deleted', 'after_admin_deleted')]
         for action, stage in stages:
             with self.subTest(action=action, stage=stage):
@@ -231,6 +232,154 @@ else:
         self.assertEqual(result['failures'][0]['code'], 'ignored_content')
         c.engine.restore_retired(operation['operation'], apply=True)
         self.assertEqual((package / 'credentials.local').read_text(), 'private')
+
+
+class RetirementSnapshotReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.case = fixtures.DeliveredTest(); self.case.setUp(); self.addCleanup(self.case.doCleanups)
+
+    def test_large_retirement_restore_and_delete_keep_all_ledger_events_small(self):
+        from syncwheel_retired_snapshot import snapshot_path
+        c = self.case; path = c.worktree(); c.merge(path)
+        package = path / 'node_modules/example'; package.mkdir(parents=True)
+        (package / 'package.json').write_text('{}')
+        for number in range(3000): (package / ('generated-' + str(number))).write_text('small')
+        first = c.aside(grace=0); file = snapshot_path(first)
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(file.is_relative_to(Path(first['destination'])))
+        self.assertFalse(file.is_relative_to(Path(first['admin'])))
+        c.engine.restore_retired(first['operation'], apply=True)
+        self.assertFalse(file.exists())
+        second = c.aside(grace=0)
+        result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+        self.assertEqual(result['failures'], [], result); self.assertEqual(len(result['deleted']), 1)
+        self.assertFalse(snapshot_path(second).exists())
+        events = api.load_ledger_events(c.repo, c.manifest_path)
+        self.assertLess(sum(len(json.dumps(event).encode()) for event in events), 64 * 1024)
+        for event in events:
+            if event['type'] in {retirement.TERMINAL, retirement.RESTORING, retirement.RESTORED,
+                                  retirement.CHECKING, retirement.DELETING, retirement.DELETED}:
+                self.assertTrue({'saved_lane', 'saved_desk', 'ignored_inventory', 'folder_fingerprint',
+                                 'admin_fingerprint'}.isdisjoint(event['payload']))
+
+    def test_missing_corrupt_or_unreadable_snapshot_holds_but_restore_does_not_need_it(self):
+        from syncwheel_retired_snapshot import snapshot_path
+        c = self.case; path = c.worktree(); c.merge(path); operation = c.aside(grace=0)
+        file = snapshot_path(operation); original = file.read_bytes()
+        for mutation in ('missing', 'corrupt', 'unreadable'):
+            file.write_bytes(original); file.chmod(0o600)
+            if mutation == 'missing': file.unlink()
+            elif mutation == 'corrupt': file.write_bytes(original + b' ')
+            else: file.chmod(0o000)
+            with self.subTest(mutation=mutation):
+                result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+                self.assertTrue(result['failures']); self.assertIn('fingerprint', result['failures'][0]['remedy'])
+                self.assertTrue(Path(operation['destination']).exists())
+            if file.exists(): file.chmod(0o600)
+        file.unlink()
+        c.engine.restore_retired(operation['operation'], apply=True)
+        self.assertTrue(path.exists())
+
+    def test_cleanup_after_terminal_interruption_is_retried_for_the_same_operation(self):
+        from syncwheel_retired_snapshot import snapshot_path
+        c = self.case; path = c.worktree(); c.merge(path); operation = c.aside(grace=0)
+        def stop(stage):
+            if stage == 'delivered_after_restored': raise RuntimeError('interrupted after durable restore')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+            with self.assertRaises(RuntimeError): c.engine.restore_retired(operation['operation'], apply=True)
+        self.assertTrue(snapshot_path(operation).exists())
+        result = c.engine.restore_retired(operation['operation'], apply=True)
+        self.assertTrue(result['already_restored']); self.assertFalse(snapshot_path(operation).exists())
+        operation = c.aside(grace=0)
+        def stop_deleted(stage):
+            if stage == 'delivered_after_deleted': raise RuntimeError('interrupted after durable deletion')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop_deleted):
+            with self.assertRaises(RuntimeError):
+                c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+        self.assertTrue(snapshot_path(operation).exists())
+        c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+        self.assertFalse(snapshot_path(operation).exists())
+
+    def test_expired_saved_lane_restores_without_implicit_reaping(self):
+        c = self.case; path = c.worktree(); c.merge(path); lane = c.lane(path)
+        operation = c.aside()
+        restored = json.loads(c.cli('worktree', 'restore-retired', operation['operation'], '--apply', '--json'))
+        self.assertTrue(restored['reattached']); self.assertTrue(path.exists())
+        saved = api.load_governed_worktree_registry(c.repo)[0]['lanes'][0]
+        self.assertEqual(saved, lane)
+        status = api.governed_worktree_lane_status(c.repo, c.manifest, saved)
+        self.assertEqual(status['code'], 'expired')
+        self.assertTrue(path.exists())
+
+
+class PackagePrivateNamesReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.case = fixtures.DeliveredTest(); self.case.setUp(); self.addCleanup(self.case.doCleanups)
+        self.path = self.case.worktree()
+        self.root = self.path / 'node_modules'; self.package = self.root / 'example'
+        self.package.mkdir(parents=True); (self.package / 'package.json').write_text('{}')
+        self.credential = self.package / 'lib/credentials/fixture.key'
+        self.credential.parent.mkdir(parents=True); self.credential.write_text('shipped fixture')
+        self.metadata = self.root / '.package-lock.json'; self.metadata.write_text('{}')
+        os.utime(self.credential, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(self.credential.parent, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(self.metadata, ns=(2_000_000_000, 2_000_000_000))
+
+    def test_shipped_credentials_and_fixture_keys_older_than_metadata_are_allowed(self):
+        from syncwheel_retired_inventory import ignored_inventory
+        self.assertIsNone(ignored_inventory(self.path, retirement.git)[1])
+        for name in ('.env.example', '.npmrc', '.envrc', 'id_custom.backup', 'data.sqlite', 'data.dump'):
+            with self.subTest(always_private=name):
+                file = self.package / name; file.write_text('never disposable')
+                os.utime(file, ns=(1_000_000_000, 1_000_000_000))
+                failure = ignored_inventory(self.path, retirement.git)[1]
+                self.assertIn(name, failure['remedy'])
+                file.unlink()
+
+    def test_newer_or_unqualified_package_credentials_hold_and_name_the_file(self):
+        from syncwheel_retired_inventory import ignored_inventory
+        self.credential.write_text('new work')
+        failure = ignored_inventory(self.path, retirement.git)[1]
+        self.assertIn('lib/credentials/fixture.key', failure['remedy'])
+        os.utime(self.credential, ns=(1_000_000_000, 1_000_000_000)); self.metadata.unlink()
+        self.assertIn('lib/credentials/fixture.key', ignored_inventory(self.path, retirement.git)[1]['remedy'])
+
+
+class FinalRenameReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.case = fixtures.DeliveredTest(); self.case.setUp(); self.addCleanup(self.case.doCleanups)
+
+    def test_write_after_final_rename_holds_before_deletion_and_can_restore(self):
+        c = self.case; path = c.worktree(); c.merge(path); operation = c.aside(grace=0)
+        saved = Path(operation['destination']).with_name('proven-deleting')
+        def write_late(stage):
+            if stage == 'delivered_after_delete_rename': (saved / 'feature').write_text('late work')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=write_late):
+            result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+        self.assertEqual(result['failures'][0]['code'], 'retired_content_changed')
+        self.assertIn('feature', result['failures'][0]['remedy'])
+        events = api.load_ledger_events(c.repo, c.manifest_path)
+        self.assertFalse(any(event['type'] == retirement.DELETING for event in events))
+        self.assertEqual(c.engine.pending(events)[operation['operation']]['state'], 'checking_delete')
+        c.engine.restore_retired(operation['operation'], apply=True)
+        self.assertEqual((path / 'feature').read_text(), 'late work')
+
+    def test_interrupted_final_stat_stage_remains_restorable(self):
+        for stage in ('before_delete_rename', 'after_delete_rename', 'after_final_stat'):
+            with self.subTest(stage=stage):
+                c = fixtures.DeliveredTest(); c.setUp()
+                try:
+                    path = c.worktree(); c.merge(path); operation = c.aside(grace=0)
+                    def stop(name):
+                        if name == 'delivered_' + stage: raise RuntimeError('interrupted before deletion')
+                    with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+                        with self.assertRaises(RuntimeError):
+                            c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+                    resumed = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+                    self.assertTrue(resumed['failures']); self.assertEqual(resumed['deleted'], [])
+                    c.engine.restore_retired(operation['operation'], apply=True)
+                    self.assertEqual((path / 'feature').read_text(), 'feature\n')
+                finally: c.doCleanups()
 
 
 class ForgeBatchReviewTest(unittest.TestCase):
