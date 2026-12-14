@@ -284,6 +284,39 @@ operation never updates the managed branch. A non-descendant tip, an oversized
 interval, a changed plan, ownership uncertainty, state lease loss, or any
 pre- or post-CAS managed-ref drift stops fail-closed.
 
+### Several fast-forwarded managed refs
+
+Only `fast-forward-state-cas` accepts repeated `--ref`. With at least two refs,
+planning requires the exact drifted set and emits a version 2 plan containing
+`repairedRefs` in canonical order and `refProofs` keyed by ref. Each proof retains
+the single-ref endpoint SHA/tree and bounded interval count, list and digest.
+Missing refs and digest-only migration/heal cannot join the set. The batch
+retains a legacy or orphaned digest unchanged; a scalar migration/heal can follow
+once all refs are aligned. A single failure
+rejects the plan without partial repair.
+
+Apply verifies the plan digest and recomputes the complete plan, including every
+ref proof and guarded observation. It uses the existing backend's ownership and
+ref observations before and after a single leased state push. The sole child
+preserves the parent except for publication metadata, the named managed tips,
+empty `changed_refs`, scope `repair-evidence-set:v2` and version 2
+`repair_evidence`. The evidence maps each ref to recorded/observed tips and
+trees, interval count and interval digest. State validation checks this shape and
+its correspondence with managed tips only in scope `repair-evidence-set:v2`;
+post-verification checks the exact child.
+
+Single-ref schema 1 plans and evidence are unchanged, including their digest
+calculation. Existing state schemas remain readable by earlier versions, which
+treat repair evidence as opaque and cannot validate the new proof map. Their
+single-ref apply protocol rejects version 2 plans. An older claims-backfill
+writer can carry version 2 evidence into its differently scoped child. Supporting
+readers treat that inherited field as inert history, without validating it as a
+current proof or using it to authorize an operation. This keeps such children
+readable and permits subsequent publications and scalar repairs. Current
+publications build fresh state, scalar repairs and backfill remove inherited set
+evidence, and multi-ref repair replaces it with a freshly checked proof. Backfill
+validates its child before pushing; the original proof stays in its repair parent.
+
 ### Recorded control-manifest digest forms
 
 A state's `manifest_digest` covers `.syncwheel/manifest.json` as committed on

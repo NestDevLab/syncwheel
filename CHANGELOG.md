@@ -32,6 +32,10 @@
   Isolate completed-record failures and release matching own locks on unknown
   delivery retries; share diagnostic text escaping.
 
+## 0.53.25 - 2026-12-14
+
+- Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Strict version 2 evidence validation applies only in scope `repair-evidence-set:v2`; evidence inherited by an older writer under another scope remains readable as inert history and is never used as proof. Current writers remove or replace inherited set evidence, and backfill validates its child before publishing.
+
 ## 0.53.24 - 2026-12-14
 
 - Add digest-bound, explicit per-commit acceptance of published superseded journal snapshots when exact historical blob proof is unavailable. Preview every unproven postimage, require the exact full-SHA set and a reason, preserve the recover route when nothing is published, exclude detectable self remotes, and reject local-only content and stale content plans. Report qualified remote refs without binding their list into the digest, show pending work archives in previews, recheck publication and backup reachability before accepted alignment, and retain private decision and recovery evidence including gitlinks and deletions. Exact blob/mode proof and non-forced publication remain unchanged.
