@@ -241,6 +241,33 @@ reported directory) into the working tree keeping both sides' intent, run
 `journal publish --apply`, and delete the parked directory. Ask only when the two
 sides contradict each other.
 
+For snapshots already published elsewhere and superseded remotely, preview
+`journal realign`. Exact historical blob/mode matches need no acceptance flags.
+An `acceptance-required` preview exits 2 and lists every unproven SHA and path,
+`{remote, ref}` publication evidence and `saved_paths` to archive without reapplying
+when nonempty; a clean preview reports no uncommitted changes.
+Both previews check obstructions and index flags. If nothing is published, use
+`journal recover`. Local detection excludes addresses sharing this Git common
+directory. After backup, a remote advertising the exact new backup ref and
+object ID is excluded regardless of address. A server hiding that ref can conceal
+an opaque self alias from this observation.
+Apply only after reviewing that list: repeat `--accept-superseded <full-40-hex-SHA>`
+for exactly those commits, with a non-empty `--reason` and the preview's
+`--plan-digest`. In a mixed set, keep local-only work unless judged superseded;
+only then publish it elsewhere before accepting it. Digest inputs exclude the
+publishing ref list, but every accepted commit must remain published. Stale
+content plans and acceptance flags for fully proven snapshots are refused.
+The proven path keeps its original fetch sequence and queries just the new
+backup ref on remotes providing publication evidence.
+Accepted realignment rechecks remote publication and verifies the backup contains
+every accepted commit. Realignment archives dirty/untracked files privately and
+never pushes.
+Use the receipt's recovery commands: `git show` for blobs and root-anchored
+deletions, `git ls-tree` for gitlinks, and `git diff` from the saved head to the
+backup for working edits. The backup stores gitlinks, not submodule commits;
+retain submodule repositories separately. Successful receipts omit `remedy`.
+Archived changes are not reapplied.
+
 A deployment channel pins an exact base revision plus an ordered branch
 composition of exact stack revisions, commit lists, base provenance, and
 dependency closure/order. It is separate from a stack, from the full integration

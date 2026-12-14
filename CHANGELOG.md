@@ -4,6 +4,11 @@
 
 - Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Upgrade coordinating writers too: current claims backfill removes inherited set evidence and validates its child before publishing; older backfill writers can publish a successor rejected by supporting readers.
 
+## 0.53.24 - 2026-12-14
+
+- Add digest-bound, explicit per-commit acceptance of published superseded journal snapshots when exact historical blob proof is unavailable. Preview every unproven postimage, require the exact full-SHA set and a reason, preserve the recover route when nothing is published, exclude detectable self remotes, and reject local-only content and stale content plans. Report qualified remote refs without binding their list into the digest, show pending work archives in previews, recheck publication and backup reachability before accepted alignment, and retain private decision and recovery evidence including gitlinks and deletions. Exact blob/mode proof and non-forced publication remain unchanged.
+- Detect local self transports through gitfiles, Git's repository suffixes and `file://` paths containing URL delimiter characters. After backup, reject publication evidence from remotes advertising that exact fresh backup ref and object, including on the automatic path without another fetch. Servers hiding the ref can conceal opaque self aliases. Clean previews no longer claim work will be archived.
+
 ## 0.53.23 - 2026-12-14
 
 - Add explicit journal realignment for snapshots published elsewhere whose exact content is already present or superseded in remote journal history. Refuse unique snapshots, save uncommitted files as private binary patches and a backup ref, then align under the managed ref guard without pushing.
