@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.23 - 2026-12-14
+
+- Reconcile journal snapshots with an advanced remote before snapshotting or publishing. Replay unpublished snapshot diffs with the existing isolated recovery transaction, stop on conflicts without changing local state, and publish with a normal fast-forward push.
+
 ## 0.53.22 - 2026-12-13
 
 - Read the Git worktree list once per governed-lane diagnosis and share that snapshot across policy, root and branch lookups. Cleanup and release continue to refresh live worktree registrations under their existing locks.

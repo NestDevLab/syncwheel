@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.22`
+Current version: `0.53.23`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -1528,7 +1528,7 @@ syncwheel journal snapshot            # plan
 syncwheel journal snapshot --apply    # locked temporary-index commit
 syncwheel journal snapshot --path notes.txt --path docs/status.md --apply
 syncwheel journal publish --committed-only --apply  # never snapshot unfinished edits
-syncwheel journal publish             # plan snapshot and exact-lease push
+syncwheel journal publish             # plan snapshot and fast-forward push
 syncwheel journal publish --apply
 syncwheel journal pull                # fetch and plan a fast-forward to the remote tip
 syncwheel journal pull --apply
@@ -1579,10 +1579,16 @@ journal branch, reports `aligned`, `ahead`, or `behind`, and stops on
 divergence. When behind, it keeps local changes to paths the remote did not
 touch, accepts changes that are byte-identical to the remote tip (including
 the residue of a fast-forward the ref guard refused), and fast-forwards under a
-Syncwheel ref-move authorization. `journal publish --apply` runs the same pull
-first, so a publisher that fell behind catches up instead of stopping. If its
-push loses the lease, the unpublished snapshot returns to the working tree and
-the next run retries. Raw `git merge` or `git pull` on the journal branch stays
+Syncwheel ref-move authorization. Before each snapshot or publish, Syncwheel
+fetches the journal branch. If it diverged, unpublished snapshot diffs are
+replayed onto the remote tip using isolated recovery, then new work is recorded.
+Remote content is authoritative: a remote deletion that conflicts with a local
+snapshot stops recovery instead of restoring the deleted file. Conflicts report
+the original commit and paths with exit code 2, leaving the local branch, index
+and checkout unchanged. Publication uses a normal fast-forward push without
+force options. If the remote advances again and rejects that push, any snapshot
+created by this publish returns to the working tree; existing replayed commits
+remain local for the next run. Raw `git merge` or `git pull` on the journal branch stays
 refused by the `reference-transaction` guard.
 
 A path changed differently on both sides is a conflict. The default pull stops
@@ -1673,8 +1679,8 @@ Defer unmerged work safely with the [proof-bound stack archive lifecycle](docs/s
 
 ### Recover diverged journal snapshots
 
-When local unpublished snapshots and new remote commits diverge, preview and
-apply a recovery before publishing:
+Snapshot and publish automatically recover diverged unpublished snapshots.
+To inspect and apply the recovery separately without publishing:
 
 ```bash
 syncwheel journal recover
@@ -1700,8 +1706,8 @@ recovered head and clean affected paths:
 syncwheel journal recover --rollback <receipt> --apply
 ```
 
-Recovery and rollback never push. Review the recovered history before running
-journal publish. A prepared receipt retained after interruption records the
+Standalone recovery and rollback never push. Inspect the recovered history
+before publishing separately when using this manual workflow. A prepared receipt retained after interruption records the
 intended transition; inspect the branch before deciding whether rollback is
 needed.
 

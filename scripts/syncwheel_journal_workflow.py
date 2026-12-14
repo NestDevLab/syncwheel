@@ -102,7 +102,26 @@ class JournalWorkflow:
         finally:
             lock_path.unlink(missing_ok=True)
 
+    def synchronize(self, manifest, apply=False):
+        """Fetch and reconcile unpublished snapshots before recording new work."""
+        plan = self.pull_plan(manifest, allow_diverged=True)
+        if plan['relation'] == 'diverged':
+            recovery = self.recover(manifest, apply=apply)
+            plan.update({'mode': 'apply' if apply else 'plan',
+                         'remote_tip': recovery['remote_tip'],
+                         'changed': recovery['changed'], 'recovery': recovery})
+            return plan
+        return self.pull(manifest, apply=apply, fetch=False)
+
     def snapshot(self, manifest, apply=False, paths=None):
+        # Validate admission before synchronization can move the checkout.
+        self._snapshot(manifest, paths=paths)
+        synchronization = self.synchronize(manifest, apply=apply)
+        result = self._snapshot(manifest, apply=apply, paths=paths)
+        result['pull'] = synchronization
+        return result
+
+    def _snapshot(self, manifest, apply=False, paths=None):
         repo_root = self.repository.root
         journal = manifest['journal']
         branch = journal['branch']
@@ -242,15 +261,16 @@ class JournalWorkflow:
         repo_root = self.repository.root
         journal = manifest['journal']
         branch, remote = journal['branch'], journal['remote']
-        # Another clone may have published since the last run; catching up first
-        # keeps two writers from wedging each other on remote-ahead.
-        pull = self.pull(manifest, apply=apply)
+        # Reuse isolated recovery when remote merges diverge from local snapshots.
+        if not committed_only:
+            self._snapshot(manifest)
+        pull = self.synchronize(manifest, apply=apply)
         expected_parent = pull['remote_tip']
         empty_snapshot = {'mode': 'apply' if apply else 'plan', 'branch': branch,
                           'parent': self.repository.tip(repo_root, 'HEAD'), 'admitted': [],
                           'excluded': [], 'rejected': [], 'commit': None, 'changed': False}
         if not apply:
-            payload = empty_snapshot if committed_only else self.snapshot(manifest, apply=False)
+            payload = empty_snapshot if committed_only else self._snapshot(manifest, apply=False)
             payload.update({'remote': remote, 'expected_remote_tip': expected_parent, 'pull': pull})
             return payload
         local_head = self.repository.command(repo_root, 'rev-parse', 'HEAD').stdout.strip()
@@ -258,14 +278,13 @@ class JournalWorkflow:
             repo_root, 'merge-base', '--is-ancestor', expected_parent, local_head, check=False
         ).returncode != 0:
             raise SyncwheelError('journal local branch diverged from the expected remote parent; STOP')
-        snapshot = empty_snapshot if committed_only else self.snapshot(manifest, apply=True)
+        snapshot = empty_snapshot if committed_only else self._snapshot(manifest, apply=True)
         tip = snapshot['commit'] or local_head
         if tip != expected_parent:
             refspec = f'{tip}:refs/heads/{branch}'
-            lease = f'--force-with-lease=refs/heads/{branch}:{expected_parent or ""}'
             pushed = self.repository.authorized_push(
                 repo_root,
-                ['git', 'push', '--porcelain', lease, remote, refspec],
+                ['git', 'push', '--porcelain', remote, refspec],
                 remote,
                 [f'refs/heads/{branch}'],
                 check=False,
@@ -275,8 +294,9 @@ class JournalWorkflow:
                 if snapshot['commit']:
                     self.unroll_snapshot(branch, snapshot['commit'], snapshot['parent'])
                 raise SyncwheelError(
-                    'journal publish lease lost; local changes are back in the working tree. '
-                    'Retry journal publish --apply, which pulls first'
+                    'journal publish push rejected; remote may have advanced. '
+                    'Any new snapshot was unrolled; existing local commits are retained. '
+                    'Retry journal publish --apply, which reconciles first'
                 )
         snapshot.update({
             'remote': remote, 'expected_remote_tip': expected_parent,
@@ -340,7 +360,7 @@ class JournalWorkflow:
             entries[name.decode()] = (mode, object_id)
         return entries
 
-    def pull_plan(self, manifest, fetch=True):
+    def pull_plan(self, manifest, fetch=True, allow_diverged=False):
         repo_root = self.repository.root
         journal = manifest['journal']
         branch, remote = journal['branch'], journal['remote']
@@ -371,6 +391,9 @@ class JournalWorkflow:
             plan['relation'] = 'ahead'
             return plan
         if self.repository.command(repo_root, 'merge-base', '--is-ancestor', head, remote_tip, check=False).returncode != 0:
+            if allow_diverged:
+                plan['relation'] = 'diverged'
+                return plan
             raise SyncwheelError(
                 f'journal local branch {branch} diverged from {remote}/{branch}; '
                 'STOP without merge, reset, rebase, or force'
@@ -488,9 +511,9 @@ class JournalWorkflow:
         })
         return parked['entries']
 
-    def pull(self, manifest, apply=False, park_conflicts=False):
+    def pull(self, manifest, apply=False, park_conflicts=False, fetch=True):
         repo_root = self.repository.root
-        plan = self.pull_plan(manifest)
+        plan = self.pull_plan(manifest, fetch=fetch)
         if plan['conflicts'] and not (apply and park_conflicts):
             raise self.conflict_error(plan['conflicts'])
         if not apply or plan['relation'] != 'behind':

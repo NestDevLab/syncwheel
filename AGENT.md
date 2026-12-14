@@ -35,9 +35,11 @@ syncwheel handoff
 For `repository_mode: "journal"`, do not use stack or integration commands.
 Use `check --no-fetch` for local journal validation and `journal status` for the
 remote tip. Then plan with `journal snapshot` or `journal publish`;
-add `--apply` only for an authorized commit or exact-lease push. To catch up
+add `--apply` only for an authorized commit or fast-forward push. To catch up
 with other writers, use `journal pull` (plan) and `journal pull --apply`, never
-a raw `git merge` or `git pull`; `journal publish --apply` pulls first. Resolve
+a raw `git merge` or `git pull`. Snapshot and publish fetch first and automatically
+replay unpublished diverged snapshots using isolated recovery. Conflicts stop
+with exit code 2 and preserve local state; publish never force-pushes. Resolve
 journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
 each parked `conflict` entry into the working tree keeping both sides' intent,
 then `journal publish --apply`. Ask a human only when the sides contradict. Scheduler
