@@ -50,6 +50,24 @@ class RetirementReviewTest(unittest.TestCase):
         self.assertEqual(c.g(c.repo, 'rev-parse', old['recovery_ref']), first['head'])
         self.assertEqual(retirement.DeliveredWorktrees.pending(api.load_ledger_events(c.repo, c.manifest_path)), {})
 
+    def test_changed_head_starts_new_intent_and_transfers_only_its_owned_lock(self):
+        c = self.case
+        path = c.worktree('locked', detached=True)
+        c.merge(path)
+        def stop(stage):
+            if stage == 'delivered_after_lock':
+                raise RuntimeError('death')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+            with self.assertRaises(RuntimeError): self.retire()
+        old = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        (path / 'new').write_text('new')
+        c.g(path, 'add', 'new'); c.g(path, 'commit', '-qm', 'new', env=OLD)
+        head = c.g(path, 'rev-parse', 'HEAD'); c.merge(path)
+        result = self.retire()['retired'][0]
+        self.assertNotEqual(result['operation'], old['operation'])
+        self.assertEqual(result['head'], head)
+        self.assertEqual(c.g(c.repo, 'rev-parse', result['recovery_ref']), head)
+
     def test_completed_terminal_is_not_reused_for_governed_generation(self):
         c = self.case
         path = c.worktree('desk')
@@ -115,3 +133,419 @@ class RetirementReviewTest(unittest.TestCase):
             self.assertIn(lane['id'], [x['id'] for x in baseline])
             self.assertEqual(preview['delivered_worktrees']['pending'], [])
             self.assertNotIn(lane['id'], preview['delivered_worktrees']['protected_lanes'])
+
+    def test_nested_repositories_are_held_in_tracked_and_cache_directories(self):
+        c = self.case
+        for index, name in enumerate(('tracked', 'node_modules/pkg', '.pytest_cache/pkg')):
+            path = c.worktree('nested-' + str(index))
+            child = path / name
+            child.mkdir(parents=True)
+            if name == 'tracked':
+                (child / 'file').write_text('tracked')
+                c.g(path, 'add', 'tracked/file')
+                c.g(path, 'commit', '-qm', 'tracked', env=OLD)
+            c.g(child, 'init', '-q')
+            c.merge(path)
+            self.assertIn('nested_repository', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+            self.assertTrue((child / '.git').exists())
+
+    def test_legacy_state_or_unfinished_legacy_intent_holds_present_and_missing_lane(self):
+        import syncwheel_worktrees as governed
+        c = self.case
+        for state in ('active', 'captured_pending_cleanup', 'reaped'):
+            path = c.worktree('legacy-' + state)
+            proof = c.merge(path)
+            lane = c.lane(path, state=state)
+            if state == 'active':
+                governed.prepare_governed_worktree_cleanup(lane, 'governed_worktree_reaped', 'expired', proof['head'])
+                c.engine.service.append_governed_worktree_cleanup_intent(lane, c.manifest_path)
+            for absent in (False, True):
+                if absent:
+                    c.g(c.repo, 'worktree', 'remove', str(path))
+                held = c.engine.plan(False)['held']
+                self.assertIn('legacy_cleanup_pending', [i['code'] for i in held if i['path'] == str(path)])
+
+    def test_delivery_hint_does_not_replace_dirty_gate_or_remedy(self):
+        c = self.case
+        path = c.worktree('desk')
+        proof = c.merge(path)
+        c.manifest['stacks'] = [{'id': 'desk', 'branch': 'desk', 'base': 'origin/main',
+                                 'target_remote': 'origin', 'target_branch': 'main', 'commits': [proof['head']]}]
+        c.manifest['integration']['stacks'] = ['desk']
+        c.manifest_path.write_text(json.dumps(c.manifest))
+        c.lane(path, target='desk', lease_expires_at='2090-01-01T00:00:00Z')
+        (path / 'feature').write_text('precious edit')
+        with mock.patch.object(api, 'delivered_worktree_hints'):
+            baseline = api.governed_worktree_diagnostics(c.repo, c.manifest, c.manifest_path)['lanes'][0]
+        observed = api.governed_worktree_diagnostics(c.repo, c.manifest, c.manifest_path)['lanes'][0]
+        self.assertEqual((observed['code'], observed['remedy']), (baseline['code'], baseline['remedy']))
+        self.assertEqual(observed['code'], 'dirty')
+        self.assertIn('gc --delivered', observed['delivery_hint']['remedy'])
+        for command in (['sync'], ['stack', 'close', 'desk']):
+            args = api.build_parser().parse_args([*command, '--repo', str(c.repo)])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(api.SyncwheelError):
+                api.governed_worktree_preflight(args)
+
+    def test_active_lease_requires_same_pr_head_branch(self):
+        c = self.case
+        path = c.worktree('feature')
+        other = path.parent / 'next'
+        c.g(c.repo, 'worktree', 'add', '-qb', 'next-task', str(other), 'feature', env=OLD)
+        c.lane(other, lease_expires_at='2090-01-01T00:00:00Z')
+        c.merge(path)
+        self.assertIn('delivery_branch_mismatch', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(other)])
+        registry, _ = api.load_governed_worktree_registry(c.repo)
+        registry['lanes'][0]['lease_expires_at'] = '2020-01-01T00:00:00Z'
+        api.save_governed_worktree_registry(c.repo, registry)
+        c.candidate(other)
+        same = c.lane(path, lease_expires_at='2090-01-01T00:00:00Z')
+        c.candidate(path)
+
+    def test_default_target_uses_canonical_remote_in_fork_layout(self):
+        import subprocess
+        c = self.case
+        upstream = c.tmp / 'upstream.git'
+        c.g(c.tmp, 'clone', '--bare', '-q', str(c.remote), str(upstream))
+        c.g(c.repo, 'remote', 'rename', 'origin', 'fork')
+        c.g(c.repo, 'remote', 'add', 'origin', str(upstream))
+        c.manifest['defaults'].update(canonical_remote='origin', publication_remote='fork')
+        path = c.worktree()
+        head = c.g(path, 'rev-parse', 'HEAD')
+        c.g(c.repo, 'merge', '--squash', head)
+        c.g(c.repo, 'commit', '-qm', 'fork delivery')
+        merged = c.g(c.repo, 'rev-parse', 'HEAD')
+        c.g(c.repo, 'push', '-q', 'fork', 'main')
+        api.append_ledger_event(c.repo, 'github_pr_merge_prepared', {'plan': {'operationId': head, 'branch': path.name,
+            'baseBranch': 'main', 'repository': 'example/project'}}, c.manifest_path)
+        api.append_ledger_event(c.repo, 'github_pr_merge_receipt', {'operationId': head, 'status': 'succeeded',
+            'headSha': head, 'mergeCommit': merged, 'pullRequest': {'number': 7},
+            'mergedAt': '2026-12-14T23:59:59Z'}, c.manifest_path)
+        self.assertEqual(c.engine.target(None), ('origin', 'main'))
+        self.assertFalse(c.engine.plan(True)['candidates'])
+
+    def test_batch_continues_after_partial_removal_and_reports_orphan_folder(self):
+        import subprocess
+        c = self.case
+        paths = [c.worktree(name) for name in ('a', 'b', 'c')]
+        for path in paths:
+            c.g(path, 'rm', '-q', 'feature')
+            (path / ('unique-' + path.name)).write_text(path.name)
+            c.g(path, 'add', '.')
+            c.g(path, 'commit', '-qm', 'unique', env=OLD)
+            c.merge(path)
+            c.lane(path)
+        broken = str(paths[1])
+        real = retirement.git
+        def fail(path, *args, **kwargs):
+            if args[:2] == ('worktree', 'remove') and args[-1] == broken:
+                real(path, *args, **kwargs)
+                Path(broken).mkdir()
+                (Path(broken) / 'left').write_text('preserve')
+                return subprocess.CompletedProcess(args, 1, '', 'partial removal failure')
+            return real(path, *args, **kwargs)
+        args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False,
+                               apply=True, delivered=True, lanes=None, json=True)
+        output = io.StringIO()
+        with mock.patch.object(retirement, 'git', side_effect=fail), contextlib.redirect_stdout(output):
+            self.assertEqual(api.command_gc(args), 1)
+        result = json.loads(output.getvalue())['delivered_worktrees']
+        self.assertEqual(len(result['retired']), 2)
+        self.assertEqual(result['failures'][0]['code'], 'retirement_folder_remaining')
+        self.assertEqual((Path(broken) / 'left').read_text(), 'preserve')
+        self.assertIn('retirement_folder_remaining', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == broken])
+
+    def test_normal_removal_is_not_forced_and_late_dirt_is_preserved(self):
+        c = self.case
+        path = c.worktree()
+        c.merge(path)
+        real = retirement.git
+        armed = False
+        def mutate(root, *args, **kwargs):
+            if armed and args[:2] == ('rev-parse', '--verify'):
+                (path / 'late').write_text('keep')
+            return real(root, *args, **kwargs)
+        def arm(stage):
+            nonlocal armed
+            if stage == 'delivered_before_remove':
+                armed = True
+        plan = c.engine.plan(False)
+        with mock.patch.object(retirement, 'git', side_effect=mutate), mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=arm):
+            result = self.retire(plan)
+        self.assertTrue(result['failures'])
+        self.assertEqual((path / 'late').read_text(), 'keep')
+        (path / 'late').unlink()
+        result = self.retire()
+        self.assertFalse(result['retired'][0]['removal']['force'])
+
+    def test_process_check_is_repeated_at_the_final_probe(self):
+        c = self.case
+        path = c.worktree()
+        c.merge(path)
+        armed = False
+        def arm(stage):
+            nonlocal armed
+            if stage == 'delivered_before_final_probe':
+                armed = True
+        def usage(folder):
+            return {'code': 'visible_process', 'remedy': 'stop writer', 'unreadable_others': set()} if armed else {'code': None}
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=arm), \
+             mock.patch.object(retirement, 'require_no_visible_lane_users', side_effect=usage):
+            result = self.retire()
+        self.assertEqual(result['failures'][0]['code'], 'visible_process')
+        self.assertTrue(path.exists())
+
+    def test_rewritten_refs_and_reflog_only_work_are_held_including_submodules(self):
+        c = self.case
+        path = c.worktree()
+        c.merge(path)
+        c.g(path, 'update-ref', 'refs/rewritten/onto', c.base)
+        self.assertIn('worktree_refs', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+        c.g(path, 'update-ref', '-d', 'refs/rewritten/onto')
+        c.g(path, 'checkout', '-q', '--detach', env=OLD)
+        (path / 'private').write_text('private')
+        c.g(path, 'add', 'private')
+        c.g(path, 'commit', '-qm', 'private', env=OLD)
+        c.g(path, 'checkout', '-q', 'feature', env=OLD)
+        self.assertIn('head_reflog_recovery_required', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+        second = c.worktree('submodule')
+        child = c.submodule(second)
+        c.merge(second)
+        c.g(child, 'branch', 'config')
+        c.candidate(second)
+        c.g(child, 'config', 'user.name', 'Fixture')
+        c.g(child, 'config', 'user.email', 'fixture@example.invalid')
+        c.g(child, 'checkout', '-q', '--detach')
+        (child / 'module').write_text('private')
+        c.g(child, 'commit', '-qam', 'private')
+        c.g(child, 'checkout', '-q', 'main')
+        self.assertIn('submodule_recovery_required', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(second)])
+
+    def test_failed_worktree_list_is_unknown(self):
+        import subprocess
+        c = self.case
+        c.missing_lane()
+        real = api.git
+        def unavailable(root, *args, **kwargs):
+            if args[:2] == ('worktree', 'list'):
+                return subprocess.CompletedProcess(args, 1, '', 'unavailable')
+            return real(root, *args, **kwargs)
+        with mock.patch.object(api, 'git', side_effect=unavailable):
+            plan = c.engine.plan(False)
+        self.assertEqual(plan['candidates'], [])
+        self.assertEqual(plan['unknown'][0]['code'], 'worktree_list_unknown')
+
+    def test_base_mismatch_reflog_head_mismatch_and_moved_branch_are_refused(self):
+        c = self.case
+        path = c.worktree()
+        proof = c.merge(path, base='integration')
+        c.g(c.repo, 'push', '-q', 'origin', 'main')
+        c.g(c.repo, 'merge-base', '--is-ancestor', proof['mergeCommit'], 'origin/main')
+        self.assertFalse(c.engine.plan(False)['candidates'])
+        good = c.worktree('good')
+        c.merge(good)
+        admin = Path(c.g(good, 'rev-parse', '--absolute-git-dir'))
+        log = admin / 'logs/HEAD'
+        lines = log.read_text().splitlines()
+        fields = lines[-1].split(' ', 2)
+        lines[-1] = ' '.join((fields[0], c.base, fields[2]))
+        log.write_text('\n'.join(lines) + '\n')
+        self.assertIn('reflog_unavailable', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(good)])
+        missing, lane, _ = c.missing_lane('branch-moved')
+        plan = c.engine.plan(False)
+        c.g(c.repo, 'update-ref', 'refs/heads/' + lane['branch'], c.base)
+        self.assertIn('branch_changed', [i['code'] for i in self.retire(plan)['failures'] if i['path'] == str(missing)])
+
+    def test_operation_markers_and_absent_locked_or_leased_lanes_hold(self):
+        import shutil
+        c = self.case
+        path = c.worktree()
+        proof = c.merge(path)
+        admin = Path(c.g(path, 'rev-parse', '--absolute-git-dir'))
+        for marker in ('MERGE_HEAD', 'rebase-merge', 'REVERT_HEAD', 'BISECT_LOG'):
+            location = admin / marker
+            if marker == 'rebase-merge':
+                location.mkdir()
+            else:
+                location.write_text(proof['head'])
+            self.assertIn('operation_in_progress', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+            location.rmdir() if location.is_dir() else location.unlink()
+        c.lane(path)
+        c.g(c.repo, 'worktree', 'lock', '--reason', 'foreign', str(path))
+        shutil.rmtree(path)
+        self.assertIn('registration_present', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+        leased, _, _ = c.missing_lane('leased')
+        registry, _ = api.load_governed_worktree_registry(c.repo)
+        registry['lanes'][-1].update(owner='unknown@remote:1', lease_expires_at='2090-01-01T00:00:00Z')
+        api.save_governed_worktree_registry(c.repo, registry)
+        self.assertIn('unverified_owner', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(leased)])
+
+    def test_plain_gc_recovers_legacy_ledger_and_prunes_stale_lock_behaviorally(self):
+        import syncwheel_worktrees as governed
+        c = self.case
+        path = c.worktree('recover')
+        head = c.g(path, 'rev-parse', 'HEAD')
+        lane = c.lane(path, state='captured_pending_cleanup', pending_reason='reaping',
+                      cleanup_tip=head, recovery_ref='refs/syncwheel/recovery/fixture')
+        governed.prepare_governed_worktree_cleanup(lane, 'governed_worktree_reaped', 'expired', head)
+        c.engine.service.append_governed_worktree_cleanup_intent(lane, c.manifest_path)
+        api.save_governed_worktree_registry(c.repo, {'version': 1, 'lanes': []})
+        (path / 'precious').write_text('preserve')
+        stale = c.engine.service.governed_worktree_lock_path().with_name('governed-worktrees.lock.stale-fixture')
+        stale.write_text('stale')
+        args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False, apply=True,
+                               delivered=False, lanes=None, json=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(api.command_gc(args), 1)
+        registry, _ = api.load_governed_worktree_registry(c.repo)
+        self.assertEqual([i['id'] for i in registry['lanes']], ['recover'])
+        self.assertFalse(stale.exists())
+        self.assertEqual(c.g(c.repo, 'rev-parse', 'recover'), head)
+        self.assertEqual((path / 'precious').read_text(), 'preserve')
+
+    def test_delivered_branches_are_excluded_from_tombstones_and_backups(self):
+        c = self.case
+        path = c.worktree()
+        proof = c.merge(path)
+        backup = 'backup/feature-before-syncwheel-20200101T000000000000Z'
+        c.g(c.repo, 'branch', backup, proof['head'])
+        excluded = api.delivered_branch_exclusions(c.repo, c.manifest, c.manifest_path)
+        self.assertIn('feature', excluded)
+        self.assertIn(backup, excluded)
+        config = {'mode': 'active-active', 'remote': 'origin', 'gc': {
+            'worktree_grace_days': 0, 'backup_retention_days': 0, 'backup_keep': 0}}
+        state = {'tip': proof['mergeCommit'], 'state': {'tombstones': [{
+            'stack': 'gone', 'branch': 'feature', 'remote_tip': proof['head'], 'reason': 'merged',
+            'closed_at': '2020-01-01T00:00:00Z'}]}}
+        before = c.g(c.repo, 'show-ref')
+        with mock.patch.object(api, 'coordination_config', return_value=config), \
+             mock.patch.object(api, 'remote_ref_tips', return_value={'refs/heads/feature': proof['head']}):
+            baseline = api.coordination_gc_plan(c.repo, c.manifest, fetch=False, state_info=state)
+            self.assertTrue(any(i.get('branch') == backup for i in baseline['candidates']))
+            applied = api.run_coordination_gc(c.repo, c.manifest, apply=True, fetch=False,
+                                               state_info=state, implicit=True, exclude_branches=excluded)
+        self.assertEqual(applied['applied_candidates'], [])
+        self.assertTrue(path.exists())
+        self.assertEqual(c.g(c.repo, 'show-ref'), before)
+        # Captured, immutable forge facts remain usable without turning a terminal into an intent.
+        first = self.retire()['retired'][0]
+        facts = retirement.receipt_evidence(api.load_ledger_events(c.repo, c.manifest_path))
+        self.assertTrue(any(i['head'] == first['head'] for i in facts))
+
+
+class ForgeBatchReviewTest(unittest.TestCase):
+    def graph(self):
+        sha = 'a' * 40
+        pr = {'state': 'MERGED', 'headRefOid': sha, 'headRefName': 'feature', 'baseRefName': 'main', 'number': 7,
+              'mergedAt': '2026-01-01T00:00:00Z', 'mergeCommit': {'oid': 'c' * 40},
+              'baseRepository': {'nameWithOwner': 'example/project'}}
+        return {'repository': 'example/project', 'heads': [sha, 'b' * 40]}, {
+            'data': {'repository': {'nameWithOwner': 'example/project', 'h0': {'oid': sha,
+                'associatedPullRequests': {'pageInfo': {'hasNextPage': False}, 'nodes': [pr]}}, 'h1': None}}}
+
+    def test_null_head_is_isolated_and_malformed_or_partial_answers_are_unknown(self):
+        import copy
+        import syncwheel_github as adapter
+        request, graph = self.graph()
+        with mock.patch.object(adapter, 'run_json', return_value={'value': graph}):
+            result = adapter.delivered_heads(request, None)
+        self.assertEqual(len(result['deliveries']), 1)
+        variants = []
+        errors = copy.deepcopy(graph); errors['errors'] = [{'message': 'denied'}]; variants.append(errors)
+        malformed = copy.deepcopy(graph); malformed['data']['repository']['h1'] = []; variants.append(malformed)
+        partial = copy.deepcopy(graph); partial['data']['repository']['h0']['associatedPullRequests']['pageInfo']['hasNextPage'] = True; variants.append(partial)
+        for variant in variants:
+            with mock.patch.object(adapter, 'run_json', return_value={'value': variant}), self.assertRaises(adapter.AdapterError):
+                adapter.delivered_heads(request, None)
+
+    def test_state_head_and_base_repository_filters(self):
+        import copy
+        import syncwheel_github as adapter
+        request, graph = self.graph()
+        for key, value in (('state', 'OPEN'), ('headRefOid', 'd' * 40),
+                           ('baseRepository', {'nameWithOwner': 'other/project'})):
+            changed = copy.deepcopy(graph)
+            changed['data']['repository']['h0']['associatedPullRequests']['nodes'][0][key] = value
+            with mock.patch.object(adapter, 'run_json', return_value={'value': changed}):
+                self.assertEqual(adapter.delivered_heads(request, None)['deliveries'], [])
+
+    def test_primary_head_is_never_sent_to_the_forge(self):
+        c = fixtures.DeliveredTest(); c.setUp(); self.addCleanup(c.doCleanups)
+        path = c.worktree(); proof = c.merge(path)
+        primary = c.g(c.repo, 'rev-parse', 'HEAD')
+        with mock.patch.object(api, 'github_pr_merge_local_profile', return_value={'github_pr_merge': {'repository': 'example/project'}}), \
+             mock.patch.object(api, 'github_adapter_request', return_value={'repository': 'example/project', 'deliveries': [proof]}) as adapter:
+            c.engine.plan(True)
+        self.assertTrue(adapter.called)
+        self.assertNotIn(primary, {head for call in adapter.call_args_list for head in call.args[1]['heads']})
+
+
+class ProcessVisibilityReviewTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory(prefix='syncwheel-process-view-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.worktree = self.root / 'worktree'; self.worktree.mkdir()
+        self.proc = self.root / 'proc'; self.proc.mkdir()
+        self.process = self.proc / '123'; self.process.mkdir()
+        (self.process / 'stat').write_text('123 (fixture) S 0')
+        (self.process / 'cwd').symlink_to(self.root)
+        (self.process / 'root').symlink_to('/')
+        (self.process / 'fd').mkdir()
+
+    def inspect(self):
+        import syncwheel_retire_copy as processes
+        return processes.inspect_lane_users(self.worktree, self.proc)
+
+    def test_cwd_root_and_open_descriptors_are_checked(self):
+        for name in ('cwd', 'root', 'fd/1'):
+            link = self.process / name
+            previous = link.readlink() if link.exists() else None
+            if previous is not None: link.unlink()
+            link.symlink_to(self.worktree / 'file' if name == 'fd/1' else self.worktree)
+            self.assertEqual(self.inspect()['code'], 'visible_process')
+            link.unlink()
+            if previous is not None: link.symlink_to(previous)
+
+    def test_current_user_unknown_foreign_count_exit_and_missing_proc(self):
+        import os
+        import syncwheel_retire_copy as processes
+        original = processes.os.readlink
+        def deny(path, *args, **kwargs):
+            if str(path).endswith('/cwd'):
+                raise PermissionError('fixture')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(processes.os, 'readlink', side_effect=deny):
+            self.assertEqual(self.inspect()['code'], 'in_use_unknown')
+            with mock.patch.object(processes.os, 'geteuid', return_value=os.geteuid() + 1):
+                result = self.inspect()
+                self.assertIsNone(result['code'])
+                self.assertEqual(result['unreadable_others'], {123})
+            (self.process / 'stat').write_text('123 (fixture) Z 0')
+            self.assertIsNone(self.inspect()['code'])
+        self.assertEqual(processes.inspect_lane_users(self.worktree, self.root / 'absent')['code'], 'in_use_unknown')
+
+    def test_unreadable_current_user_root_or_descriptor_is_unknown(self):
+        import syncwheel_retire_copy as processes
+        (self.process / 'fd/0').symlink_to('/dev/null')
+        real = processes.os.readlink
+        for suffix in ('/cwd', '/root', '/fd/0'):
+            def deny(path, *args, **kwargs):
+                if str(path).endswith(suffix): raise FileNotFoundError('descriptor vanished while owner is alive')
+                return real(path, *args, **kwargs)
+            with mock.patch.object(processes.os, 'readlink', side_effect=deny):
+                self.assertEqual(self.inspect()['code'], 'in_use_unknown')
+        with mock.patch.object(processes.os, 'scandir', side_effect=PermissionError('unreadable descriptors')):
+            self.assertEqual(self.inspect()['code'], 'in_use_unknown')
+
+    def test_foreign_visibility_limit_is_reported_once_per_run(self):
+        c = fixtures.DeliveredTest(); c.setUp(); self.addCleanup(c.doCleanups)
+        for name in ('one', 'two'):
+            path = c.worktree(name); c.merge(path)
+        args = SimpleNamespace(repo=str(c.repo), manifest=None, personal=None, fetch=False, apply=False,
+                               delivered=True, lanes=None, json=False)
+        output = io.StringIO()
+        with mock.patch.object(retirement, 'require_no_visible_lane_users', return_value={'code': None, 'unreadable_others': {999}}), \
+             contextlib.redirect_stdout(output):
+            api.command_gc(args)
+        self.assertEqual(output.getvalue().count('visibility limited:'), 1)

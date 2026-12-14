@@ -13,21 +13,22 @@ import tempfile
 import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
-from syncwheel_errors import SyncwheelError
-from syncwheel_retire_copy import require_no_visible_lane_users
+from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
+from syncwheel_retire_copy import inspect_lane_users as require_no_visible_lane_users
 
 SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 CACHES = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules'}
 OPERATIONS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG')
 INTENT = 'delivered_worktree_retirement_intent'
 TERMINAL = 'delivered_worktree_retired'
+REMOVAL_PREPARED = 'delivered_worktree_removal_prepared'
 
 
 def git(path, *args, check=True):
     result = subprocess.run(
         ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', *args],
         cwd=path, text=True, capture_output=True, timeout=60,
-        env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'},
+        env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'},
     )
     if check and result.returncode:
         raise SyncwheelError(result.stderr.strip() or 'delivered worktree Git observation failed')
@@ -51,8 +52,11 @@ def content_hold(path):
     locks = [*admin.glob('*.lock'), *common.glob('*.lock'), *(common / 'refs').rglob('*.lock')]
     if locks:
         return hold('git_lock', 'wait for the Git writer to release its locks')
-    if git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree/', 'refs/bisect/').stdout.strip():
+    if git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree/', 'refs/bisect/', 'refs/rewritten/').stdout.strip():
         return hold('worktree_refs', 'preserve worktree-specific refs before retirement')
+    reflog = reflog_hold(path)
+    if reflog:
+        return reflog
     status = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
     if status.stdout:
         return hold('dirty', 'commit or preserve tracked and untracked changes before retirement')
@@ -71,8 +75,44 @@ def content_hold(path):
     return None
 
 
-def submodule_hold(path, checked=None):
+def reflog_hold(path):
+    admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
+    try:
+        lines = (admin / 'logs/HEAD').read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    tips = set()
+    for line in lines:
+        fields = line.split(' ', 2)
+        if len(fields) < 3 or any(not SHA.fullmatch(v) for v in fields[:2]):
+            return hold('head_reflog_recovery_required', 'preserve the unreadable HEAD reflog before retirement')
+        tips.update(v for v in fields[:2] if set(v) != {'0'})
+    if tips:
+        extra = git(path, 'rev-list', '--objects', *sorted(tips), '--not', '--all', 'HEAD', check=False)
+        if extra.returncode or extra.stdout.strip():
+            return hold('head_reflog_recovery_required', 'anchor commits reachable only from the worktree HEAD reflog, then retry')
+    return None
+
+
+def nested_repository_hold(path, approved):
+    def unreadable(error):
+        raise error
+    try:
+        for directory, folders, files in os.walk(path, followlinks=False, onerror=unreadable):
+            if '.git' in folders or '.git' in files:
+                if Path(directory).resolve() not in approved:
+                    return hold('nested_repository', 'preserve the unregistered nested Git repository before retirement')
+                if '.git' in folders:
+                    folders.remove('.git')
+    except OSError:
+        return hold('nested_repository_unknown', 'restore visibility of every directory before retirement')
+    return None
+
+
+def submodule_hold(path, checked=None, approved=None):
+    top = checked is None
     checked = set() if checked is None else checked
+    approved = {Path(path).resolve()} if approved is None else approved
     links = git(path, 'ls-files', '--stage', '-z').stdout.split('\0')
     for link in links:
         if not link.startswith('160000 '):
@@ -84,6 +124,7 @@ def submodule_hold(path, checked=None):
                 return hold('submodule_recovery_required', 'preserve files in the uninitialized submodule')
             continue
         try:
+            approved.add(child.resolve())
             checked.add(Path(git(child, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve())
             if content_hold(child) or git(child, 'rev-parse', '--verify', 'refs/stash', check=False).returncode == 0:
                 raise SyncwheelError('submodule has local state')
@@ -93,19 +134,18 @@ def submodule_hold(path, checked=None):
             for ref in ['HEAD', *local]:
                 if not remote or git(child, 'rev-list', '--objects', ref, '--not', *remote).stdout.strip():
                     raise SyncwheelError('submodule has unpublished refs')
-            if submodule_hold(child, checked):
+            if submodule_hold(child, checked, approved):
                 raise SyncwheelError('nested submodule has local state')
         except (SyncwheelError, OSError, subprocess.SubprocessError):
             return hold('submodule_recovery_required', 'publish or preserve all submodule refs, stashes and local state first')
     admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
     modules = admin / 'modules'
-    repositories = {marker.parent.resolve() for name in ('config', 'objects')
-                    for marker in modules.rglob(name)}
-    repositories.update(marker.parent.resolve() for marker in modules.rglob('HEAD')
-                        if (marker.parent / 'config').exists() or (marker.parent / 'objects').exists())
+    repositories = {marker.parent.resolve() for marker in modules.rglob('objects')
+                    if marker.is_dir() and (marker.parent / 'config').is_file()}
+    repositories.update(marker.parent.resolve() for marker in modules.rglob('commondir') if marker.is_file())
     if repositories - checked:
         return hold('submodule_recovery_required', 'preserve unproven submodule Git data without a checkout')
-    return None
+    return nested_repository_hold(path, approved) if top else None
 
 
 def owner_hold(lane, actor):
@@ -136,6 +176,11 @@ def receipt_evidence(events):
     plans = {}
     for event in events:
         payload = event.get('payload') or {}
+        if event.get('type') == INTENT and isinstance(payload.get('delivery'), dict):
+            fact = payload['delivery']
+            if fact.get('head') == payload.get('head'):
+                result.append(dict(fact))
+            continue
         if event.get('type') in {'github_pr_merge_started', 'github_pr_merge_prepared'}:
             plan = payload.get('plan') or payload
             plans[plan.get('operationId')] = plan
@@ -147,6 +192,7 @@ def receipt_evidence(events):
         pr = payload.get('pullRequest') or {}
         result.append({'head': payload.get('headSha'), 'number': pr.get('number'),
                        'base': plan.get('baseBranch'), 'repository': plan.get('repository'),
+                       'headBranch': plan.get('branch') or (plan.get('adapterRequest') or {}).get('headBranch'),
                        'mergeCommit': payload.get('mergeCommit'), 'mergedAt': payload.get('mergedAt')})
     return result
 
@@ -183,13 +229,39 @@ class DeliveredWorktrees:
         self.manifest = manifest
         self.manifest_path = manifest_path
         self.service = api._governed_worktrees(root)
+        self.unreadable_others = set()
+        self.legacy_pending = set()
 
     def records(self):
-        return self.api.get_worktrees(self.root)
+        try:
+            records = self.api.get_worktrees(self.root)
+        except SyncwheelError as exc:
+            raise ObservationUnknown('Git worktree enumeration failed') from exc
+        if not records or not records[0].get('path'):
+            raise ObservationUnknown('Git worktree enumeration is unavailable')
+        return records
+
+    def process_proof(self, path):
+        try:
+            result = require_no_visible_lane_users(path)
+        except SyncwheelError as exc:
+            return hold('visible_process', str(exc))
+        self.unreadable_others.update(result.get('unreadable_others', set()))
+        return hold(result['code'], result['remedy']) if result.get('code') else None
 
     def evidence_context(self, fetch):
         events = self.api.load_ledger_events(self.root, self.manifest_path)
         evidence = receipt_evidence(events)
+        pending = {}
+        for event in events:
+            payload = event.get('payload') or {}
+            key = payload.get('idempotency_key') or event.get('idempotency_key')
+            if event.get('type') == 'governed_worktree_cleanup_intent' and key:
+                pending.pop(payload.get('supersedes'), None)
+                pending[key] = payload.get('lane')
+            elif event.get('type') in {'governed_worktree_reaped', 'governed_worktree_released'}:
+                pending.pop(key, None)
+        self.legacy_pending = set(pending.values())
         repository = (self.api.github_pr_merge_local_profile(self.root).get('github_pr_merge') or {}).get('repository')
         return events, evidence, repository
 
@@ -208,7 +280,7 @@ class DeliveredWorktrees:
                       or (not lane and branch and s.get('branch') == branch)), {})
         defaults = self.manifest.get('defaults') or {'base_branch': self.manifest['journal']['branch'],
                                                      'publication_remote': self.manifest['journal']['remote']}
-        return (stack.get('target_remote') or defaults.get('publication_remote') or defaults.get('remote', 'origin'),
+        return (stack.get('target_remote') or defaults.get('canonical_remote') or defaults.get('remote', 'origin'),
                 stack.get('target_branch') or defaults['base_branch'])
 
     def local_probe(self, record, lane, token=None):
@@ -219,6 +291,8 @@ class DeliveredWorktrees:
         if Path.cwd().resolve().is_relative_to(path):
             return hold('current_directory', 'leave the worktree directory before retirement')
         current = next((r for r in records if Path(r['path']).resolve() == path), None)
+        if current is None and os.path.lexists(path):
+            return hold('retirement_folder_remaining', 'Git registration is gone but the folder remains; preserve its files, repair permissions, and explicitly reconcile the remaining folder before retrying gc')
         if current is None or current.get('HEAD') != record.get('HEAD') or current.get('branch') != record.get('branch'):
             return hold('registration_mismatch', 'inspect the changed worktree registration and retry the preview')
         if current.get('locked') and current['locked'] != token:
@@ -247,10 +321,9 @@ class DeliveredWorktrees:
                           if Path(d['path']).resolve() == path), None)
         if stack and stack in (coordination.get('locks') or {}):
             return hold('stack_locked', 'release the stack worktree lock before retirement')
-        try:
-            require_no_visible_lane_users(path)
-        except SyncwheelError as exc:
-            return hold('visible_process', str(exc))
+        usage = self.process_proof(path)
+        if usage:
+            return usage
         try:
             failure = submodule_hold(path)
             if failure:
@@ -322,9 +395,21 @@ class DeliveredWorktrees:
         stack = lane.get('target') if lane else desk.get('stack') if desk else None
         if stack and stack in (coordination.get('locks') or {}):
             return hold('stack_locked', 'release the stack worktree lock first')
-        return None
+        return self.process_proof(path)
 
     def prove_local(self, item, lane, desk, registry, token=None):
+        try:
+            return self._prove_local(item, lane, desk, registry, token)
+        except ObservationUnknown:
+            return hold('worktree_list_unknown', 'restore Git worktree enumeration before retirement')
+
+    def _prove_local(self, item, lane, desk, registry, token=None):
+        if lane and (lane['state'] != 'active' or lane['id'] in self.legacy_pending):
+            return hold('legacy_cleanup_pending', 'finish the original governed worktree cleanup before delivered retirement')
+        if lane and lane['branch'] != item['delivery'].get('headBranch'):
+            expires = parse_coordination_timestamp(lane.get('lease_expires_at'))
+            if not expires or expires > datetime.datetime.now(datetime.timezone.utc):
+                return hold('delivery_branch_mismatch', 'keep the live lane on a different PR head branch until its lease expires')
         if item['generation'] != identity(lane) or item.get('desk_generation') != identity(desk):
             return hold('lane_generation_changed', 'preview the changed lane or desk generation again')
         if desk:
@@ -361,7 +446,18 @@ class DeliveredWorktrees:
 
     def plan(self, fetch=True, *, paths=None):
         registry, _ = self.service.load_governed_worktree_registry()
-        events, evidence, repository = self.evidence_context(fetch)
+        try:
+            records = self.records()
+        except ObservationUnknown:
+            return {'candidates': [], 'held': [], 'unknown': [{'path': str(self.root), **hold('worktree_list_unknown', 'restore Git worktree enumeration before retirement')}],
+                    'protected_branches': [], 'protected_lanes': [], 'pending': [], 'completed': [],
+                    'forge_evidence': 'not read (worktree inventory unavailable)'}
+        try:
+            events, evidence, repository = self.evidence_context(fetch)
+        except ObservationUnknown:
+            return {'candidates': [], 'held': [], 'unknown': [{'path': str(self.root), **hold('worktree_list_unknown', 'restore Git worktree enumeration before retirement')}],
+                    'protected_branches': [], 'protected_lanes': [], 'pending': [], 'completed': [],
+                    'forge_evidence': 'not read (worktree inventory unavailable)'}
         lanes = {str(Path(l['path']).resolve()): l for l in registry['lanes']}
         desks = {str(Path(d['path']).resolve()): d for d in registry.get('desks', [])}
         lane_branches = {l['branch']: l for l in registry['lanes']}
@@ -369,7 +465,7 @@ class DeliveredWorktrees:
         pending = self.pending(events)
         completed = self.completed_records(events, registry)
         completed_paths = {i['path'] for i in completed}
-        selected = [r for r in self.subject_records(registry, self.records(), pending)
+        selected = [r for r in self.subject_records(registry, records, pending)
                     if r['path'] not in completed_paths and (paths is None or r['path'] in paths)]
         targets = {self.target(lanes.get(r['path']) or lane_branches.get(r.get('branch')), r.get('branch')) for r in selected}
         repositories = {target: self.repository_for_remote(target[0], repository) for target in targets}
@@ -378,7 +474,10 @@ class DeliveredWorktrees:
                    if fetch else 'not read (--no-fetch; local receipts and refs only)'}
         if fetch:
             grouped = {}
+            primary = str(Path(records[0]['path']).resolve())
             for record in selected:
+                if str(Path(record['path']).resolve()) == primary:
+                    continue
                 repo = repositories[self.target(lanes.get(record['path']) or lane_branches.get(record.get('branch')), record.get('branch'))]
                 if repo and SHA.fullmatch(record.get('HEAD') or ''):
                     grouped.setdefault(repo, set()).add(record['HEAD'])
@@ -439,13 +538,14 @@ class DeliveredWorktrees:
                 item['delivery'] = proof
                 if same_operation:
                     item['admin'] = intent.get('admin')
-                failure = self.prove_local(item, lane, desk, registry, intent.get('lock') if same_operation else None)
+                failure = self.prove_local(item, lane, desk, registry, self.owned_lock(intent, path))
                 if failure:
                     section['held'].append({**item, **failure})
                 else:
                     section['candidates'].append(item)
         section['protected_lanes'].extend(i.get('lane') for i in completed)
         section['protected_branches'].extend(i.get('branch') for i in completed)
+        section['process_visibility'] = {'unreadable_other_users': len(self.unreadable_others)}
         section['completed'] = completed
         section['pending'] = [intent for path, intent in pending.items()
                               if any(i['path'] == path and i.get('same_operation') for i in section['candidates'])]
@@ -459,6 +559,9 @@ class DeliveredWorktrees:
             path = payload.get('path')
             if event.get('type') == INTENT:
                 pending[path] = payload
+            elif event.get('type') == REMOVAL_PREPARED and path in pending:
+                if pending[path].get('operation') == payload.get('operation'):
+                    pending[path] = {**pending[path], 'removal': payload['removal']}
             elif event.get('type') == TERMINAL and path in pending:
                 if pending[path].get('operation') == payload.get('operation'):
                     pending.pop(path)
@@ -471,6 +574,15 @@ class DeliveredWorktrees:
         admin = self.service.governed_worktree_admin_dir_for_path(item['path'])
         return str(admin) == intent.get('admin') if os.path.lexists(item['path']) else not (
             intent.get('admin') and os.path.lexists(intent['admin']))
+
+    def owned_lock(self, intent, path):
+        if not intent or not os.path.lexists(path):
+            return None
+        if str(self.service.governed_worktree_admin_dir_for_path(path)) != intent.get('admin'):
+            return None
+        record = next((r for r in self.records() if str(Path(r['path']).resolve()) == path), {})
+        token = record.get('locked')
+        return token if token and token in {intent.get('lock'), intent.get('previous_lock')} else None
 
     def completed_records(self, events, registry):
         completed = {}
@@ -495,6 +607,51 @@ class DeliveredWorktrees:
 
     def append_retirement_event(self, kind, payload, key):
         return self.api.append_ledger_event(self.root, kind, payload, self.manifest_path, idempotency_key=key)
+
+    def cheap_final_probe(self, item):
+        records = self.records()
+        current = next((r for r in records if str(Path(r['path']).resolve()) == item['path']), None)
+        if (not current or current.get('HEAD') != item['head']
+                or current.get('branch') != item.get('branch') or current.get('locked')):
+            return hold('registration_mismatch', 'restore the unchanged, unlocked worktree registration and preview again')
+        status = git(item['path'], 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
+        if status.stdout:
+            return hold('dirty', 'preserve changes written immediately before removal')
+        return self.process_proof(item['path'])
+
+    def remove_folder(self, item, intent, lane, desk, registry):
+        for force in (False, True):
+            record = next((r for r in self.records() if str(Path(r['path']).resolve()) == item['path']), None)
+            if record and record.get('locked'):
+                if record['locked'] != intent['lock']:
+                    return hold('worktree_locked', 'wait for the foreign worktree lock to be released')
+                git(self.root, 'worktree', 'unlock', item['path'])
+            if force:
+                git(self.root, 'worktree', 'lock', '--reason', intent['lock'], item['path'])
+                failure = self.prove_local(item, lane, desk, registry, intent['lock'])
+                if failure:
+                    return failure
+                git(self.root, 'worktree', 'unlock', item['path'])
+            removal = {'force': force, 'reasons': ['submodules'] if force else [], 'owned_lock_released': True}
+            intent['removal'] = removal
+            self.append_retirement_event(REMOVAL_PREPARED, {
+                'path': item['path'], 'operation': intent['operation'], 'removal': removal,
+            }, intent['operation'] + (':force-removal' if force else ':plain-removal'))
+            self.checkpoint('before_final_probe')
+            failure = self.cheap_final_probe(item)
+            if failure:
+                return failure
+            # The normal path keeps Git's own dirt/lock checks. A single force
+            # is used only after Git specifically refuses submodule removal;
+            # it still cannot override a newly acquired foreign worktree lock.
+            args = ['worktree', 'remove', *(['--force'] if force else []), '--', item['path']]
+            result = git(self.root, *args, check=False)
+            if result.returncode == 0:
+                return None
+            if not force and any(message in result.stderr.lower() for message in ('containing submodules', 'contains submodules')):
+                continue
+            raise SyncwheelError(result.stderr.strip() or 'Git worktree removal failed')
+        return hold('retirement_failed', 'inspect the retained worktree before retrying')
 
     def retire_delivered_worktrees(self, section, lanes=None, fetch=True):
         results, failures = [], []
@@ -524,67 +681,92 @@ class DeliveredWorktrees:
                 persist()
                 results.append(terminal)
             for path, item in sorted(candidates.items()):
-                events = self.api.load_ledger_events(self.root, self.manifest_path)
-                previous = self.pending(events).get(path)
-                intent = previous if self.matches_intent(item, previous) else None
-                lane = next((l for l in registry['lanes'] if l['id'] == item.get('lane')), None)
-                desk = next((d for d in registry.get('desks', []) if d['path'] == path), None)
-                failure = self.prove_local(item, lane, desk, registry, intent.get('lock') if intent else None)
-                if failure:
-                    failures.append({'path': path, **failure})
-                    continue
-                absent = not os.path.lexists(path)
-                if not intent:
-                    admin = None if absent else self.service.governed_worktree_admin_dir_for_path(path)
-                    if not absent and admin is None:
-                        failures.append({'path': path, **hold('registration_mismatch', 'restore the registered worktree administration')})
+                try:
+                    events, _, _ = self.evidence_context(False)
+                    previous = self.pending(events).get(path)
+                    intent = previous if self.matches_intent(item, previous) else None
+                    lane = next((l for l in registry['lanes'] if l['id'] == item.get('lane')), None)
+                    desk = next((d for d in registry.get('desks', []) if d['path'] == path), None)
+                    failure = self.prove_local(item, lane, desk, registry, self.owned_lock(previous, path))
+                    if failure:
+                        failures.append({'path': path, **failure})
                         continue
-                    key = uuid.uuid4().hex
-                    intent = {**item, 'operation': key, 'lock': 'syncwheel-delivered:' + key,
-                              'reason': 'delivered', 'branch_kept': True,
-                              'folder_already_absent': absent,
-                              'admin': str(admin) if admin else desk['admin'] if desk else None}
-                    if not item['branch']:
-                        intent['recovery_ref'] = 'refs/syncwheel/recovery/delivered/' + key
-                    self.append_retirement_event(INTENT, intent, key + ':intent')
-                    self.checkpoint('after_intent')
-                if not absent:
-                    admin = self.service.governed_worktree_admin_dir_for_path(path)
-                    if str(admin) != intent['admin']:
-                        failures.append({'path': path, **hold('registration_mismatch', 'restore the recorded worktree administration')})
-                        continue
-                    locked = git(self.root, 'worktree', 'lock', '--reason', intent['lock'], path, check=False)
-                    refreshed = next((r for r in self.records() if str(Path(r['path']).resolve()) == path), {})
-                    if refreshed.get('locked') != intent['lock']:
-                        failures.append({'path': path, **hold('worktree_locked', locked.stderr.strip())})
-                        continue
-                    self.checkpoint('after_lock')
-                    if intent.get('recovery_ref'):
-                        self.service.ensure_governed_worktree_recovery_ref(intent['recovery_ref'], intent['head'])
-                    self.checkpoint('after_recovery_anchor')
-                self.checkpoint('before_remove')
-                failure = self.prove_local(item, lane, desk, registry, intent.get('lock'))
-                if failure:
+                    absent = not os.path.lexists(path)
+                    if not intent:
+                        admin = None if absent else self.service.governed_worktree_admin_dir_for_path(path)
+                        if not absent and admin is None:
+                            failures.append({'path': path, **hold('registration_mismatch', 'restore the registered worktree administration')})
+                            continue
+                        key = uuid.uuid4().hex
+                        intent = {**item, 'operation': key, 'lock': 'syncwheel-delivered:' + key,
+                                  'reason': 'delivered', 'branch_kept': True,
+                                  'folder_already_absent': absent,
+                                  'admin': str(admin) if admin else desk['admin'] if desk else None,
+                                  'previous_lock': self.owned_lock(previous, path),
+                                  'supersedes': previous.get('operation') if previous else None}
+                        if not item['branch']:
+                            intent['recovery_ref'] = 'refs/syncwheel/recovery/delivered/' + key
+                        self.append_retirement_event(INTENT, intent, key + ':intent')
+                        self.checkpoint('after_intent')
                     if not absent:
-                        git(self.root, 'worktree', 'unlock', path, check=False)
-                    failures.append({'path': path, **failure})
-                    continue
-                if not absent:
-                    git(self.root, 'worktree', 'remove', '--force', '--force', '--', path)
-                self.checkpoint('after_remove')
-                terminal = {**intent, 'pr_number': intent['delivery']['number'],
-                            'merge_commit': intent['delivery']['mergeCommit']}
-                if lane:
-                    self.append_retirement_event('governed_worktree_reaped', terminal, intent['operation'] + ':lane-terminal')
-                    self.checkpoint('after_lane_terminal')
-                self.append_retirement_event(TERMINAL, terminal, intent['operation'] + ':terminal')
-                self.checkpoint('after_terminal')
-                if lane:
-                    registry['lanes'].remove(lane)
-                if desk:
-                    registry['desks'].remove(desk)
-                if lane or desk:
-                    persist()
-                self.checkpoint('after_registry')
-                results.append(terminal)
-        return {'retired': results, 'failures': failures}
+                        admin = self.service.governed_worktree_admin_dir_for_path(path)
+                        if str(admin) != intent['admin']:
+                            failures.append({'path': path, **hold('registration_mismatch', 'restore the recorded worktree administration')})
+                            continue
+                        prior_lock = self.owned_lock(intent, path)
+                        if prior_lock and prior_lock != intent['lock']:
+                            git(self.root, 'worktree', 'unlock', path)
+                        locked = git(self.root, 'worktree', 'lock', '--reason', intent['lock'], path, check=False)
+                        refreshed = next((r for r in self.records() if str(Path(r['path']).resolve()) == path), {})
+                        if refreshed.get('locked') != intent['lock']:
+                            failures.append({'path': path, **hold('worktree_locked', locked.stderr.strip())})
+                            continue
+                        self.checkpoint('after_lock')
+                        if intent.get('recovery_ref'):
+                            self.service.ensure_governed_worktree_recovery_ref(intent['recovery_ref'], intent['head'])
+                        self.checkpoint('after_recovery_anchor')
+                    self.checkpoint('before_remove')
+                    failure = self.prove_local(item, lane, desk, registry, intent.get('lock'))
+                    if failure:
+                        if not absent:
+                            git(self.root, 'worktree', 'unlock', path, check=False)
+                        failures.append({'path': path, **failure})
+                        continue
+                    if not absent:
+                        failure = self.remove_folder(item, intent, lane, desk, registry)
+                        if failure:
+                            failures.append({'path': path, **failure})
+                            continue
+                    self.checkpoint('after_remove')
+                    terminal = {**intent, 'pr_number': intent['delivery']['number'],
+                                'merge_commit': intent['delivery']['mergeCommit']}
+                    if lane:
+                        self.append_retirement_event('governed_worktree_reaped', terminal, intent['operation'] + ':lane-terminal')
+                        self.checkpoint('after_lane_terminal')
+                    self.append_retirement_event(TERMINAL, terminal, intent['operation'] + ':terminal')
+                    self.checkpoint('after_terminal')
+                    if lane:
+                        registry['lanes'].remove(lane)
+                    if desk:
+                        registry['desks'].remove(desk)
+                    if lane or desk:
+                        persist()
+                    self.checkpoint('after_registry')
+                    results.append(terminal)
+                except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+                    code = 'retirement_failed'
+                    remedy = str(exc)
+                    try:
+                        registered = any(str(Path(r['path']).resolve()) == path for r in self.records())
+                        if os.path.lexists(path) and not registered:
+                            code = 'retirement_folder_remaining'
+                            remedy = ('Git registration is gone but the folder remains; preserve its files, repair '
+                                      'permissions, then explicitly reconcile the remaining folder before retrying gc')
+                        elif 'recovery_ref_moved' in str(exc):
+                            code = 'recovery_ref_moved'
+                    except ObservationUnknown:
+                        code = 'worktree_list_unknown'
+                        remedy = 'restore Git worktree enumeration before retrying'
+                    failures.append({'path': path, 'code': code, 'remedy': remedy})
+        return {'retired': results, 'failures': failures,
+                'process_visibility': {'unreadable_other_users': len(self.unreadable_others)}}

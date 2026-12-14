@@ -172,3 +172,11 @@ lock and retain pending desk releases for their own recovery command.
 
 See the [delivery proof, safety checks, journal boundary and crash recovery
 contract](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+
+Delivery hints appear in a separate `delivery_hint` field. They do not replace
+health codes, recovery remedies or admission gates. A lane on a different merged
+PR head branch remains held while its lease is valid, independently of expiry
+policy. Reopened lane generations cannot inherit an older cleanup's timestamp
+exception. Inaccessible current-user processes and missing process visibility
+hold destructive cleanup; inaccessible other-user processes are counted as a
+reported visibility limitation.

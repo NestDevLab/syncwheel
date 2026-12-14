@@ -8,6 +8,11 @@
   support delivered-only and named-lane apply, local-only evidence, old roots,
   detached recovery, recursive submodule proofs and resumable local receipts.
 - Keep previews free of repository writes and unrelated expired lanes untouched.
+- Reserve Syncwheel ledger metadata from journal admission even when journal
+  excludes are empty (behaviour change).
+- Bind intent replay to exact operation identities; preserve nested repositories,
+  worktree-local refs and reflog-only commits, retain original health gates, and
+  isolate forge batch misses and per-worktree failures.
 - Recover delivered lanes and registered desks with already absent folders; keep
   branches, desk recovery evidence and journal content intact. Match delivery
   evidence before local probes and reuse immutable forge/target observations.

@@ -379,6 +379,7 @@ from syncwheel_errors import (
     IntegrationReconciliationLeaseDrift,
     ManifestDurabilityError,
     SyncwheelError,
+    WorktreeObservationUnknown,
 )
 
 from syncwheel_manifest import (
@@ -3725,6 +3726,8 @@ def get_current_branch(repo_root):
 
 def get_worktrees(repo_root):
     result = git(repo_root, 'worktree', 'list', '--porcelain', check=False)
+    if result.returncode:
+        raise WorktreeObservationUnknown('Git worktree enumeration failed: ' + result.stderr.strip())
     blocks = []
     block = {}
     for line in result.stdout.splitlines():
@@ -7348,9 +7351,8 @@ def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, wo
         base = stacks.get(lane.get('target'), {}).get('target_branch') or default
         if recorded.get(lane.get('branch')) and any(
                 e.get('head') == recorded[lane['branch']] and e.get('base') == base for e in evidence):
-            lane['code'] = 'delivery_candidate'
-            lane['remedy'] = (f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; "
-                              'gc verifies the full delivery and local safety proof before retirement')
+            lane['delivery_hint'] = {'code': 'delivery_candidate', 'remedy': (f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; "
+                              'gc verifies the full delivery and local safety proof before retirement')}
 
 
 def governed_worktree_diagnostics(repo_root, manifest, manifest_path=None):
@@ -10396,6 +10398,17 @@ def run_coordination_gc(
     return plan
 
 
+def delivered_branch_exclusions(repo_root, manifest, manifest_path):
+    from syncwheel_delivered import receipt_evidence
+    evidence = receipt_evidence(load_ledger_events(repo_root, manifest_path))
+    tips = git(repo_root, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads/').stdout
+    stacks = {s['branch']: s for s in manifest.get('stacks', [])}
+    base = manifest.get('defaults', {}).get('base_branch')
+    return {branch for line in tips.splitlines() for branch, tip in [line.split(' ', 1)]
+            if any(e.get('head') == tip and e.get('base') == (stacks.get(branch, {}).get('target_branch') or base)
+                   for e in evidence)}
+
+
 def coordination_gc_preview(repo_root, manifest, fetch):
     from syncwheel_delivered import git as observe_git
     config = coordination_config(manifest)
@@ -10496,6 +10509,9 @@ def command_gc(args):
         print(json.dumps(plan, indent=2))
     else:
         print('gc: delivered_worktrees (' + delivered['forge_evidence'] + ')')
+        visibility = plan['delivered_worktrees'].get('process_visibility', {})
+        if visibility.get('unreadable_other_users'):
+            print(f"gc: visibility limited: {visibility['unreadable_other_users']} other-user process(es) could not be inspected")
         for category in ('candidates', 'held', 'unknown'):
             print(f"  {category}: {len(delivered[category])}")
             for item in delivered[category]:
@@ -12864,6 +12880,8 @@ def command_worktree_list(args):
         print(f"    path: {lane.get('path')}")
         if lane.get('code') and lane.get('remedy'):
             print(f"    remedy: {lane['remedy']}")
+        if lane.get('delivery_hint'):
+            print(f"    delivery: {lane['delivery_hint']['remedy']}")
     return 0
 
 
@@ -13685,6 +13703,8 @@ def command_status(args):
         for lane in governed:
             detail = f" ({lane['code']})" if lane['code'] else ''
             print(f"  - {lane['id'] or lane['branch']}: state={lane['state']}{detail}")
+            if lane.get('delivery_hint'):
+                print(f"    delivery: {lane['delivery_hint']['remedy']}")
     print('\nstashes:')
     if snapshot['stashes']:
         for line in snapshot['stashes']:
@@ -18301,6 +18321,7 @@ def command_reconcile(args):
             fetch=True,
             implicit=True,
             stack_scope=set(args.stack) if args.stack else None,
+            exclude_branches=delivered_branch_exclusions(repo_root, manifest, manifest_path),
         )
         if gc_plan.get('applied_candidates'):
             print(f"automatic gc: processed {len(gc_plan['applied_candidates'])} eligible local artifact(s)")

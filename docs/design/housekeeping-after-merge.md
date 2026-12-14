@@ -148,3 +148,48 @@ registry recovery from the ledger and stale-lock pruning, excluding delivered
 lanes from legacy reap. Delivered-only and journal apply own only their local
 retirement lifecycle. All previews remain write-free. Journal admission always
 excludes Syncwheel ledger metadata, even without a configured journal exclusion.
+
+## Operation identity and observation limits
+
+An unfinished intent binds the exact head, branch, lane generation, desk
+generation and Git administration directory. A changed binding starts a new
+operation and recovery anchor; a completed terminal is never a resumable intent.
+Terminal replay only finishes matching registry metadata after folder removal.
+It cannot adopt a new worktree or a reopened lane on the same path. Creation time
+is waived only for the same operation and lane generation. Immutable merge facts
+recorded with an intent remain evidence, independent of lifecycle completion.
+
+Only active lanes without pending legacy cleanup intents can use delivered
+retirement. Finish an interrupted legacy release through its original lifecycle.
+The optional `delivery_hint` is advisory and never replaces lane health codes or
+remedies. Default delivery targets use `canonical_remote`, as stacks do. A live
+lane on a different PR head branch is held until its lease timestamp expires.
+
+Any unproven nested `.git` entry holds, including inside ignored dependency and
+cache directories. Worktree-specific `refs/rewritten/*`, as well as worktree and
+bisect refs, must be preserved. Commits reachable only from the worktree HEAD
+reflog are held until anchored; this also applies to submodules. A failed Git
+worktree enumeration is unknown, never evidence that a folder is unregistered.
+
+Process checks cover cwd, root and open file descriptors. Current-user processes
+that cannot be inspected hold as `in_use_unknown`, except those that have exited.
+An unusable `/proc` also holds. Inaccessible processes of other users do not hold;
+their distinct count is reported once per run in `process_visibility` and text.
+This is a visibility limit, not proof that those processes are inactive.
+
+Before removal, repeat cheap status and process checks. Release Syncwheel's own
+Git worktree lock and first try plain `git worktree remove`, preserving Git's
+native dirt and foreign-lock checks. Force is allowed only after Git specifically
+refuses submodule removal, with another full proof under the owned lock and a
+fresh final probe. A single force cannot override a newly acquired foreign lock.
+The durable `removal` result records whether force was used and why. Cooperative
+writers are protected by ownership and visibility checks; an uncooperative writer
+can still race after the final observation, especially on the forced submodule
+path. No filesystem-wide atomic snapshot or cross-user visibility is claimed.
+
+One removal error is reported with completed results and a nonzero exit; other
+items still run. If Git removed registration but left a folder, the dedicated
+`retirement_folder_remaining` hold requires preserving its contents and explicitly
+reconciling that folder before retrying. No raw directory deletion is attempted.
+Automatic gc in sync/publish conservatively excludes locally evidenced delivered
+branches from tombstone and backup deletion, without resuming completed intents.

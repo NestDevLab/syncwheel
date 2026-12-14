@@ -32,3 +32,7 @@ class ControlManifestAlignmentDrift(SyncwheelError):
     def __init__(self, message, observed_tip):
         super().__init__(message)
         self.observed_tip = observed_tip
+
+
+class WorktreeObservationUnknown(SyncwheelError):
+    """Git could not provide a complete worktree inventory."""

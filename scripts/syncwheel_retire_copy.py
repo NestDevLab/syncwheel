@@ -691,6 +691,67 @@ def require_no_visible_lane_users(path):
             raise SyncwheelError(f'process {process.name} is using the lane; stop its writers first')
 
 
+def inspect_lane_users(path, proc_root=Path('/proc')):
+    """Inspect visible users without treating inaccessible foreign processes as safe."""
+    path = Path(path).resolve()
+    unreadable = set()
+    seen = False
+
+    def exited(process):
+        try:
+            raw = (process / 'stat').read_text()
+            return raw.rsplit(')', 1)[1].split()[0] == 'Z'
+        except FileNotFoundError:
+            return not process.exists()
+        except (OSError, IndexError):
+            return False
+
+    def using(target):
+        target = target.removesuffix(' (deleted)')
+        return target.startswith('/') and Path(target).is_relative_to(path)
+
+    try:
+        processes = list(proc_root.iterdir())
+    except OSError:
+        return {'code': 'in_use_unknown', 'remedy': 'restore readable /proc process visibility before retirement',
+                'unreadable_others': unreadable}
+    for process in processes:
+        if not process.name.isdecimal():
+            continue
+        seen = True
+        if exited(process):
+            continue
+        try:
+            own = process.stat().st_uid == os.geteuid()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return {'code': 'in_use_unknown', 'remedy': 'verify the unreadable process owner before retirement',
+                    'unreadable_others': unreadable}
+        try:
+            for name in ('cwd', 'root'):
+                if using(os.readlink(process / name)):
+                    return {'code': 'visible_process', 'remedy': f'stop process {process.name} using the worktree first',
+                            'unreadable_others': unreadable}
+            # Keep scandir's own descriptor open while inspecting this process.
+            with os.scandir(process / 'fd') as descriptors:
+                for descriptor in descriptors:
+                    if using(os.readlink(descriptor.path)):
+                        return {'code': 'visible_process', 'remedy': f'close process {process.name} worktree descriptors first',
+                                'unreadable_others': unreadable}
+        except OSError:
+            if exited(process):
+                continue
+            if own:
+                return {'code': 'in_use_unknown', 'remedy': f'restore inspection of current-user process {process.name} before retirement',
+                        'unreadable_others': unreadable}
+            unreadable.add(int(process.name))
+    if not seen:
+        return {'code': 'in_use_unknown', 'remedy': 'restore a usable /proc process inventory before retirement',
+                'unreadable_others': unreadable}
+    return {'code': None, 'unreadable_others': unreadable}
+
+
 def git_mode(mode):
     return '120000' if stat.S_ISLNK(mode) else ('100755' if mode & stat.S_IXUSR else '100644')
 

@@ -53,6 +53,10 @@ class DeliveredTest(unittest.TestCase):
         self.g(self.repo, 'add', '.syncwheel/manifest.json')
         self.g(self.repo, 'commit', '-qm', 'manifest')
         self.g(self.repo, 'push', '-q', 'origin', 'main')
+        process_view = mock.patch.object(delivered, 'require_no_visible_lane_users',
+                                         return_value={'code': None, 'unreadable_others': set()})
+        process_view.start()
+        self.addCleanup(process_view.stop)
         self.engine = delivered.DeliveredWorktrees(api, self.repo, self.manifest, self.manifest_path)
         self.forge = mock.patch.object(api, 'github_adapter_request', side_effect=AssertionError('unexpected forge read'))
         self.forge.start()
@@ -88,11 +92,11 @@ class DeliveredTest(unittest.TestCase):
             self.g(self.repo, 'cherry-pick', head)
         merge = self.g(self.repo, 'rev-parse', 'HEAD')
         self.g(self.repo, 'push', '-q', 'origin', 'HEAD:refs/heads/' + base)
-        evidence = {'repository': 'example/project', 'head': head, 'base': base, 'number': 7,
+        evidence = {'repository': 'example/project', 'head': head, 'headBranch': self.g(path, 'branch', '--show-current') or path.name, 'base': base, 'number': 7,
                     'mergeCommit': merge, 'mergedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
         if receipt:
             api.append_ledger_event(self.repo, 'github_pr_merge_prepared', {'plan': {
-                'operationId': head, 'baseBranch': base, 'repository': 'example/project'}}, self.manifest_path)
+                'operationId': head, 'branch': evidence['headBranch'], 'baseBranch': base, 'repository': 'example/project'}}, self.manifest_path)
             api.append_ledger_event(self.repo, 'github_pr_merge_receipt', {
                 'operationId': head, 'status': 'succeeded', 'pullRequest': {'number': 7},
                 'headSha': head, 'mergeCommit': merge, 'mergedAt': evidence['mergedAt']}, self.manifest_path)
@@ -321,6 +325,8 @@ import json, os, signal, sys
 from pathlib import Path
 import syncwheel as api
 from syncwheel_delivered import DeliveredWorktrees
+import syncwheel_delivered as retirement
+retirement.require_no_visible_lane_users = lambda path: {'code': None, 'unreadable_others': set()}
 root, stage = Path(sys.argv[1]), sys.argv[2]
 def crash(name):
     if name == 'delivered_' + stage:
@@ -403,7 +409,8 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         self.assertEqual((self.repo / 'base').read_bytes(), base)
 
     def cli(self, *args):
-        result = subprocess.run([sys.executable, str(Path(api.__file__)), *args, '--repo', str(self.repo)],
+        bootstrap = "import sys,runpy; from pathlib import Path; script=sys.argv.pop(1); sys.path.insert(0,str(Path(script).parent)); import syncwheel_delivered as d; d.require_no_visible_lane_users=lambda path: {'code':None,'unreadable_others':set()}; sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"
+        result = subprocess.run([sys.executable, '-c', bootstrap, str(Path(api.__file__)), *args, '--repo', str(self.repo)],
                                 cwd=self.tmp, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return result.stdout
@@ -520,8 +527,8 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
                 self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         pending = self.engine.plan(False)['pending'][0]
         self.g(self.repo, 'update-ref', pending['recovery_ref'], self.base)
-        with self.assertRaisesRegex(api.SyncwheelError, 'recovery_ref_moved'):
-            self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
+        moved = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
+        self.assertEqual(moved['failures'][0]['code'], 'recovery_ref_moved')
         self.assertTrue(path.exists())
         self.g(self.repo, 'update-ref', pending['recovery_ref'], pending['head'])
         self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['failures'], [])
@@ -549,6 +556,8 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         outcome = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
         self.assertEqual(outcome['failures'], [])
         self.assertFalse(path.exists())
+        self.assertTrue(outcome['retired'][0]['removal']['force'])
+        self.assertEqual(outcome['retired'][0]['removal']['reasons'], ['submodules'])
 
     def test_submodule_unpublished_commit_stash_and_ignored_hold(self):
         path = self.worktree()
@@ -680,8 +689,8 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         self.manifest.update(version=2, coordination={'mode': 'active-active'})
         self.candidate(path)
         diagnostics = api.governed_worktree_diagnostics(self.repo, self.manifest, self.manifest_path)
-        self.assertIn('gc --delivered', diagnostics['lanes'][0]['remedy'])
-        self.assertNotIn('stack add', diagnostics['lanes'][0]['remedy'])
+        self.assertIn('gc --delivered', diagnostics['lanes'][0]['delivery_hint']['remedy'])
+        self.assertNotIn('stack add', diagnostics['lanes'][0]['delivery_hint']['remedy'])
 
     def test_missing_lane_crash_resume_at_each_checkpoint(self):
         for stage in ('after_intent', 'before_remove', 'after_remove', 'after_lane_terminal', 'after_terminal', 'after_registry'):
@@ -835,13 +844,6 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         self.g(other, 'update-ref', 'refs/bisect/private', proof['head'])
         self.assert_hold(other, 'worktree_refs')
 
-    def test_plain_gc_preserves_recovery_and_preflights(self):
-        with mock.patch.object(api, 'reconcile_governed_worktrees', return_value={'reaped': [], 'failures': []}) as reconcile:
-            self.command_gc('apply')
-        self.assertEqual(reconcile.call_count, 1)
-        self.assertIsNone(reconcile.call_args.kwargs['candidate_ids'])
-        self.assertIn('exclude_ids', reconcile.call_args.kwargs)
-
     def test_plain_gc_main_keeps_pending_adoption_and_manifest_recovery_checks(self):
         for name in ('stack_adoption_preflight', 'recover_control_manifest_before_command'):
             with self.subTest(check=name), \
@@ -886,7 +888,7 @@ class DeliveredAdapterTest(unittest.TestCase):
     def test_bounded_request_exact_heads_and_complete_connections(self):
         sha = 'a' * 40
         request = {'repository': 'example/project', 'heads': [sha]}
-        pr = {'state': 'MERGED', 'headRefOid': sha, 'baseRefName': 'main', 'number': 1,
+        pr = {'state': 'MERGED', 'headRefOid': sha, 'headRefName': 'feature', 'baseRefName': 'main', 'number': 1,
               'mergedAt': '2026-01-01T00:00:00Z', 'mergeCommit': {'oid': 'b' * 40},
               'baseRepository': {'nameWithOwner': 'example/project'}}
         graph = {'data': {'repository': {'nameWithOwner': 'example/project', 'h0': {

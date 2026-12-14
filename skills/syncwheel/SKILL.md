@@ -358,7 +358,8 @@ and for plain stack desks. Journal `gc` is restricted to delivered retirement.
 Exact merged PR head/base, merge ancestry on the updated delivery target, and
 HEAD reflog timing are required. `--no-fetch` uses only local receipts and refs.
 Read every `held` or `unknown` code and remedy; never substitute plain ancestry.
-Status hints use cheap local receipt/head matches and only suggest a preview.
+Status hints use cheap local receipt/head matches in `delivery_hint`; they only
+suggest a preview and never replace health codes or remedies.
 Missing delivered lanes can close their records when created before the merge;
 registered desks can retire present or absent folders through exact identity and
 registry proofs. Keep any pending desk release with `stack release-desk`.
@@ -926,3 +927,12 @@ separate Dev/production sign-off, exact-artifact custody, Dev realignment,
 complete source delivery, unsupported-recovery stops and agent-resource drift.
 It preserves repository approval and managed-state controls; the native-maintenance
 exception remains in its existing reference.
+
+Delivered retirement binds unfinished intents to exact heads, branches,
+generations and Git administration. Never reuse a completed terminal to retire a
+reopened path. Preserve nested repositories, worktree-local rewritten refs and
+HEAD-reflog-only commits. A current-user process visibility failure holds cleanup;
+other-user visibility limits are reported once per run. Plain Git removal is
+preferred. Force is limited to Git's submodule refusal with renewed proofs, and
+the result records it. A remaining unregistered folder needs explicit recovery;
+do not remove it with a raw recursive-delete fallback.
