@@ -448,6 +448,8 @@ class MultiRefRepairTest(unittest.TestCase):
                 if missing:
                     self.assertEqual(module.remote_ref_tips(repo, 'origin', fixture['refs'][:1]),
                                      {fixture['refs'][0]: plan['expectedRecordedTip']})
+                    self.assertEqual(module.pending_coordination_publications(
+                        repo, repo / '.syncwheel' / 'manifest.json'), [])
 
     def test_repair_successful_push_to_two_urls_is_repaired(self):
         for missing in (False, True):

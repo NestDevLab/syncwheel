@@ -323,6 +323,7 @@ alone does not. A proven lease rejection with a rival tip reports another writer
 winning. Successful pushes continue to post-verification. After a failed push
 without proof of rejection, matching new tips for every written ref also allow
 post-verification; mismatched or unavailable observations remain uncertain.
+With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
 
 A fast-forwarded managed ref and a remotely deleted managed ref cannot currently
 be repaired while both are pending: batch FF refuses missing refs, and scalar

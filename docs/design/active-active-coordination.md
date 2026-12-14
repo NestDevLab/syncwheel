@@ -332,6 +332,7 @@ proof of rejection also continue if every written ref has its new tip; mismatche
 or unavailable observations remain uncertain. For missing-ref restore
 after a lost reply, run `syncwheel handoff`, then re-apply the same reviewed plan
 to recover the publication from its operation token.
+With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
 
 ### Recorded control-manifest digest forms
 
