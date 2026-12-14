@@ -762,6 +762,14 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
                 target = observe(lambda: os.readlink(process / name))
                 if target and mark(target, f'stop process {process.name} using the worktree first'):
                     return finish()
+            def mapped_names():
+                with (process / 'maps').open(errors='surrogateescape') as stream:
+                    return [line.rstrip('\n').split(None, 5)[5] for line in stream
+                            if len(line.rstrip('\n').split(None, 5)) == 6]
+            for mapped in observe(mapped_names) or ():
+                target = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), os.fsencode(mapped)))
+                if mark(target, f'unmap process {process.name} worktree files first'):
+                    return finish()
             descriptors = observe(lambda: os.scandir(process / 'fd'))
             if descriptors is not None:
                 # Keep scandir's own descriptor open while inspecting this process.

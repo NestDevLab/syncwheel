@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
+import time
 import subprocess
 import tempfile
 import uuid
@@ -20,12 +22,13 @@ from syncwheel_retire_copy import (
 )
 
 SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
-CACHES = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules'}
 OPERATIONS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG')
 INTENT = 'delivered_worktree_retirement_intent'
 TERMINAL = 'delivered_worktree_retired'
 REMOVAL_PREPARED = 'delivered_worktree_removal_prepared'
 REFLOG_ANCHORED = 'delivered_worktree_reflog_anchored'
+MOVE_PREPARED = 'delivered_worktree_move_prepared'
+MOVE_RETURNED = 'delivered_worktree_move_returned'
 
 
 def git(path, *args, check=True):
@@ -43,18 +46,13 @@ def hold(code, remedy):
     return {'code': code, 'remedy': remedy}
 
 
-def cache_path(name):
-    parts = Path(name).parts
-    return bool(set(parts) & CACHES) or name.endswith('.pyc')
-
-
 def ignored_hold(path):
-    ignored = git(path, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout
-    if any(not cache_path(name) for name in ignored.split('\0') if name):
-        return hold('ignored_content', 'preserve ignored files other than regenerable caches before retirement')
+    from syncwheel_delivered_inventory import ignored_inventory
+    _, failure = ignored_inventory(path, git)
+    return failure
 
 
-def content_hold(path, *, allow_reflog_recovery=False):
+def content_hold(path):
     admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
     if any((admin / name).exists() for name in OPERATIONS):
         return hold('operation_in_progress', 'finish or recover the Git operation before retirement')
@@ -62,10 +60,19 @@ def content_hold(path, *, allow_reflog_recovery=False):
     locks = [*admin.glob('*.lock'), *common.glob('*.lock'), *(common / 'refs').rglob('*.lock')]
     if locks:
         return hold('git_lock', 'wait for the Git writer to release its locks')
+    for refs in (admin / 'refs', admin / 'logs/refs'):
+        if os.path.lexists(refs) and (refs.is_symlink() or not refs.is_dir() or any(refs.iterdir())):
+            return hold('worktree_refs', 'preserve all worktree-specific refs and reflogs, including malformed entries')
     if git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree/', 'refs/bisect/', 'refs/rewritten/').stdout.strip():
         return hold('worktree_refs', 'preserve worktree-specific refs before retirement')
-    if not allow_reflog_recovery and reflog_recovery(path, kept_branch=False):
-        return hold('head_reflog_recovery_required', 'preserve submodule reflog-only commits outside its administration before retirement')
+    if (admin / 'config.worktree').exists() and (admin / 'config.worktree').stat().st_size:
+        return hold('worktree_configuration', 'preserve the worktree-specific configuration before retirement')
+    for pseudo in ('ORIG_HEAD', 'FETCH_HEAD', 'AUTO_MERGE', 'MERGE_AUTOSTASH', 'REBASE_HEAD'):
+        if (admin / pseudo).exists() and (admin / pseudo).stat().st_size:
+            extra = git(path, 'rev-list', '--objects', pseudo, '--not', '--all', 'HEAD',
+                        *sorted(reflog_tips(admin / 'logs/HEAD')), check=False)
+            if extra.returncode or extra.stdout.strip():
+                return hold('worktree_pseudoref', 'preserve unique or unreadable ' + pseudo + ' before retirement')
     status = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
     if status.stdout:
         return hold('dirty', 'commit or preserve tracked and untracked changes before retirement')
@@ -98,14 +105,14 @@ def reflog_tips(path):
     return tips
 
 
-def reflog_recovery(path, *, kept_branch=True):
+def reflog_recovery(path):
     admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
     tips = reflog_tips(admin / 'logs/HEAD')
     if not tips:
         return []
     branch = git(path, 'symbolic-ref', '-q', 'HEAD', check=False).stdout.strip()
     kept = set()
-    if kept_branch and branch.startswith('refs/heads/'):
+    if branch.startswith('refs/heads/'):
         common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
         kept = reflog_tips(common / 'logs' / branch)
     extra = git(path, 'rev-list', '--children', *sorted(tips), '--not', '--all', 'HEAD', *sorted(kept))
@@ -131,43 +138,18 @@ def nested_repository_hold(path, approved):
     return None
 
 
-def submodule_hold(path, checked=None, approved=None):
-    top = checked is None
-    checked = set() if checked is None else checked
-    approved = {Path(path).resolve()} if approved is None else approved
-    links = git(path, 'ls-files', '--stage', '-z').stdout.split('\0')
-    for link in links:
-        if not link.startswith('160000 '):
-            continue
-        name = link.split('\t', 1)[1]
-        child = Path(path) / name
-        if not (child / '.git').exists():
-            if child.exists() and any(child.iterdir()):
-                return hold('submodule_recovery_required', 'preserve files in the uninitialized submodule')
-            continue
-        try:
-            approved.add(child.resolve())
-            checked.add(Path(git(child, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve())
-            if content_hold(child) or git(child, 'rev-parse', '--verify', 'refs/stash', check=False).returncode == 0:
-                raise SyncwheelError('submodule has local state')
-            refs = git(child, 'for-each-ref', '--format=%(refname)', 'refs/').stdout.splitlines()
-            local = [ref for ref in refs if not ref.startswith('refs/remotes/')]
-            remote = [ref for ref in refs if ref.startswith('refs/remotes/')]
-            for ref in ['HEAD', *local]:
-                if not remote or git(child, 'rev-list', '--objects', ref, '--not', *remote).stdout.strip():
-                    raise SyncwheelError('submodule has unpublished refs')
-            if submodule_hold(child, checked, approved):
-                raise SyncwheelError('nested submodule has local state')
-        except (SyncwheelError, OSError, subprocess.SubprocessError):
-            return hold('submodule_recovery_required', 'publish or preserve all submodule refs, stashes and local state first')
+def submodule_hold(path):
     admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
     modules = admin / 'modules'
-    repositories = {marker.parent.resolve() for marker in modules.rglob('objects')
-                    if marker.is_dir() and (marker.parent / 'config').is_file()}
-    repositories.update(marker.parent.resolve() for marker in modules.rglob('commondir') if marker.is_file())
-    if repositories - checked:
-        return hold('submodule_recovery_required', 'preserve unproven submodule Git data without a checkout')
-    return nested_repository_hold(path, approved) if top else None
+    if modules.exists() and any(modules.iterdir()):
+        return hold('submodule_recovery_required', 'preserve submodule administration, including every ref and reflog, outside this worktree before retirement')
+    for link in git(path, 'ls-files', '--stage', '-z').stdout.split('\0'):
+        if not link.startswith('160000 '):
+            continue
+        child = Path(path) / link.split('\t', 1)[1]
+        if (child / '.git').exists() or (child.exists() and any(child.iterdir())):
+            return hold('submodule_recovery_required', 'preserve and deinitialize every initialized submodule and its administration before retirement')
+    return nested_repository_hold(path, {Path(path).resolve()})
 
 
 def owner_hold(lane, actor):
@@ -256,6 +238,8 @@ class DeliveredWorktrees:
         self.legacy_pending = set()
         self.planning_processes = None
         self.defer_process_proof = False
+        self.scan_seconds = 0.0
+        self.moved_scan_seconds = 0.0
 
     def records(self):
         try:
@@ -285,11 +269,13 @@ class DeliveredWorktrees:
     def process_proof(self, path, *, fresh=False):
         if self.defer_process_proof and not fresh:
             return None
+        started = time.monotonic()
         try:
             result = (require_no_visible_lane_users(path) if fresh or self.planning_processes is None
                       else self.planning_processes[os.path.realpath(os.fspath(path))])
         except SyncwheelError as exc:
             return hold('visible_process', str(exc))
+        self.scan_seconds += time.monotonic() - started
         self.unreadable_others.update(result.get('unreadable_others', set()))
         self.unreadable_processes.update(result.get('unreadable', result.get('unreadable_others', set())))
         return hold(result['code'], result['remedy']) if result.get('code') else None
@@ -370,10 +356,13 @@ class DeliveredWorktrees:
         if usage:
             return usage
         try:
+            pointer = (path / '.git').lstat()
+            if not stat.S_ISREG(pointer.st_mode) or pointer.st_nlink != 1:
+                return hold('git_pointer_unknown', 'preserve the non-regular or hardlinked .git pointer before retirement')
             failure = submodule_hold(path)
             if failure:
                 return failure
-            return content_hold(path, allow_reflog_recovery=True)
+            return content_hold(path)
         except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
             return hold('unavailable', f'restore readable Git and worktree state before retirement: {exc}')
 
@@ -485,6 +474,11 @@ class DeliveredWorktrees:
             return failure
         if item.get('recovery_ref') and not os.path.lexists(item['path']):
             self.service.verify_governed_worktree_recovery_ref(item['recovery_ref'], item['head'])
+        if not failure and not item['folder_absent'] and os.path.lexists(item['path']):
+            from syncwheel_delivered_inventory import ignored_inventory
+            item['ignored_inventory'], failure = ignored_inventory(item['path'], git)
+            if failure:
+                return failure
         if item.get('branch') and git(self.root, 'rev-parse', '--verify', 'refs/heads/' + item['branch'],
                                      check=False).stdout.strip() != item['head']:
             return hold('branch_changed', 'preserve the moved branch and preview again')
@@ -509,15 +503,23 @@ class DeliveredWorktrees:
         lane_branches = {l['branch']: l for l in registry['lanes']}
         desk_branches = {d['branch']: d for d in registry.get('desks', [])}
         pending = self.pending(events)
+        moved_pending = [intent for intent in pending.values() if intent.get('destination')
+                         and os.path.lexists(intent['destination'])]
+        moved_paths = {i[key] for i in moved_pending for key in ('path', 'destination')}
         completed = self.completed_records(events, registry)
         completed_paths = {i['path'] for i in completed}
         selected = [r for r in self.subject_records(registry, records, pending)
-                    if r['path'] not in completed_paths and (paths is None or r['path'] in paths)]
+                    if r['path'] not in completed_paths | moved_paths and (paths is None or r['path'] in paths)]
         targets = {self.target(lanes.get(r['path']) or lane_branches.get(r.get('branch')), r.get('branch')) for r in selected}
         repositories = {target: self.repository_for_remote(target[0], repository) for target in targets}
         section = {'candidates': [], 'held': [], 'unknown': [], 'protected_branches': [], 'protected_lanes': [],
                    'forge_evidence': ('read' if any(repositories.values()) else 'not read (repository identity unavailable)')
                    if fetch else 'not read (--no-fetch; local receipts and refs only)'}
+        section['moved_pending'] = moved_pending
+        for intent in moved_pending:
+            section['held'].append({**intent, **self.moved_remedy(intent, 'retirement was interrupted while moved')})
+            section['protected_branches'].append(intent.get('branch'))
+            section['protected_lanes'].append(intent.get('lane'))
         if fetch:
             grouped = {}
             primary = str(Path(records[0]['path']).resolve())
@@ -621,7 +623,7 @@ class DeliveredWorktrees:
                                    if any(item['path'] == path and item.get('same_operation')
                                           for item in section['held'] + section['unknown'])]
         section['process_visibility'] = {'unreadable_other_users': len(self.unreadable_others),
-                                                   'unreadable_processes': len(self.unreadable_processes)}
+                                                   'unreadable_processes': len(self.unreadable_processes), 'scan_seconds': self.scan_seconds, 'moved_scan_seconds': self.moved_scan_seconds}
         section['completed'] = completed
         section['pending'] = [intent for path, intent in pending.items()
                               if any(i['path'] == path and i.get('same_operation') for i in section['candidates'])]
@@ -640,6 +642,12 @@ class DeliveredWorktrees:
                     refs = dict(pending[path].get('reflog_recovery_refs') or {})
                     refs[payload['head']] = payload['ref']
                     pending[path] = {**pending[path], 'reflog_recovery_refs': refs}
+            elif event.get('type') == MOVE_PREPARED and path in pending:
+                if pending[path].get('operation') == payload.get('operation'):
+                    pending[path] = {**pending[path], **payload['move']}
+            elif event.get('type') == MOVE_RETURNED and path in pending:
+                if pending[path].get('operation') == payload.get('operation'):
+                    pending[path] = {**pending[path], 'move_returned': True}
             elif event.get('type') == REMOVAL_PREPARED and path in pending:
                 if pending[path].get('operation') == payload.get('operation'):
                     pending[path] = {**pending[path], 'removal': payload['removal']}
@@ -649,6 +657,10 @@ class DeliveredWorktrees:
         return pending
 
     def matches_intent(self, item, intent):
+        if intent and os.path.lexists(item['path']) and 'admin_identity' not in intent:
+            return False
+        if intent and (intent.get('move_returned') or ('ignored_inventory' in item and item['ignored_inventory'] != intent.get('ignored_inventory', []))):
+            return False
         if not intent or any(item.get(k) != intent.get(k) for k in
                              ('head', 'branch', 'generation', 'desk_generation')):
             return False
@@ -688,18 +700,18 @@ class DeliveredWorktrees:
     def append_retirement_event(self, kind, payload, key):
         return self.api.append_ledger_event(self.root, kind, payload, self.manifest_path, idempotency_key=key)
 
-    def cheap_final_probe(self, item, lane, desk, registry):
+    def cheap_final_probe(self, item, lane, desk, registry, token=None):
         records = self.records()
         current = next((r for r in records if str(Path(r['path']).resolve()) == item['path']), None)
         if (not current or current.get('HEAD') != item['head']
-                or current.get('branch') != item.get('branch') or current.get('locked')):
-            return hold('registration_mismatch', 'restore the unchanged, unlocked worktree registration and preview again')
+                or current.get('branch') != item.get('branch') or current.get('locked') != token):
+            return hold('registration_mismatch', 'restore the unchanged worktree registration and operation lock and preview again')
         usage = self.process_proof(item['path'], fresh=True)
         if usage:
             return usage
         # Every mutable local proof follows the slow scan. Process checks are
         # already deferred here; the last ignored/status calls stay next to remove.
-        failure = self.prove_local(item, lane, desk, registry)
+        failure = self.prove_local(item, lane, desk, registry, token)
         if failure:
             return failure
         if item.get('reflog_commits'):
@@ -746,46 +758,187 @@ class DeliveredWorktrees:
             return hold('head_reflog_recovery_required', f'preserve reflog-only commits before retirement: {exc}')
         return None
 
+    def remove_empty_retirement_container(self, intent):
+        if intent.get('destination'):
+            try:
+                Path(intent['destination']).parent.rmdir()
+            except OSError:
+                pass
+
+    def retirement_lock_proof(self, intent):
+        admin = Path(intent['admin'])
+        try:
+            info = admin.lstat()
+            if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != intent['admin_identity']:
+                return self.moved_remedy(intent, 'the administration identity changed; inspect it before recovery')
+            if (admin / 'locked').read_text().strip() != intent['lock']:
+                return self.moved_remedy(intent, 'the exact operation lock is absent or foreign; inspect its owner before recovery')
+        except OSError:
+            return self.moved_remedy(intent, 'Git administration or its lock is missing; preserve the folder and recover its original administration explicitly')
+        return None
+
+    def rename_retirement_folder(self, source, destination):
+        if os.path.lexists(destination):
+            raise SyncwheelError('retirement destination exists; neither folder was touched')
+        os.rename(source, destination)
+        for parent in {Path(source).parent, Path(destination).parent}:
+            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+    def moved_remedy(self, intent, detail):
+        return hold('retirement_moved', f"{detail}; original: {intent['path']}; moved: {intent['destination']}; preserve both locations and resume with gc --apply --delivered")
+
+    def restore_moved_retirement(self, intent):
+        original, destination = Path(intent['path']), Path(intent['destination'])
+        if os.path.lexists(original):
+            return self.moved_remedy(intent, 'the original path exists again; neither folder was touched')
+        if not os.path.lexists(destination):
+            return self.moved_remedy(intent, 'the moved folder is unavailable; inspect the retained administration')
+        observed = destination.lstat()
+        if [observed.st_dev, observed.st_ino] != intent['checkout_identity']:
+            return self.moved_remedy(intent, 'the moved folder identity changed; neither folder was touched')
+        admin = Path(intent['admin'])
+        if (intent.get('removal', {}).get('owned_lock_released') and admin.is_dir()
+                and not (admin / 'locked').exists()):
+            info = admin.lstat()
+            if [info.st_dev, info.st_ino] != intent['admin_identity']:
+                return self.moved_remedy(intent, 'the administration identity changed')
+            locked = git(self.root, 'worktree', 'lock', '--reason', intent['lock'], str(destination), check=False)
+            if locked.returncode:
+                return self.moved_remedy(intent, 'could not reacquire the released operation lock: ' + locked.stderr.strip())
+        failure = self.retirement_lock_proof(intent)
+        if failure:
+            return failure
+        # Rename back before repair: a relative .git pointer might be unreadable
+        # at the temporary depth. The native lock protects the administration.
+        try:
+            self.rename_retirement_folder(destination, original)
+            git(self.root, 'worktree', 'repair', str(original))
+        except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+            return self.moved_remedy(intent, 'restoration could not be confirmed: ' + str(exc))
+        failure = self.retirement_lock_proof(intent)
+        if failure:
+            return failure
+        self.append_retirement_event(MOVE_RETURNED, {'path': intent['path'], 'operation': intent['operation']}, intent['operation'] + ':returned')
+        intent['move_returned'] = True
+        self.release_owned_retirement_lock(intent, intent)
+        self.remove_empty_retirement_container(intent)
+        return None
+
+    def moved_local_probe(self, item, intent, lane, desk, registry):
+        destination = intent['destination']
+        if os.path.lexists(item['path']):
+            return self.moved_remedy(intent, 'the original path reappeared')
+        observed = Path(destination).lstat()
+        if [observed.st_dev, observed.st_ino] != intent['checkout_identity']:
+            return self.moved_remedy(intent, 'the moved folder identity changed')
+        moved_lane = {**lane, 'path': destination} if lane else None
+        moved_desk = {**desk, 'path': destination} if desk else None
+        moved = {**item, 'path': destination, 'generation': identity(moved_lane),
+                 'desk_generation': identity(moved_desk)}
+        failure = self.prove_local(moved, moved_lane, moved_desk, registry, intent['lock'])
+        if failure:
+            return failure
+        if moved.get('ignored_inventory') != intent['ignored_inventory']:
+            return hold('ignored_inventory_changed', 'preserve changed generated files before retrying')
+        admin = Path(intent['admin'])
+        if hashlib.sha256((admin / 'logs/HEAD').read_bytes()).hexdigest() != intent['head_reflog_digest']:
+            return hold('head_reflog_changed', 'preserve the changed HEAD reflog before retrying')
+        if git(self.root, 'rev-parse', '--verify', 'refs/stash', check=False).stdout != intent['stash_tip']:
+            return hold('stash_changed', 'preserve the changed stash before retrying')
+        return None
+
     def remove_folder(self, item, intent, lane, desk, registry):
         failure = self.anchor_retirement_reflog(item, intent)
         if failure:
             return failure
-        for force in (False, True):
-            record = next((r for r in self.records() if str(Path(r['path']).resolve()) == item['path']), None)
-            if record and record.get('locked'):
-                if record['locked'] != intent['lock']:
-                    return hold('worktree_locked', 'wait for the foreign worktree lock to be released')
-                git(self.root, 'worktree', 'unlock', item['path'])
-            if force:
-                git(self.root, 'worktree', 'lock', '--reason', intent['lock'], item['path'])
-                failure = self.prove_local(item, lane, desk, registry, intent['lock'])
-                if not failure:
-                    failure = self.anchor_retirement_reflog(item, intent)
-                if failure:
-                    return failure
-                self.release_owned_retirement_lock(item, intent)
-            removal = {'force': force, 'reasons': ['submodules'] if force else [], 'owned_lock_released': True}
+        self.checkpoint('before_final_probe')
+        failure = self.cheap_final_probe(item, lane, desk, registry, intent['lock'])
+        if failure:
+            return failure
+        if item['ignored_inventory'] != intent.get('ignored_inventory', []):
+            return hold('ignored_inventory_changed', 'preserve changed generated files at ' + item['path'])
+        original = Path(item['path'])
+        admin = Path(intent['admin'])
+        if not intent.get('destination') or intent.get('move_returned'):
+            container = original.parent / ('.syncwheel-retirement-' + uuid.uuid4().hex)
+            observed = original.lstat()
+            move = {'destination': str(container / uuid.uuid4().hex),
+                    'checkout_identity': [observed.st_dev, observed.st_ino],
+                    'head_reflog_digest': intent.get('head_reflog_digest', hashlib.sha256((admin / 'logs/HEAD').read_bytes()).hexdigest()),
+                    'ignored_inventory': item['ignored_inventory'],
+                    'stash_tip': intent.get('stash_tip', git(self.root, 'rev-parse', '--verify', 'refs/stash', check=False).stdout),
+                    'move_returned': False}
+            self.append_retirement_event(MOVE_PREPARED, {'path': item['path'], 'operation': intent['operation'], 'move': move}, intent['operation'] + ':move:' + container.name)
+            intent.update(move)
+        destination = Path(intent['destination'])
+        container = destination.parent
+        container.mkdir(mode=0o700, exist_ok=True)
+        permissions = container.lstat()
+        if (not stat.S_ISDIR(permissions.st_mode) or permissions.st_mode & 0o077
+                or permissions.st_uid != os.geteuid() or permissions.st_dev != original.lstat().st_dev):
+            return hold('retirement_move_unavailable', 'use a private directory on the original filesystem; the worktree was retained')
+        failure = self.retirement_lock_proof(intent)
+        if failure:
+            return failure
+        self.checkpoint('before_move')
+        # Recheck after the fault-injection/concurrency boundary as well.
+        failure = self.retirement_lock_proof(intent)
+        if failure:
+            return failure
+        try:
+            self.rename_retirement_folder(original, destination)
+        except (SyncwheelError, OSError) as exc:
+            return hold('retirement_move_unavailable', 'atomic rename refused; retain the worktree at ' + str(original) + ': ' + str(exc))
+        self.checkpoint('after_rename')
+        try:
+            git(self.root, 'worktree', 'repair', str(destination))
+            failure = self.retirement_lock_proof(intent)
+            current = next((r for r in self.records() if Path(r['path']).resolve() == destination.resolve()), {})
+            if not failure and (current.get('HEAD') != item['head'] or current.get('branch') != item.get('branch')
+                                or current.get('locked') != intent['lock']
+                                or str(self.service.governed_worktree_admin_dir_for_path(destination)) != intent['admin']):
+                failure = hold('registration_mismatch', 'the moved HEAD, branch, registration or administration changed')
+            if failure:
+                restored = self.restore_moved_retirement(intent)
+                return restored or {**failure, 'remedy': failure['remedy'] + '; retained at ' + str(original)}
+        except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+            restored = self.restore_moved_retirement(intent)
+            return restored or hold('retirement_move_unavailable', str(exc) + '; retained at ' + str(original))
+        self.checkpoint('after_move')
+        try:
+            scan_before = self.scan_seconds
+            failure = self.process_proof(destination, fresh=True)
+            self.moved_scan_seconds += self.scan_seconds - scan_before
+            self.checkpoint('during_moved_checks')
+            if not failure:
+                failure = self.moved_local_probe(item, intent, lane, desk, registry)
+            if failure:
+                restored = self.restore_moved_retirement(intent)
+                return restored or {**failure, 'remedy': failure['remedy'] + '; retained at ' + str(original)}
+            removal = {'force': False, 'owned_lock_released': True, 'destination': str(destination)}
             intent['removal'] = removal
-            self.append_retirement_event(REMOVAL_PREPARED, {
-                'path': item['path'], 'operation': intent['operation'], 'removal': removal,
-            }, intent['operation'] + (':force-removal' if force else ':plain-removal'))
-            self.checkpoint('before_final_probe')
-            failure = self.cheap_final_probe(item, lane, desk, registry)
+            self.append_retirement_event(REMOVAL_PREPARED, {'path': item['path'], 'operation': intent['operation'], 'removal': removal}, intent['operation'] + ':plain-removal:' + destination.name)
+            self.checkpoint('before_moved_remove')
+            if os.path.lexists(original):
+                return self.moved_remedy(intent, 'the original path reappeared; neither folder was touched')
+            failure = self.retirement_lock_proof(intent)
             if failure:
                 return failure
-            # The normal path keeps Git's own dirt/lock checks. A single force
-            # is used only after Git specifically refuses submodule removal;
-            # it still cannot override a newly acquired foreign worktree lock.
-            args = ['worktree', 'remove', *(['--force'] if force else []), '--', item['path']]
-            result = git(self.root, *args, check=False)
-            if result.returncode == 0:
-                return None
-            if not force and any(message in result.stderr.lower() for message in ('containing submodules', 'contains submodules')):
-                continue
-            raise SyncwheelError(result.stderr.strip() or 'Git worktree removal failed')
-        return hold('retirement_failed', 'inspect the retained worktree before retrying')
+            git(self.root, 'worktree', 'unlock', str(destination))
+            self.checkpoint('after_moved_unlock')
+            result = git(self.root, 'worktree', 'remove', '--', str(destination), check=False)
+            if result.returncode or os.path.lexists(destination):
+                return self.moved_remedy(intent, 'Git refused removal; preserve the folder and inspect the lock/registration before recovery: ' + result.stderr.strip())
+            return None
+        except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+            restored = self.restore_moved_retirement(intent)
+            return restored or hold('retirement_failed', str(exc) + '; retained at ' + str(original))
 
-    def retire_delivered_worktrees(self, section, lanes=None, fetch=True):
+    def retire_delivered_worktrees(self, section, lanes=None, fetch=True, *, recover_moved=True):
         results, failures, unlocked = [], [], []
         held_pending = [i for i in section.get('held_pending', []) if not lanes or i.get('lane') in lanes]
         candidates = {c['path']: c for c in section['candidates'] if not lanes or c['lane'] in lanes}
@@ -796,12 +949,20 @@ class DeliveredWorktrees:
         for item in candidates.values():
             if item['folder_absent'] and os.path.lexists(item['path']):
                 return {'retired': [], 'failures': [{'path': item['path'], **hold('folder_reappeared', 'preview the reappeared folder before any write')}]}
+        moved_pending = [i for i in section.get('moved_pending', []) if not lanes or i.get('lane') in lanes]
         completed = [i for i in section.get('completed', []) if not lanes or i.get('lane') in lanes]
-        if not candidates and not completed and not held_pending:
+        if not candidates and not completed and not held_pending and not moved_pending:
             return {'retired': [], 'failures': []}
         with self.deferred_process_checks(), self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             persist = self.service.governed_worktree_registry_cas_persister(registry)
+            for intent in moved_pending:
+                if recover_moved:
+                    try:
+                        failure = self.restore_moved_retirement(intent)
+                        failures.append({'path': intent['path'], **(failure or hold('retirement_restored', 'retained at ' + intent['path'] + '; preview again before retirement'))})
+                    except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+                        failures.append({'path': intent['path'], **self.moved_remedy(intent, str(exc))})
             for intent in held_pending:
                 try:
                     if self.release_owned_retirement_lock(intent, intent):
@@ -851,6 +1012,15 @@ class DeliveredWorktrees:
                                   'admin': str(admin) if admin else desk['admin'] if desk else None,
                                   'previous_lock': self.owned_lock(previous, path),
                                   'supersedes': previous.get('operation') if previous else None}
+                        if not absent:
+                            admin_info = Path(admin).lstat()
+                            intent['admin_identity'] = [admin_info.st_dev, admin_info.st_ino]
+                            intent['head_reflog_digest'] = hashlib.sha256((Path(admin) / 'logs/HEAD').read_bytes()).hexdigest()
+                            intent['stash_tip'] = git(self.root, 'rev-parse', '--verify', 'refs/stash', check=False).stdout
+                            checkout = Path(path).lstat()
+                            container = Path(path).parent / ('.syncwheel-retirement-' + uuid.uuid4().hex)
+                            intent.update(destination=str(container / uuid.uuid4().hex),
+                                          checkout_identity=[checkout.st_dev, checkout.st_ino], move_returned=False)
                         if not item['branch']:
                             intent['recovery_ref'] = 'refs/syncwheel/recovery/delivered/' + key
                         self.append_retirement_event(INTENT, intent, key + ':intent')
@@ -896,6 +1066,7 @@ class DeliveredWorktrees:
                         self.append_retirement_event('governed_worktree_reaped', terminal, intent['operation'] + ':lane-terminal')
                         self.checkpoint('after_lane_terminal')
                     self.append_retirement_event(TERMINAL, terminal, intent['operation'] + ':terminal')
+                    self.remove_empty_retirement_container(intent)
                     self.checkpoint('after_terminal')
                     if lane:
                         registry['lanes'].remove(lane)
@@ -925,8 +1096,10 @@ class DeliveredWorktrees:
                     if cleanup:
                         try:
                             self.release_owned_retirement_lock(item, cleanup)
+                            if os.path.lexists(path):
+                                self.remove_empty_retirement_container(cleanup)
                         except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
                             failures.append({'path': path, **hold('lock_release_failed', str(exc))})
         return {'retired': results, 'failures': failures, 'unlocked_pending': unlocked,
                 'process_visibility': {'unreadable_other_users': len(self.unreadable_others),
-                                                   'unreadable_processes': len(self.unreadable_processes)}}
+                                                   'unreadable_processes': len(self.unreadable_processes), 'scan_seconds': self.scan_seconds, 'moved_scan_seconds': self.moved_scan_seconds}}

@@ -524,7 +524,14 @@ class GovernedWorktrees:
         primary = Path(worktrees[0]['path']).resolve() if worktrees else Path(repo_root).resolve()
         return resolve_worktree_root_path(primary, effective_worktree_root(manifest)).resolve()
 
-    def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None):
+    def delivered_retirement_for_lane(self, lane, manifest_path=None, *, retirement_intents=None):
+        from syncwheel_delivered import DeliveredWorktrees
+        pending = retirement_intents if retirement_intents is not None else DeliveredWorktrees.pending(
+            self.ledger.load_ledger_events(self.repository.root, manifest_path))
+        intent = pending.get(str(Path(lane['path']).resolve(strict=False)))
+        return intent if intent and intent.get('destination') and os.path.lexists(intent['destination']) else None
+
+    def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None, retirement_intents=None):
         repo_root = self.repository.root
         now = now or datetime.datetime.now(datetime.timezone.utc)
         # Only diagnostics supplies a snapshot; mutation callers retain live reads.
@@ -549,6 +556,11 @@ class GovernedWorktrees:
             'target': lane.get('target'), 'lease_expires_at': lane['lease_expires_at'],
             'code': None, 'remedy': None,
         }
+        retirement = self.delivered_retirement_for_lane(lane, manifest_path, retirement_intents=retirement_intents)
+        if retirement:
+            status.update(path=str(registered_path), moved_path=retirement['destination'], code='retirement_moved',
+                          remedy=f"original: {registered_path}; moved: {retirement['destination']}; preserve both locations and resume with gc --apply --delivered")
+            return status
         if path_moved:
             status['registered_path'] = str(registered_path)
             status['path_moved'] = True
@@ -623,10 +635,13 @@ class GovernedWorktrees:
         registry, path = self.load_governed_worktree_registry()
         worktrees = self.repository.get_worktrees(repo_root)
         root = self.governed_worktree_root(manifest, worktrees=worktrees)
+        from syncwheel_delivered import DeliveredWorktrees
+        retirement_intents = DeliveredWorktrees.pending(self.ledger.load_ledger_events(repo_root, manifest_path))
         diagnostics = [self.governed_worktree_lane_status(
-            manifest, lane, manifest_path=manifest_path, worktrees=worktrees)
+            manifest, lane, manifest_path=manifest_path, worktrees=worktrees, retirement_intents=retirement_intents)
                        for lane in registry['lanes']]
         known_paths = {item['path'] for item in diagnostics if item.get('id')}
+        known_paths.update(item['moved_path'] for item in diagnostics if item.get('moved_path'))
         for worktree in worktrees:
             worktree_path = Path(worktree['path']).resolve(strict=False)
             if worktree_path == Path(repo_root).resolve(strict=False) or not path_is_relative_to(worktree_path, root):
@@ -1218,6 +1233,8 @@ class GovernedWorktrees:
             return True, self.governed_worktree_lane_status(manifest, lane)
 
         status = self.governed_worktree_lane_status(manifest, lane)
+        if status.get('code') == 'retirement_moved':
+            return False, status
         lock, lock_failure = self.lock_governed_worktree_for_cleanup(lane)
         if lock_failure:
             return False, {**status, **lock_failure}

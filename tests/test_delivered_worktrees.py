@@ -208,7 +208,8 @@ class DeliveredTest(unittest.TestCase):
             self.assert_hold(path, code)
             target.unlink()
         (path / 'node_modules').mkdir()
-        (path / 'node_modules/cache').write_text('regenerable')
+        (path / 'node_modules/.cache').mkdir()
+        (path / 'node_modules/.cache/generated').write_text('regenerable')
         self.candidate(path)
 
     def test_assume_unchanged_cannot_hide_working_bytes(self):
@@ -554,16 +555,14 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         self.g(path, 'commit', '-qam', 'submodule', env={'GIT_COMMITTER_DATE': '2020-01-01T00:00:00Z'})
         return path / 'module'
 
-    def test_submodule_clean_published_can_retire(self):
+    def test_initialized_submodule_is_always_held(self):
         path = self.worktree()
         self.submodule(path)
         self.merge(path)
-        self.candidate(path)
+        self.assert_hold(path, 'submodule_recovery_required')
         outcome = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
-        self.assertEqual(outcome['failures'], [])
-        self.assertFalse(path.exists())
-        self.assertTrue(outcome['retired'][0]['removal']['force'])
-        self.assertEqual(outcome['retired'][0]['removal']['reasons'], ['submodules'])
+        self.assertEqual(outcome['retired'], [])
+        self.assertTrue(path.exists())
 
     def test_submodule_unpublished_commit_stash_and_ignored_hold(self):
         path = self.worktree()

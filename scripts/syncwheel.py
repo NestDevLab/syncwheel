@@ -7332,9 +7332,20 @@ def _delivered_worktrees(repo_root, manifest, manifest_path):
 
 
 def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, worktrees, registry):
-    from syncwheel_delivered import receipt_evidence
+    from syncwheel_delivered import receipt_evidence, DeliveredWorktrees
     try:
-        evidence = receipt_evidence(load_ledger_events(repo_root, manifest_path))
+        events = load_ledger_events(repo_root, manifest_path)
+        evidence = receipt_evidence(events)
+        for intent in DeliveredWorktrees.pending(events).values():
+            destination = intent.get('destination')
+            if not destination or not os.path.lexists(destination):
+                continue
+            diagnostics[:] = [d for d in diagnostics if d['path'] != destination]
+            entry = next((d for d in diagnostics if d['path'] == intent['path']), None)
+            if entry is None:
+                entry = {'id': intent.get('lane'), 'path': intent['path'], 'branch': intent.get('branch'), 'state': 'pending'}
+                diagnostics.append(entry)
+            entry.update(code='retirement_moved', remedy=f"original: {intent['path']}; moved: {destination}; preserve both locations and resume with gc --apply --delivered")
     except SyncwheelError:
         return
     if not evidence:
@@ -10490,7 +10501,10 @@ def run_coordination_gc(
         removed_worktrees.add(candidate['branch'])
         applied_candidates.append(candidate)
     if removed_worktrees:
-        git(repo_root, 'worktree', 'prune')
+        from syncwheel_delivered import DeliveredWorktrees
+        events = load_ledger_events(repo_root)
+        if not any(i.get('destination') for i in DeliveredWorktrees.pending(events).values()):
+            git(repo_root, 'worktree', 'prune')
     for candidate in plan['candidates']:
         if candidate['type'] not in {'delete_branch', 'delete_backup'}:
             continue
@@ -10522,7 +10536,7 @@ def run_coordination_gc(
 
 
 def delivered_branch_exclusions(repo_root, manifest, manifest_path):
-    from syncwheel_delivered import TERMINAL, receipt_evidence
+    from syncwheel_delivered import TERMINAL, receipt_evidence, DeliveredWorktrees
     events = load_ledger_events(repo_root, manifest_path)
     evidence = receipt_evidence(events)
     kept = {e['payload']['branch'] for e in events if e.get('type') == TERMINAL
@@ -10530,6 +10544,7 @@ def delivered_branch_exclusions(repo_root, manifest, manifest_path):
     tips = git(repo_root, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads/').stdout
     stacks = {s['branch']: s for s in manifest.get('stacks', [])}
     base = manifest.get('defaults', {}).get('base_branch')
+    kept.update(i['branch'] for i in DeliveredWorktrees.pending(events).values() if i.get('branch'))
     return kept | {branch for line in tips.splitlines() for branch, tip in [line.split(' ', 1)]
             if any(e.get('head') == tip and e.get('base') == (stacks.get(branch, {}).get('target_branch') or base)
                    for e in evidence)}
@@ -10594,11 +10609,11 @@ def command_gc(args):
     only_delivered = journal or getattr(args, 'delivered', False)
     governed_candidates = [] if only_delivered else governed_worktree_cleanup_candidates(repo_root, manifest)
     delivered_ids = set(delivered['protected_lanes'])
-    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []))
+    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []) + delivered.get('moved_pending', []))
     governed_candidates = [c for c in governed_candidates if c['id'] not in delivered_ids]
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     if named_lanes:
-        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', [])}
+        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []) + delivered.get('moved_pending', [])}
         refused = set(named_lanes) - eligible
         if refused:
             diagnostics = {lane['id']: lane for lane in governed_worktree_diagnostics(
@@ -10611,7 +10626,7 @@ def command_gc(args):
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
         for category in ('candidates', 'held', 'unknown', 'pending', 'completed', 'held_pending'):
             delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
-    delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
+    delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch, recover_moved=bool(getattr(args, 'delivered', False))) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
         reconcile_governed_worktrees(repo_root, manifest, manifest_path,
                                     candidate_ids={c['id'] for c in governed_candidates} if named_lanes else None,
@@ -10642,6 +10657,8 @@ def command_gc(args):
     else:
         print_path_safe('gc: delivered_worktrees (' + delivered['forge_evidence'] + ')')
         visibility = plan['delivered_worktrees'].get('process_visibility', {})
+        if visibility.get('moved_scan_seconds'):
+            print_path_safe(f"gc: moved process scan time: {visibility['moved_scan_seconds']:.6f}s")
         if visibility.get('unreadable_processes'):
             print_path_safe(f"gc: visibility limited: {visibility['unreadable_processes']} process(es) could not be inspected")
         for category in ('candidates', 'held', 'unknown'):
@@ -10649,6 +10666,8 @@ def command_gc(args):
             for item in delivered[category]:
                 print_path_safe(f"    {item['path']}: {item.get('code', 'delivered')}; "
                       + item.get('remedy', 'gc --apply --delivered retains the branch'))
+                for cache in item.get('ignored_inventory', []):
+                    print_path_safe(f"      cache {cache['path']}: {cache['files']} files, {cache['bytes']} bytes")
         for lane in governed_candidates:
             print_path_safe(f"gc: governed lane {lane['id']} [{lane['code']}] ({lane['path']})")
         for candidate in plan['candidates']:
@@ -10661,6 +10680,8 @@ def command_gc(args):
                 refs.add(item['recovery_ref'])
             for ref in sorted(refs):
                 print_path_safe(f'  recovery ref: {ref}')
+        for failure in delivered_result.get('failures', []):
+            print_path_safe(f"gc: {failure['path']}: {failure['code']}; {failure['remedy']}")
         for item in delivered_result.get('unlocked_pending', []):
             print_path_safe(f"gc: released own pending lock: {item['path']}")
         if not args.apply:
