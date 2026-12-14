@@ -67,7 +67,8 @@ Without `--delivered`, explicit `gc --apply` also processes the existing expired
 tombstone and backup categories. `--lane <id>` selects exactly the named governed
 lanes; it never cleans other lanes or artifacts. JSON and text always expose
 `delivered_worktrees.candidates`, `held`, and `unknown`. A preview writes no
-repository state. Coordination cleanup previews use local coordination state;
+repository state. Coordination cleanup previews fetch state into a disposable repository, or use
+local state refs with `--no-fetch`;
 delivery ancestry is checked against a freshly fetched target in a disposable
 Git repository, without updating the source clone's refs or objects.
 

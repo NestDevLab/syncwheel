@@ -10183,6 +10183,7 @@ def backup_branch_records(repo_root):
 
 def coordination_gc_plan(
     repo_root, manifest, fetch=True, state_info=None, implicit=False, stack_scope=None, exclude_branches=None,
+    observed_remote_tips=None,
 ):
     config = coordination_config(manifest)
     if not config or config.get('mode') != 'active-active':
@@ -10214,7 +10215,8 @@ def coordination_gc_plan(
         ref for item in tombstones
         if (ref := coordination_tombstone_ref(item)) and ref not in active_refs
     ]
-    remote_tips = remote_ref_tips(repo_root, config['remote'], tombstoned_refs)
+    remote_tips = (remote_ref_tips(repo_root, config['remote'], tombstoned_refs)
+                   if observed_remote_tips is None else observed_remote_tips)
     candidates = []
     skipped = []
     for tombstone in tombstones:
@@ -10394,6 +10396,48 @@ def run_coordination_gc(
     return plan
 
 
+def coordination_gc_preview(repo_root, manifest, fetch):
+    from syncwheel_delivered import git as observe_git
+    config = coordination_config(manifest)
+    if not config or config.get('mode') != 'active-active':
+        return coordination_gc_plan(repo_root, manifest, fetch=False)
+    state_ref = coordination_state_ref(config)
+    remote = config['remote']
+    state_info = {'tip': None, 'state': None}
+    if fetch:
+        url = observe_git(repo_root, 'remote', 'get-url', remote).stdout.strip()
+        if not Path(url).is_absolute() and not re.match(r'\w+://|[^/]+:', url):
+            url = str((Path(repo_root) / url).resolve())
+        refs = observe_git(repo_root, 'ls-remote', '--heads', '--', url).stdout.splitlines()
+        tips = {line.split()[1]: line.split()[0] for line in refs}
+        tip = tips.get(state_ref)
+        if tip:
+            with tempfile.TemporaryDirectory(prefix='syncwheel-gc-state-') as directory:
+                observe_git(directory, 'init', '--bare', '--quiet')
+                observe_git(directory, 'fetch', '--no-tags', '--no-write-fetch-head', '--', url,
+                            f'{state_ref}:refs/heads/observed')
+                observed = observe_git(directory, 'rev-parse', 'refs/heads/observed').stdout.strip()
+                if observed != tip:
+                    raise SyncwheelError('coordination state changed during gc preview; retry the preview')
+                state_info = {'tip': tip, 'state': coordination_state_from_commit(
+                    Path(directory), tip, config['id'], config.get('claims', 'advisory'))}
+    else:
+        prefix = f'refs/remotes/{remote}/'
+        refs = observe_git(repo_root, 'for-each-ref', '--format=%(refname) %(objectname)', prefix).stdout.splitlines()
+        tips = {'refs/heads/' + line.split()[0][len(prefix):]: line.split()[1] for line in refs}
+        tip = tips.get(state_ref) or ref_tip(repo_root, state_ref)
+        if tip:
+            state_info = {'tip': tip, 'state': coordination_state_from_commit(
+                repo_root, tip, config['id'], config.get('claims', 'advisory'))}
+    if state_info['state']:
+        version = state_info['state']['manifest'].get('version')
+        compatible = manifest['version'] == MANIFEST_VERSION_CHANNELS and version == MANIFEST_VERSION_COORDINATED
+        if version != manifest['version'] and not compatible:
+            raise SyncwheelError(f'remote coordination manifest version {version} is incompatible with local manifest version {manifest["version"]}')
+    return coordination_gc_plan(repo_root, manifest, fetch=False, state_info=state_info,
+                                observed_remote_tips=tips)
+
+
 def command_gc(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
@@ -10433,14 +10477,15 @@ def command_gc(args):
     if only_delivered:
         plan = {'enabled': False, 'candidates': [], 'skipped': ['delivered worktrees only']}
     else:
-        plan = run_coordination_gc(repo_root, manifest, apply=False, fetch=False)
-        # A delivered worktree retains its branch, including when a tombstone also matches.
+        # Delivered branches never enter legacy tombstone or backup deletion.
         delivered_branches = set(delivered['protected_branches'])
         delivered_branches.update(c.get('branch') for c in delivered.get('pending', []))
-        plan['candidates'] = [c for c in plan['candidates'] if c.get('branch') not in delivered_branches]
         if args.apply and not named_lanes:
             plan = run_coordination_gc(repo_root, manifest, apply=True, fetch=args.fetch,
                                        exclude_branches=delivered_branches)
+        else:
+            plan = coordination_gc_preview(repo_root, manifest, args.fetch)
+            plan['candidates'] = [c for c in plan['candidates'] if c.get('branch') not in delivered_branches]
     plan['applied'] = bool(args.apply)
     plan['delivered_worktrees'] = {**delivered, **delivered_result}
     plan['governed_worktrees'] = governed_worktree_diagnostics(repo_root, manifest, manifest_path)

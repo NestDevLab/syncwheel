@@ -6272,7 +6272,9 @@ with module.coordination_publication_lock(Path(repo_path)):
                 ('pr/other', 1), ('pr/other', 2), ('pr/other', 3), ('pr/own', 4), ('pr/own', 5),
             )
         )
+        before = {str(path.relative_to(repo)): path.read_bytes() for path in repo.rglob('*') if path.is_file()}
         explicit = json.loads(self.run_cli(repo, 'gc', '--json').stdout)
+        self.assertEqual({str(path.relative_to(repo)): path.read_bytes() for path in repo.rglob('*') if path.is_file()}, before)
         doomed = {
             item['branch'] for item in explicit['candidates'] if item['type'] == 'delete_backup'
         }
