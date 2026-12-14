@@ -10450,11 +10450,11 @@ def command_gc(args):
     only_delivered = journal or getattr(args, 'delivered', False)
     governed_candidates = [] if only_delivered else governed_worktree_cleanup_candidates(repo_root, manifest)
     delivered_ids = set(delivered['protected_lanes'])
-    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []))
+    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []))
     governed_candidates = [c for c in governed_candidates if c['id'] not in delivered_ids]
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     if named_lanes:
-        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', [])}
+        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', [])}
         refused = set(named_lanes) - eligible
         if refused:
             diagnostics = {lane['id']: lane for lane in governed_worktree_diagnostics(
@@ -10465,7 +10465,7 @@ def command_gc(args):
                                  + ', '.join(labels)
                                  + '; inspect them with syncwheel status, or use worktree release <lane>')
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
-        for category in ('candidates', 'held', 'unknown', 'pending'):
+        for category in ('candidates', 'held', 'unknown', 'pending', 'completed'):
             delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
     delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
     governed_result = (

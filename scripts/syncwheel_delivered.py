@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError
@@ -313,7 +314,7 @@ class DeliveredWorktrees:
                 return failure
             created = parse_coordination_timestamp(lane.get('created_at'))
             merged = parse_coordination_timestamp(item['delivery'].get('mergedAt'))
-            if (not item.get('retirement_pending') or item.get('folder_already_absent', True)) and (not created or created >= merged):
+            if (not item.get('same_operation') or item.get('folder_already_absent', True)) and (not created or created >= merged):
                 return hold('created_after_merge', 'keep the lane created after the PR merge')
         _, coordination = self.api.coordination_profile(self.root)
         if self.api.local_lease_is_active(coordination):
@@ -365,10 +366,11 @@ class DeliveredWorktrees:
         desks = {str(Path(d['path']).resolve()): d for d in registry.get('desks', [])}
         lane_branches = {l['branch']: l for l in registry['lanes']}
         desk_branches = {d['branch']: d for d in registry.get('desks', [])}
-        pending = {p: v for p, v in self.pending(events).items() if not v.get('completed')
-                   or p in lanes or p in desks}
+        pending = self.pending(events)
+        completed = self.completed_records(events, registry)
+        completed_paths = {i['path'] for i in completed}
         selected = [r for r in self.subject_records(registry, self.records(), pending)
-                    if paths is None or r['path'] in paths]
+                    if r['path'] not in completed_paths and (paths is None or r['path'] in paths)]
         targets = {self.target(lanes.get(r['path']) or lane_branches.get(r.get('branch')), r.get('branch')) for r in selected}
         repositories = {target: self.repository_for_remote(target[0], repository) for target in targets}
         section = {'candidates': [], 'held': [], 'unknown': [], 'protected_branches': [], 'protected_lanes': [],
@@ -404,13 +406,17 @@ class DeliveredWorktrees:
                 item = {'path': path, 'head': record.get('HEAD'), 'branch': record.get('branch'),
                         'lane': lane.get('id') if lane else None, 'generation': identity(lane),
                         'desk': desk, 'desk_generation': identity(desk),
-                        'folder_absent': not os.path.lexists(path), 'retirement_pending': bool(intent),
+                        'folder_absent': not os.path.lexists(path), 'retirement_pending': False,
                         'folder_already_absent': intent.get('folder_already_absent') if intent else not os.path.lexists(path)}
+                same_operation = self.matches_intent(item, intent)
+                item['same_operation'] = same_operation
+                item['retirement_pending'] = same_operation
+                item['folder_already_absent'] = intent.get('folder_already_absent') if same_operation else item['folder_absent']
                 remote, base = self.target(lane, item['branch'])
                 repo = repositories[(remote, base)]
                 matches = [e for e in evidence if e.get('head') == item['head'] and e.get('base') == base
                            and (not repo or str(e.get('repository') or '').casefold() == repo.casefold())]
-                if matches or intent:
+                if matches or same_operation:
                     section['protected_branches'].append(item['branch'])
                     section['protected_lanes'].append(item['lane'])
                 proof = None
@@ -431,15 +437,18 @@ class DeliveredWorktrees:
                     section[category].append({**item, **hold('delivery_unknown', 'verify an exact merged PR head, delivery target and merge ancestry')})
                     continue
                 item['delivery'] = proof
-                if intent:
+                if same_operation:
                     item['admin'] = intent.get('admin')
-                failure = self.prove_local(item, lane, desk, registry, intent.get('lock') if intent else None)
+                failure = self.prove_local(item, lane, desk, registry, intent.get('lock') if same_operation else None)
                 if failure:
                     section['held'].append({**item, **failure})
                 else:
                     section['candidates'].append(item)
-        section['protected_branches'].extend((e.get('payload') or {}).get('branch') for e in events if e.get('type') == TERMINAL)
-        section['pending'] = list(pending.values())
+        section['protected_lanes'].extend(i.get('lane') for i in completed)
+        section['protected_branches'].extend(i.get('branch') for i in completed)
+        section['completed'] = completed
+        section['pending'] = [intent for path, intent in pending.items()
+                              if any(i['path'] == path and i.get('same_operation') for i in section['candidates'])]
         return section
 
     @staticmethod
@@ -447,11 +456,39 @@ class DeliveredWorktrees:
         pending = {}
         for event in events:
             payload = event.get('payload') or {}
+            path = payload.get('path')
             if event.get('type') == INTENT:
-                pending[payload['path']] = payload
-            elif event.get('type') == TERMINAL:
-                pending[payload['path']] = {**payload, 'completed': True}
+                pending[path] = payload
+            elif event.get('type') == TERMINAL and path in pending:
+                if pending[path].get('operation') == payload.get('operation'):
+                    pending.pop(path)
         return pending
+
+    def matches_intent(self, item, intent):
+        if not intent or any(item.get(k) != intent.get(k) for k in
+                             ('head', 'branch', 'generation', 'desk_generation')):
+            return False
+        admin = self.service.governed_worktree_admin_dir_for_path(item['path'])
+        return str(admin) == intent.get('admin') if os.path.lexists(item['path']) else not (
+            intent.get('admin') and os.path.lexists(intent['admin']))
+
+    def completed_records(self, events, registry):
+        completed = {}
+        for event in events:
+            payload = event.get('payload') or {}
+            if event.get('type') == TERMINAL:
+                completed[payload['path']] = payload
+        result = []
+        for path, terminal in completed.items():
+            lane = next((l for l in registry['lanes'] if l['id'] == terminal.get('lane')), None)
+            desk = next((d for d in registry.get('desks', []) if d['path'] == path), None)
+            if not (lane or desk) or os.path.lexists(path):
+                continue
+            item = {**terminal, 'folder_absent': True, 'same_operation': True}
+            if self.matches_intent(item, terminal) and terminal.get('generation') == identity(lane) and terminal.get('desk_generation') == identity(desk):
+                if not self.prove_local(item, lane, desk, registry):
+                    result.append(item)
+        return result
 
     def checkpoint(self, stage):
         self.api.governed_worktree_cleanup_checkpoint('delivered_' + stage)
@@ -469,14 +506,27 @@ class DeliveredWorktrees:
         for item in candidates.values():
             if item['folder_absent'] and os.path.lexists(item['path']):
                 return {'retired': [], 'failures': [{'path': item['path'], **hold('folder_reappeared', 'preview the reappeared folder before any write')}]}
-        if not candidates:
+        completed = [i for i in section.get('completed', []) if not lanes or i.get('lane') in lanes]
+        if not candidates and not completed:
             return {'retired': [], 'failures': []}
         with self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             persist = self.service.governed_worktree_registry_cas_persister(registry)
+            for terminal in completed:
+                lane = next((l for l in registry['lanes'] if l['id'] == terminal.get('lane')), None)
+                desk = next((d for d in registry.get('desks', []) if d['path'] == terminal['path']), None)
+                if self.prove_local(terminal, lane, desk, registry):
+                    continue
+                if lane:
+                    registry['lanes'].remove(lane)
+                if desk:
+                    registry['desks'].remove(desk)
+                persist()
+                results.append(terminal)
             for path, item in sorted(candidates.items()):
                 events = self.api.load_ledger_events(self.root, self.manifest_path)
-                intent = self.pending(events).get(path)
+                previous = self.pending(events).get(path)
+                intent = previous if self.matches_intent(item, previous) else None
                 lane = next((l for l in registry['lanes'] if l['id'] == item.get('lane')), None)
                 desk = next((d for d in registry.get('desks', []) if d['path'] == path), None)
                 failure = self.prove_local(item, lane, desk, registry, intent.get('lock') if intent else None)
@@ -489,7 +539,7 @@ class DeliveredWorktrees:
                     if not absent and admin is None:
                         failures.append({'path': path, **hold('registration_mismatch', 'restore the registered worktree administration')})
                         continue
-                    key = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+                    key = uuid.uuid4().hex
                     intent = {**item, 'operation': key, 'lock': 'syncwheel-delivered:' + key,
                               'reason': 'delivered', 'branch_kept': True,
                               'folder_already_absent': absent,
