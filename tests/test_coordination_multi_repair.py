@@ -481,6 +481,151 @@ class MultiRefRepairTest(unittest.TestCase):
                     observe.assert_not_called()
                     module.git.assert_not_called()
 
+    def publish_later_state(self, fixture, parent_tip, state, *, readable=True, sibling=False):
+        module = fixture['module']
+        writer = self.coordination.clone(fixture['origin'], 'writer-' + uuid.uuid4().hex)
+        state_ref = module.coordination_state_ref(module.coordination_config(fixture['manifest']))
+        parent = fixture['parent_tip'] if sibling else parent_tip
+        if readable:
+            later = copy.deepcopy(state)
+            later.update(parent_state=parent, publication_id=str(uuid.uuid4()),
+                         publication_scope='fixture-successor', changed_refs={})
+            later.pop('repair_evidence', None)
+            tip = module.create_coordination_state_commit(writer, later, parent)
+        else:
+            tree = self.coordination.git(writer, 'rev-parse', 'main^{tree}').stdout.strip()
+            tip = self.coordination.git(writer, 'commit-tree', tree, '-p', parent, '-m', 'test: unreadable state').stdout.strip()
+        self.coordination.git(writer, 'push', '--no-verify',
+                              '--force-with-lease=' + state_ref + ':' + parent_tip,
+                              'origin', tip + ':' + state_ref)
+        return tip
+
+    def run_later_state_case(self, missing, phase, *, readable=True, sibling=False):
+        fixture, plan = self.landed_repair_case('later-' + uuid.uuid4().hex, missing)
+        module, repo = fixture['module'], fixture['repo']
+        push, tips = module.run_authorized_push, module.remote_ref_tips
+        recorded = {}
+        def publish_later():
+            tip, state = self.coordination.remote_state(fixture['origin'])
+            recorded['later'] = self.publish_later_state(fixture, tip, state, readable=readable, sibling=sibling)
+        def publish(root, command, *args, **kwargs):
+            result = push(root, command, *args, **kwargs)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            recorded['child'] = command[-1].split(':', 1)[0]
+            recorded['refs'] = self.coordination.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').stdout
+            fetch_head = repo / '.git' / 'FETCH_HEAD'
+            recorded['fetch_head'] = fetch_head.read_bytes() if fetch_head.exists() else None
+            if phase in ('first', 'lost-reply'):
+                publish_later()
+            if phase == 'lost-reply':
+                return subprocess.CompletedProcess(command, 1, '', 'fixture lost reply')
+            return result
+        def observe(*args, **kwargs):
+            result = tips(*args, **kwargs)
+            if phase == 'second' and 'child' in recorded and 'later' not in recorded:
+                publish_later()
+            return result
+        with mock.patch.object(module, 'run_authorized_push', side_effect=publish), \
+                mock.patch.object(module, 'remote_ref_tips', side_effect=observe):
+            with self.assertRaises(module.SyncwheelError) as error:
+                module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+        return fixture, plan, recorded, error.exception
+
+    def test_repair_successors_at_each_read_and_after_lost_reply(self):
+        for missing in (False, True):
+            for phase in ('first', 'second', 'lost-reply'):
+                with self.subTest(missing=missing, phase=phase):
+                    fixture, plan, recorded, error = self.run_later_state_case(missing, phase)
+                    module, repo = fixture['module'], fixture['repo']
+                    self.assertIn('was recorded', str(error))
+                    self.assertIn('newer work was published', str(error))
+                    self.assertIn(recorded['later'], str(error))
+                    self.assert_recovery_message(error, recorded['child'], missing=missing)
+                    self.assertNotIn('before', str(error))
+                    self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['later'])
+                    self.assertEqual(self.coordination.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').stdout,
+                                     recorded['refs'])
+                    fetch_head = repo / '.git' / 'FETCH_HEAD'
+                    self.assertEqual(fetch_head.read_bytes() if fetch_head.exists() else None, recorded['fetch_head'])
+                    self.coordination.run_cli(repo, 'handoff')
+                    if missing:
+                        result = module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                        self.assertTrue(result['recovered'])
+                        self.assertEqual(module.pending_coordination_publications(repo, repo / '.syncwheel' / 'manifest.json'), [])
+                    else:
+                        for ref in fixture['refs']:
+                            replanned, _ = module.coordination_repair_plan(repo, fixture['manifest'], ref, 'fast-forward-state-cas')
+                            self.assertEqual(replanned['status'], 'noop')
+                    self.assertEqual(self.coordination.remote_state(fixture['origin'])[0], recorded['later'])
+
+    def test_repair_unreadable_or_unrelated_later_state_reports_only_proven_facts(self):
+        for missing in (False, True):
+            for phase, readable, sibling in (('first', False, False), ('second', False, False),
+                                             ('lost-reply', False, False), ('second', True, True)):
+                with self.subTest(missing=missing, phase=phase, readable=readable):
+                    fixture, plan, recorded, error = self.run_later_state_case(
+                        missing, phase, readable=readable, sibling=sibling)
+                    if phase == 'lost-reply':
+                        self.assertIn('outcome is unknown', str(error))
+                        self.assertNotIn('was recorded', str(error))
+                    else:
+                        self.assertIn('was recorded', str(error))
+                        self.assertIn('does not contain our child' if sibling else 'later state could not be verified', str(error))
+                    self.assertIn(recorded['later'], str(error))
+                    self.assert_recovery_message(error, recorded['child'], missing=missing)
+                    state_ref = plan['stateRef']
+                    self.assertEqual(fixture['module'].remote_ref_tips(fixture['repo'], 'origin', [state_ref])[state_ref], recorded['later'])
+
+    def test_repair_postflight_guard_and_claim_errors_are_phase_aware(self):
+        for missing, kind in ((False, 'guard'), (True, 'guard'), (True, 'claim')):
+            with self.subTest(missing=missing, kind=kind):
+                fixture, plan = self.landed_repair_case('postflight-' + uuid.uuid4().hex, missing)
+                module, repo = fixture['module'], fixture['repo']
+                push, tips = module.run_authorized_push, module.remote_ref_tips
+                recorded = {}
+                def publish(root, command, *args, **kwargs):
+                    result = push(root, command, *args, **kwargs)
+                    self.assertEqual(result.returncode, 0)
+                    recorded['child'] = command[-1].split(':', 1)[0]
+                    return result
+                def observe(*args, **kwargs):
+                    result = tips(*args, **kwargs)
+                    if 'child' in recorded and 'changed' not in recorded:
+                        if kind == 'guard':
+                            ref = fixture['refs'][0]
+                            recorded['changed'] = self.advance(fixture, ref, local=False)
+                        else:
+                            ref = plan['expectedClaimRef']
+                            parent = result[plan['stateRef']]
+                            state = module.coordination_state_from_commit(repo, parent)
+                            recorded['changed'] = module.create_coordination_claim_commit(
+                                repo, plan['repairedRef'], state['coordination_id'], str(uuid.uuid4()),
+                                state['claims'][plan['repairedRef']], publication_scope='fixture-claim',
+                                changed_refs=[plan['repairedRef']])
+                            self.coordination.git(repo, 'push', '--no-verify', 'origin', recorded['changed'] + ':' + ref)
+                        recorded['ref'] = ref
+                    return result
+                with mock.patch.object(module, 'run_authorized_push', side_effect=publish), \
+                        mock.patch.object(module, 'remote_ref_tips', side_effect=observe):
+                    with self.assertRaises(module.SyncwheelError) as error:
+                        module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                self.assertIn('was recorded', str(error.exception))
+                self.assertIn('guarded refs drifted' if kind == 'guard' else 'claim', str(error.exception))
+                self.assertNotIn('before', str(error.exception))
+                self.assert_recovery_message(error.exception, recorded['child'], missing=missing)
+                self.assertEqual(tips(repo, 'origin', [recorded['ref']])[recorded['ref']], recorded['changed'])
+                self.coordination.run_cli(repo, 'handoff')
+                if missing:
+                    recovered = module.apply_coordination_repair_plan(repo, fixture['manifest'], plan)
+                    self.assertTrue(recovered['recovered'])
+                    self.assertEqual(module.pending_coordination_publications(repo, repo / '.syncwheel' / 'manifest.json'), [])
+                else:
+                    replanned, _ = module.coordination_repair_plan(
+                        repo, fixture['manifest'], recorded['ref'], 'fast-forward-state-cas')
+                    self.assertEqual(module.apply_coordination_repair_plan(
+                        repo, fixture['manifest'], replanned)['status'], 'repaired')
+                self.assertEqual(tips(repo, 'origin', [recorded['ref']])[recorded['ref']], recorded['changed'])
+
     def repair_push_case(self, missing):
         module = self.coordination.load_module()
         state_ref = 'refs/heads/syncwheel/state/fixture'
@@ -689,7 +834,8 @@ class MultiRefRepairTest(unittest.TestCase):
                         module.apply_coordination_repair_plan(repo, fixture['manifest'], plan, backend)
                 self.assert_recovery_message(error.exception, recorded['child'])
                 if phase == 'lost-reply-rival':
-                    self.assertIn('outcome is unknown', str(error.exception))
+                    self.assertIn('was recorded', str(error.exception))
+                    self.assertIn('newer work was published', str(error.exception))
                     self.assertNotIn('nothing was recorded', str(error.exception))
                 actual = self.coordination.remote_state(fixture['origin'])[0]
                 self.assertEqual(actual, recorded.get('rival', recorded['child']))

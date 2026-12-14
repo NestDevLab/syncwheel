@@ -151,6 +151,39 @@ class StartupUpdatePolicyTest(unittest.TestCase):
             self.assertEqual(self.state.read_bytes(), saved)
         self.assertNotIn('NOTICE: syncwheel update available', output.getvalue())
 
+    def test_cache_refresh_after_downgrade_and_offline_upgrade(self):
+        for installed, cached_version in (('0.53.22', '0.53.25'), ('0.53.26', '0.53.22')):
+            for offline in (False, True):
+                with self.subTest(installed=installed, offline=offline):
+                    self.write_settings('notify')
+                    cached = {'install_root': str(self.root), 'install_kind': 'uv-tool',
+                              'current_version': cached_version, 'latest_version': cached_version,
+                              'update_available': False}
+                    self.state.write_text(json.dumps({'last_checked_epoch': int(time.time()), 'status': cached}))
+                    output = io.StringIO()
+                    with mock.patch.object(self.module, 'detect_syncwheel_install', return_value={
+                            'install_root': str(self.root), 'kind': 'uv-tool'}), \
+                         mock.patch.object(self.module, 'package_metadata_version', return_value=installed), \
+                         mock.patch.object(self.module, 'uv_tool_source', return_value='fixture'), \
+                         mock.patch.object(self.module, 'remote_version_url', return_value='https://example.invalid/VERSION'), \
+                         mock.patch.object(self.module, 'fetch_remote_version', return_value='0.53.26') as fetch, \
+                         mock.patch.object(self.module.urllib.request, 'urlopen', side_effect=AssertionError('unexpected network')), \
+                         contextlib.redirect_stderr(output):
+                        if offline:
+                            fetch.side_effect = self.module.SyncwheelError('fixture offline')
+                        self.module.maybe_handle_startup_update_policy(SimpleNamespace(command='plan'))
+                        status = json.loads(self.state.read_text())['status']
+                        self.assertEqual(status['current_version'], installed)
+                        self.assertEqual(status['latest_version'], installed if offline else '0.53.26')
+                        self.assertEqual(status['update_available'], not offline and installed != '0.53.26')
+                        if offline:
+                            self.assertEqual(status['reason'], 'fixture offline')
+                            self.assertNotIn('NOTICE: syncwheel update available', output.getvalue())
+                        saved = self.state.read_bytes()
+                        self.module.maybe_handle_startup_update_policy(SimpleNamespace(command='plan'))
+                        fetch.assert_called_once()
+                        self.assertEqual(self.state.read_bytes(), saved)
+
     def test_self_commands_skip_automatic_policy_even_with_invalid_settings(self):
         self.settings.write_text('{invalid')
         with mock.patch.object(self.module, 'load_update_settings') as load, \

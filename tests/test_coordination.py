@@ -7189,13 +7189,17 @@ with module.coordination_publication_lock(Path(repo_path)):
 
         with self.assertRaisesRegex(
             module.SyncwheelError, 'already owned by another coordination domain'
-        ):
+        ) as error:
             module.apply_coordination_repair_plan(
                 fixture['repo'],
                 fixture['manifest'],
                 fixture['plan'],
                 backend=OwnershipRaceBackend(),
             )
+
+        self.assertIn('was recorded', str(error.exception))
+        self.assertIn('post-verification', str(error.exception))
+        self.assertNotIn('before', str(error.exception))
 
         accepted_tip, accepted = self.remote_state(fixture['origin'])
         self.assertNotEqual(accepted_tip, fixture['parent_tip'])
