@@ -49,30 +49,6 @@ def fingerprint_changes(before, after, *, renamed_root=False):
     return {'paths': names[:10], 'total': len(names)}
 
 
-def administration_changes(before, after):
-    def significant(snapshot):
-        return {'entries': {name: data for name, data in snapshot['entries'].items()
-                            if name not in {'index', 'logs/HEAD'} and not stat.S_ISDIR(data[2])}}
-    return fingerprint_changes(significant(before), significant(after))
-
-
-def index_hold(path, git):
-    result = git(path, 'diff-index', '--cached', '--quiet', 'HEAD', '--', check=False)
-    if result.returncode:
-        return refusal('index_changed', 'restore and preserve index entries that differ from HEAD')
-    return None
-
-
-def commit_message(path, message, git):
-    scissors = re.compile(r'^.*------------------------ >8 ------------------------.*$', re.M)
-    message = scissors.split(message, 1)[0]
-    result = subprocess.run(['git', 'stripspace', '--strip-comments'], cwd=path, input=message,
-                            text=True, capture_output=True, timeout=60)
-    if result.returncode:
-        raise OSError('cannot normalise commit message')
-    return result.stdout.strip()
-
-
 def administration_hold(path, admin, git, *, retained_root):
     """Whitelist disposable administration; shared refs must retain its objects."""
     admin = Path(admin)
@@ -106,13 +82,8 @@ def administration_hold(path, admin, git, *, retained_root):
                 key = entry.split('\n', 1)[0]
                 return refusal('worktree_configuration', 'restore the worktree and preserve or clear configuration key ' + key)
     message = admin / 'COMMIT_EDITMSG'
-    if message.exists():
-        draft = commit_message(path, message.read_text(errors='surrogateescape'), git)
-        tips = {git(path, 'rev-parse', 'HEAD').stdout.strip()}
-        tips.update(git(path, 'reflog', 'show', '--format=%H', 'HEAD', check=False).stdout.splitlines())
-        known = {commit_message(path, git(path, 'show', '-s', '--format=%B', tip).stdout, git) for tip in tips}
-        if draft and draft not in known:
-            return refusal('administration_unknown', 'preserve the COMMIT_EDITMSG draft before deletion')
+    if message.exists() and message.read_text(errors='surrogateescape').strip() != git(path, 'log', '-1', '--format=%B').stdout.strip():
+        return refusal('administration_unknown', 'preserve the COMMIT_EDITMSG draft before deletion')
     refs = git(retained_root, 'for-each-ref', '--format=%(objectname)').stdout.splitlines()
     # A kept branch's reflog is outside the administration being deleted.
     for log in (common / 'logs/refs/heads').rglob('*'):
@@ -151,31 +122,27 @@ def checkout_bytes_hold(path, git):
     if not names:
         return None
     environment = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1'}
-    attributes = subprocess.run(['git', '--no-replace-objects', 'check-attr', '-z', '--stdin',
-                                 'filter', 'ident', 'working-tree-encoding'], cwd=path,
+    attributes = subprocess.run(['git', '--no-replace-objects', 'check-attr', '-z', '--stdin', 'filter'], cwd=path,
                                 input=b'\0'.join(os.fsencode(name) for name in names) + b'\0',
                                 capture_output=True, timeout=60, env=environment)
     if attributes.returncode:
         return refusal('checkout_unknown', 'restore readable checkout attributes')
-    fields = attributes.stdout.split(b'\0'); selected = set()
+    fields = attributes.stdout.split(b'\0')
     for offset in range(0, len(fields) - 2, 3):
-        name, attribute, value = map(os.fsdecode, fields[offset:offset + 3])
-        if value in {'unspecified', 'unset'}:
+        name, _, driver = map(os.fsdecode, fields[offset:offset + 3])
+        if driver in {'unspecified', 'unset'}:
             continue
-        if attribute != 'filter' or any(git(path, 'config', '--get', 'filter.' + value + '.' + key,
-                                            check=False).stdout.strip() for key in ('clean', 'process')):
-            selected.add(name)
-    for name in sorted(selected):
-        target = Path(path) / name
-        if not os.path.lexists(target):
+        clean = git(path, 'config', '--get', 'filter.' + driver + '.clean', check=False)
+        if clean.returncode or not clean.stdout.strip():
             continue
         expected = subprocess.run(['git', '--no-replace-objects', 'cat-file', '--filters', '--path=' + name, 'HEAD:' + name],
                                   cwd=path, capture_output=True, timeout=60, env=environment)
+        target = Path(path) / name
         if expected.returncode or target.is_symlink():
             return refusal('checkout_unknown', 'preserve the filtered working file ' + name)
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
             if stream.read() != expected.stdout:
-                return refusal('filtered_working_bytes', 'restore and preserve transformed working bytes: ' + name)
+                return refusal('filtered_working_bytes', 'restore and preserve bytes omitted by the clean filter: ' + name)
     return None
 
 
@@ -183,16 +150,8 @@ def working_tree_hold(path):
     """Use a fresh index so hidden index flags cannot conceal working edits."""
     with tempfile.TemporaryDirectory(prefix='syncwheel-retired-index-') as directory:
         environment = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_INDEX_FILE': str(Path(directory) / 'index')}
-        read = subprocess.run(['git', 'ls-files', '-v', '-z'], cwd=path, capture_output=True, timeout=60)
-        if read.returncode:
-            return refusal('hidden_working_edits', 'restore a readable index')
-        absent_sparse = [os.fsdecode(entry[2:]) for entry in read.stdout.split(b'\0')
-                         if entry[:1].upper() == b'S' and not os.path.lexists(Path(path) / os.fsdecode(entry[2:]))]
-        steps = [['read-tree', '--no-sparse-checkout', 'HEAD']]
-        if absent_sparse:
-            steps.append(['update-index', '--skip-worktree', '--', *absent_sparse])
-        steps.append(['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', 'HEAD', '--'])
-        for arguments in steps:
+        for arguments in (['read-tree', '--no-sparse-checkout', 'HEAD'],
+                          ['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', 'HEAD', '--']):
             result = subprocess.run(['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null',
                                      '-c', 'core.fsmonitor=false', '-c', 'core.filemode=true', *arguments],
                                     cwd=path, env=environment, capture_output=True, timeout=60)

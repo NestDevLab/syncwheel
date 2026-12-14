@@ -528,13 +528,8 @@ class GovernedWorktrees:
         from syncwheel_delivered import DeliveredWorktrees, moved_retirement_present
         pending = retirement_intents if retirement_intents is not None else DeliveredWorktrees.pending(
             self.ledger.load_ledger_events(self.repository.root, manifest_path))
-        from syncwheel_restored import same_subject
-        intent = next((operation for operation in pending.values() if same_subject(operation.get('saved_lane'), lane)), None)
+        intent = next((operation for operation in pending.values() if operation['path'] == str(Path(lane['path']).resolve(strict=False))), None)
         return intent if intent and moved_retirement_present(intent) else None
-
-    def restored_lane(self, lane, manifest_path=None):
-        from syncwheel_restored import kept_lane
-        return kept_lane(self.ledger.load_ledger_events(self.repository.root, manifest_path), lane)
 
     def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None, retirement_intents=None):
         repo_root = self.repository.root
@@ -645,12 +640,6 @@ class GovernedWorktrees:
         diagnostics = [self.governed_worktree_lane_status(
             manifest, lane, manifest_path=manifest_path, worktrees=worktrees, retirement_intents=retirement_intents)
                        for lane in registry['lanes']]
-        from syncwheel_restored import kept_lane, release_command
-        keep_events = self.ledger.load_ledger_events(repo_root, manifest_path)
-        for lane, status in zip(registry['lanes'], diagnostics):
-            retained = kept_lane(keep_events, lane)
-            if retained:
-                status['restored_keep'] = release_command(retained)
         known_paths = {item['path'] for item in diagnostics if item.get('id')}
         known_paths.update(item['moved_path'] for item in diagnostics if item.get('moved_path'))
         for worktree in worktrees:
@@ -1219,9 +1208,6 @@ class GovernedWorktrees:
         candidates = []
         for lane in registry['lanes']:
             status = self.governed_worktree_lane_status(manifest, lane)
-            retained = self.restored_lane(lane)
-            if retained:
-                continue
             if lane['state'] == 'active' and status['code'] != 'expired':
                 continue
             if lane['state'] == 'reaped' and lane.get('pending_reason') != 'ledger_pending':
@@ -1243,10 +1229,6 @@ class GovernedWorktrees:
         existing_private_custody=None,
     ):
         repo_root = self.repository.root
-        retained = self.restored_lane(lane, manifest_path)
-        if retained and event_type != 'governed_worktree_released':
-            from syncwheel_restored import release_command
-            return False, {**self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path), 'code': 'restored_kept', 'remedy': release_command(retained)}
         if lane['state'] == 'reaped' and lane.get('pending_reason') == 'ledger_pending':
             return True, self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
 
@@ -1574,10 +1556,8 @@ class GovernedWorktrees:
             registry, _ = self.load_governed_worktree_registry()
             persist = self.governed_worktree_registry_cas_persister(registry)
             foreign_hold = self.automatic_cleanup_hold() if protect_foreign_lanes else None
-            from syncwheel_restored import kept_lane
-            keep_events = self.ledger.load_ledger_events(repo_root, manifest_path)
-            protect_lane = lambda lane: (bool(kept_lane(keep_events, lane)) or lane['id'] in (exclude_ids or set())
-                                         or (foreign_hold and foreign_hold(lane)))
+            protect_lane = (lambda lane: lane['id'] in (exclude_ids or set())
+                            or (foreign_hold and foreign_hold(lane))) if exclude_ids or foreign_hold else None
             self.recover_governed_worktree_registry_from_ledger(
                 registry,
                 persist,

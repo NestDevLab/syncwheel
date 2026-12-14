@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import socket
-import shlex
 import stat
 import shutil
 import time
@@ -18,8 +17,7 @@ import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
-from syncwheel_restored import RELEASED, kept_lane, kept_subject, release_command, restored_subjects, same_subject
-from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot, snapshot_path
+from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot
 from syncwheel_retire_copy import (
     inspect_lane_users as require_no_visible_lane_users,
     inspect_lane_users_many as inspect_retirement_users,
@@ -52,17 +50,12 @@ def hold(code, remedy):
     return {'code': code, 'remedy': remedy}
 
 
-def submodule_hold(path, *, include_deinitialized=False):
+def submodule_hold(path):
     for link in git(path, 'ls-files', '--stage', '-z').stdout.split('\0'):
         if link.startswith('160000 '):
             child = Path(path) / link.split('\t', 1)[1]
             if (child / '.git').exists():
                 return hold('submodule_initialized', 'deinitialize the submodule before setting this worktree aside')
-    if include_deinitialized:
-        admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
-        modules = admin / 'modules'
-        if modules.is_dir() and any(modules.iterdir()):
-            return hold('submodule_deinitialized', 'preserve deinitialized submodule administration: ' + str(modules))
     return None
 
 
@@ -364,13 +357,6 @@ class DeliveredWorktrees:
             expires = parse_coordination_timestamp(lane.get('lease_expires_at'))
             if not expires or expires > datetime.datetime.now(datetime.timezone.utc):
                 return hold('delivery_branch_mismatch', 'keep the live lane on a different PR head branch until its lease expires')
-        if item.get('branch') != item['delivery'].get('headBranch'):
-            start = lane.get('base') if lane else None
-            if not start or not SHA.fullmatch(start):
-                rows = git(self.root, 'reflog', 'show', '--format=%H%x00%gs', 'refs/heads/' + (item.get('branch') or ''), check=False).stdout.splitlines()
-                start = rows[-1].split('\0', 1)[0] if rows and 'Created from' in rows[-1] else None
-            if not start or start == item['head']:
-                return hold('no_own_commits', 'keep the worktree without proven commits beyond its starting point')
         if item['generation'] != identity(lane) or item.get('desk_generation') != identity(desk):
             return hold('lane_generation_changed', 'preview the changed lane or desk generation again')
         if desk:
@@ -391,7 +377,7 @@ class DeliveredWorktrees:
             return hold('branch_changed', 'preserve the moved branch and preview again')
         return None
 
-    def plan(self, fetch=True, *, paths=None, grace_days=None, inspect_retired=False, selected_lanes=()):
+    def plan(self, fetch=True, *, paths=None, grace_days=None, inspect_retired=False):
         days = self.grace_days(grace_days)
         registry, _ = self.service.load_governed_worktree_registry()
         try:
@@ -412,31 +398,14 @@ class DeliveredWorktrees:
         desk_branches = {d['branch']: d for d in registry.get('desks', [])}
         pending = self.pending(events)
         moved_pending = [intent for intent in pending.values() if moved_retirement_present(intent)]
-        moved_paths = {record['path'] for record in records if any(record.get('locked') == op.get('lock') for op in pending.values())}
-        selected = []; kept = []
-        restored = restored_subjects(events)
-        for record in self.subject_records(registry, records, pending):
-            path = record['path']; lane = lanes.get(path); desk = desks.get(path)
-            if paths is not None and path not in paths:
-                continue
-            matched = next((op for op in pending.values() if (
-                same_subject(op.get('saved_lane'), lane) or same_subject(op.get('saved_desk'), desk, desk=True))), None)
-            if matched or path in moved_paths:
-                continue
-            retained = next((op for op in restored if kept_subject(op, record, lane, desk)), None)
-            if retained and not ((lane and lane['id'] in selected_lanes) or retained['operation'] in selected_lanes):
-                kept.append({'path': path, 'branch': record.get('branch'), 'lane': lane.get('id') if lane else None,
-                             **hold('restored_kept', release_command(retained))})
-            else:
-                selected.append({**record, **({'restored_selection': retained['operation']} if retained else {})})
+        moved_paths = {i[key] for i in pending.values() for key in ('path', 'destination', 'delete_path') if i.get(key)}
+        selected = [r for r in self.subject_records(registry, records, pending)
+                    if r['path'] not in moved_paths and (paths is None or r['path'] in paths)]
         targets = {self.target(lanes.get(r['path']) or lane_branches.get(r.get('branch')), r.get('branch')) for r in selected}
         repositories = {target: self.repository_for_remote(target[0], repository) for target in targets}
         section = {'candidates': [], 'held': [], 'unknown': [], 'protected_branches': [], 'protected_lanes': [],
                    'forge_evidence': ('read' if any(repositories.values()) else 'not read (repository identity unavailable)')
                    if fetch else 'not read (--no-fetch; local receipts and refs only)'}
-        section['kept'] = kept
-        section['protected_branches'].extend(item['branch'] for item in kept if item.get('branch'))
-        section['protected_lanes'].extend(item['lane'] for item in kept if item.get('lane'))
         section['moved_pending'] = [self.retired_view(operation, days) for operation in moved_pending]
         section['set_aside'] = []
         for intent in pending.values():
@@ -492,8 +461,7 @@ class DeliveredWorktrees:
                             'lane': lane.get('id') if lane else None, 'generation': identity(lane),
                             'desk': desk, 'desk_generation': identity(desk),
                             'folder_absent': not os.path.lexists(path),
-                            'folder_already_absent': not os.path.lexists(path),
-                            'restored_selection': record.get('restored_selection')}
+                            'folder_already_absent': not os.path.lexists(path)}
                     remote, base = self.target(lane, item['branch'])
                     repo = repositories[(remote, base)]
                     matches = [e for e in evidence if e.get('head') == item['head'] and e.get('base') == base
@@ -551,8 +519,6 @@ class DeliveredWorktrees:
         for event in events:
             payload = event.get('payload') or {}
             operation = payload.get('operation')
-            if event.get('type') == RELEASED and operation in operations:
-                operations[operation]['keep_released'] = True
             if event.get('type') in stages and operation:
                 operations[operation] = {**operations.get(operation, {}), **payload,
                                          'state': 'closed_absent' if payload.get('state') == 'closed_absent' else stages[event['type']]}
@@ -580,13 +546,12 @@ class DeliveredWorktrees:
         self.api.append_ledger_event(self.root, kind, payload, self.manifest_path, idempotency_key=key)
 
     def restore_command(self, operation):
-        return ('syncwheel gc --apply --delivered' if operation.get('state') in {'deleting', 'deleted'}
-                else 'syncwheel worktree restore-retired ' + operation['operation'])
+        return 'syncwheel worktree restore-retired ' + operation['operation']
 
     def retired_view(self, operation, days):
         since = parse_coordination_timestamp(operation.get('set_aside_at'))
         deadline = since + datetime.timedelta(days=days) if since else None
-        view = {key: value for key, value in operation.items() if not key.startswith('_') and key not in {'folder_fingerprint', 'admin_fingerprint', 'saved_lane', 'saved_desk'}}
+        view = {key: value for key, value in operation.items() if key not in {'folder_fingerprint', 'admin_fingerprint', 'saved_lane', 'saved_desk'}}
         return {**view, 'restore_command': self.restore_command(operation),
                 'delete_after': deadline.isoformat() if deadline else None,
                 'eligible': bool(since and self.now() >= since and self.now() >= deadline),
@@ -637,12 +602,6 @@ class DeliveredWorktrees:
                     registry[collection].remove(row)
         persist()
 
-    def release_restored(self, lane=None, selection=None):
-        events = self.api.load_ledger_events(self.root, self.manifest_path)
-        for operation in restored_subjects(events):
-            if same_subject(operation.get('saved_lane'), lane) or operation['operation'] == selection:
-                self.append_retirement_event(RELEASED, {'operation': operation['operation']}, operation['operation'] + ':keep-released')
-
     def set_aside(self, item, registry, persist, days):
         from syncwheel_delivered_checks import fingerprint
         operation = dict(item, state=item.get('state', 'preparing'))
@@ -661,7 +620,6 @@ class DeliveredWorktrees:
                 self.append_retirement_event(TERMINAL, terminal, terminal['operation'] + ':closed')
                 self.remove_registration(terminal, registry, persist)
                 return terminal
-            self.release_restored(lane, item.get('restored_selection'))
             fingerprint(item['path'], writable=True)
             key = uuid.uuid4().hex
             records = self.records()
@@ -725,7 +683,6 @@ class DeliveredWorktrees:
         moment = self.now()
         delta = {'operation': operation['operation'], 'set_aside_at': moment.isoformat(),
                  'delete_after': (moment + datetime.timedelta(days=days)).isoformat(),
-                 'admin_gitdir': (Path(operation['admin']) / 'gitdir').read_text().strip(),
                  **save_snapshot(operation, fingerprint(destination), fingerprint(Path(operation['admin'])))}
         self.checkpoint('after_snapshot')
         self.append_retirement_event(TERMINAL, delta, operation['operation'] + ':set-aside')
@@ -747,37 +704,20 @@ class DeliveredWorktrees:
         if original.exists() and (present or operation['state'] not in {'preparing', 'restoring'}):
             raise SyncwheelError('original path exists; neither folder was touched')
         for collection, saved in (('lanes', operation.get('saved_lane')), ('desks', operation.get('saved_desk'))):
-            if saved and any(not same_subject(saved, row, desk=collection == 'desks') and row.get('id', row.get('path')) == saved.get('id', saved.get('path'))
+            if saved and any(row != saved and row.get('id', row.get('path')) == saved.get('id', saved.get('path'))
                              for row in registry.get(collection, [])):
                 raise SyncwheelError('registry id was reused; preserve the saved registration')
         info = source.lstat()
         if [info.st_dev, info.st_ino] != operation['checkout_identity']:
             raise SyncwheelError('saved checkout identity changed')
         admin = Path(operation['admin'])
-        if not admin.exists():
-            raise SyncwheelError('administration is missing; recover its complete directory from backup at '
-                + str(admin) + ', then ' + shlex.join(['git', 'worktree', 'repair', str(source)])
-                + '; then syncwheel worktree restore-retired ' + operation['operation'] + ' --apply')
-        if not (admin / 'locked').exists():
-            info = admin.lstat()
-            if [info.st_dev, info.st_ino] != operation['admin_identity']:
-                raise SyncwheelError('recover the original administration at ' + str(admin)
-                                     + '; then syncwheel worktree restore-retired ' + operation['operation'] + ' --apply')
-            if str(self.service.governed_worktree_admin_dir_for_path(source)) != str(admin):
-                raise SyncwheelError('recover the original .git pointer; then git worktree repair ' + shlex.quote(str(source)))
-            git(self.root, 'worktree', 'repair', str(source))
-            git(self.root, 'worktree', 'lock', '--reason', operation['lock'], str(source))
+        if not (admin / 'locked').exists() and source == original and operation['state'] in {'preparing', 'restoring'}:
+            git(self.root, 'worktree', 'lock', '--reason', operation['lock'], str(original))
         self.operation_lock(operation)
         usage = self.process_proof(source, fresh=True)
         if usage:
             raise SyncwheelError(usage['remedy'])
-        restored_lane = operation.get('restored_lane')
-        if operation.get('saved_lane') and not restored_lane:
-            seconds = self.api.restoration_lease_seconds() if hasattr(self.api, 'restoration_lease_seconds') else self.api.GOVERNED_WORKTREE_DEFAULT_LEASE_SECONDS
-            restored_lane = {**operation['saved_lane'], 'lease_expires_at': (self.now() + datetime.timedelta(seconds=seconds)).isoformat()}
-        delta = {'operation': operation['operation'], **({'restored_lane': restored_lane} if restored_lane else {})}
-        self.append_retirement_event(RESTORING, delta, operation['operation'] + ':restore-intent')
-        operation.update(delta)
+        self.append_retirement_event(RESTORING, {'operation': operation['operation']}, operation['operation'] + ':restore-intent')
         self.checkpoint('before_restore_move')
         if source != original:
             self.rename_retirement_folder(source, original)
@@ -801,12 +741,9 @@ class DeliveredWorktrees:
                 with tempfile.NamedTemporaryFile(dir=log.parent, delete=False) as stream:
                     stream.write(kept); stream.flush(); os.fsync(stream.fileno()); temporary = stream.name
                 os.replace(temporary, log)
-        for collection, saved in (('lanes', restored_lane), ('desks', operation.get('saved_desk'))):
-            if saved:
-                registry[collection] = [row for row in registry.get(collection, [])
-                                        if not same_subject(operation.get('saved_lane') if collection == 'lanes' else saved,
-                                                            row, desk=collection == 'desks')]
-                registry[collection].append(saved)
+        for collection, saved in (('lanes', operation.get('saved_lane')), ('desks', operation.get('saved_desk'))):
+            if saved and saved not in registry.get(collection, []):
+                registry.setdefault(collection, []).append(saved)
         persist()
         self.checkpoint('before_restore_unlock')
         git(self.root, 'worktree', 'unlock', str(original))
@@ -844,7 +781,7 @@ class DeliveredWorktrees:
             return {**self.retired_view(result, self.grace_days()), 'applied': True}
 
     def deletion_proof(self, operation):
-        from syncwheel_delivered_checks import administration_hold, administration_changes, checkout_bytes_hold, fingerprint, fingerprint_changes, index_hold, working_tree_hold
+        from syncwheel_delivered_checks import administration_hold, checkout_bytes_hold, fingerprint, fingerprint_changes, working_tree_hold
         from syncwheel_retired_inventory import ignored_inventory
         snapshot = load_snapshot(operation)
         path = Path(operation['destination'])
@@ -854,17 +791,15 @@ class DeliveredWorktrees:
             return failure
         if any((Path(operation['admin']) / name).exists() for name in OPERATIONS):
             return hold('operation_in_progress', 'finish the operation after restoring this worktree')
-        for proof in (index_hold(path, git), working_tree_hold(path), submodule_hold(path, include_deinitialized=True), administration_hold(path, operation['admin'], git, retained_root=self.root),
-                      checkout_bytes_hold(path, git)):
+        for proof in (working_tree_hold(path), administration_hold(path, operation['admin'], git, retained_root=self.root),
+                      checkout_bytes_hold(path, git), submodule_hold(path)):
             if proof:
                 return proof
         if git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none').stdout:
             return hold('dirty', 'restore and preserve the changed working state')
-        operation['_proven_fingerprints'] = {}
         for label, root in (('folder', path), ('admin', Path(operation['admin']))):
             observed = fingerprint(root, writable=True)
-            changed = (administration_changes if label == 'admin' else fingerprint_changes)(snapshot[label], observed)
-            operation['_proven_fingerprints'][label] = observed
+            changed = fingerprint_changes(snapshot[label], observed)
             if changed['total']:
                 return hold('retired_content_changed', label + ' changed: ' + ', '.join(changed['paths']) + f"; total {changed['total']}")
             if label == 'folder':
@@ -889,7 +824,7 @@ class DeliveredWorktrees:
         self.operation_lock(operation)
         self.rename_retirement_folder(operation['destination'], operation['delete_path'])
         self.checkpoint('after_delete_rename')
-        snapshot = operation.pop('_proven_fingerprints')
+        snapshot = load_snapshot(operation)
         for label, root in (('folder', Path(operation['delete_path'])), ('admin', Path(operation['admin']))):
             observed = fingerprint(root, writable=True)
             # Our own rename changes only the checkout directory's ctime.
@@ -919,34 +854,11 @@ class DeliveredWorktrees:
             self.checkpoint('during_delete')
             shutil.rmtree(deleting)
         self.checkpoint('after_folder_deleted')
-        private_admin = snapshot_path(operation).with_suffix('.admin')
-        if not os.path.lexists(private_admin) and admin.exists():
-            expected = operation.get('admin_gitdir', str(source / '.git'))
-            try:
-                current = (admin / 'gitdir').read_text().strip()
-            except FileNotFoundError:
-                current = None
-            if current == expected:
-                info = admin.lstat()
-                if [info.st_dev, info.st_ino] != operation['admin_identity']:
-                    retained = private_admin.with_suffix('.unverified-admin')
-                    raise SyncwheelError('administration identity changed; preserve it with '
-                        + shlex.join(['mv', '-T', '--no-clobber', '--', str(admin), str(retained)]) + '; then syncwheel gc --apply --delivered')
-                try:
-                    self.operation_lock(operation)
-                except (SyncwheelError, OSError) as exc:
-                    raise SyncwheelError('administration still belongs to this operation; ask any foreign lock owner to release it, then '
-                        + shlex.join(['git', 'worktree', 'lock', '--reason', operation['lock'], str(source)])
-                        + '; then syncwheel gc --apply --delivered') from exc
-                if (admin / 'gitdir').read_text().strip() == expected:
-                    private_admin.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    self.rename_retirement_folder(admin, private_admin)
-                    self.checkpoint('after_admin_rename')
-        if os.path.lexists(private_admin):
-            if not stat.S_ISDIR(private_admin.lstat().st_mode):
-                raise SyncwheelError('private administration is not a directory; preserve it before retrying gc --apply --delivered')
-            self.checkpoint('during_admin_delete')
-            shutil.rmtree(private_admin)
+        if admin.exists():
+            info = admin.lstat()
+            if [info.st_dev, info.st_ino] != operation['admin_identity']:
+                raise SyncwheelError('administration identity changed during deletion')
+            shutil.rmtree(admin)
         self.checkpoint('after_admin_deleted')
         self.append_retirement_event(DELETED, {'operation': operation['operation']}, operation['operation'] + ':deleted')
         self.checkpoint('after_deleted')
@@ -962,7 +874,7 @@ class DeliveredWorktrees:
         days = section.get('grace_days', self.grace_days())
         operations = self.operations(self.api.load_ledger_events(self.root, self.manifest_path))
         existing = [operation for operation in operations.values() if operation['state'] not in {'restored', 'deleted', 'closed_absent'}]
-        selected = lambda operation: not lanes or operation.get('lane') in lanes or operation.get('restored_selection') in lanes
+        selected = lambda operation: not lanes or operation.get('lane') in lanes
         with self.deferred_process_checks(), self.service.governed_worktree_registry_lock():
             registry, _ = self.service.load_governed_worktree_registry()
             persist = self.service.governed_worktree_registry_cas_persister(registry)

@@ -135,7 +135,7 @@ class DeferredLifecycleReviewTest(unittest.TestCase):
         stages += [('restore', stage) for stage in ('before_restore_move', 'after_restore_move', 'before_restore_unlock', 'after_restore_unlock')]
         stages += [('check', stage) for stage in ('before_delete_rename', 'after_delete_rename', 'after_final_stat')]
         stages += [('delete', stage) for stage in ('after_delete_started', 'during_delete',
-                   'inside_rmtree', 'after_folder_deleted', 'after_admin_rename', 'during_admin_delete', 'inside_admin_rmtree', 'after_admin_deleted')]
+                   'inside_rmtree', 'after_folder_deleted', 'after_admin_deleted')]
         for action, stage in stages:
             with self.subTest(action=action, stage=stage):
                 c = fixtures.DeliveredTest(); c.setUp()
@@ -160,16 +160,14 @@ def checkpoint(name):
         Path({str(marker)!r}).touch()
         os.kill(os.getpid(), signal.SIGSTOP)
 api.governed_worktree_cleanup_checkpoint = checkpoint
-if {stage!r} in {{'inside_rmtree', 'inside_admin_rmtree'}}:
+if {stage!r} == 'inside_rmtree':
     real_unlink = os.unlink
     removed = 0
     def unlink(*args, **kwargs):
         global removed
         result = real_unlink(*args, **kwargs)
         removed += 1
-        if {stage!r} == 'inside_rmtree' and removed == 500: checkpoint('delivered_inside_rmtree')
-        if {stage!r} == 'inside_admin_rmtree' and kwargs.get('dir_fd') is not None and '.admin' in os.readlink('/proc/self/fd/' + str(kwargs.get('dir_fd'))):
-            checkpoint('delivered_inside_admin_rmtree')
+        if removed == 500: checkpoint('delivered_inside_rmtree')
         return result
     os.unlink = unlink
 if {action!r} == 'restore':
@@ -252,7 +250,7 @@ class RetirementSnapshotReviewTest(unittest.TestCase):
         self.assertFalse(file.is_relative_to(Path(first['admin'])))
         c.engine.restore_retired(first['operation'], apply=True)
         self.assertFalse(file.exists())
-        second = c.aside(grace=0, selected=[first['operation']])
+        second = c.aside(grace=0)
         result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
         self.assertEqual(result['failures'], [], result); self.assertEqual(len(result['deleted']), 1)
         self.assertFalse(snapshot_path(second).exists())
@@ -292,7 +290,7 @@ class RetirementSnapshotReviewTest(unittest.TestCase):
         self.assertTrue(snapshot_path(operation).exists())
         result = c.engine.restore_retired(operation['operation'], apply=True)
         self.assertTrue(result['already_restored']); self.assertFalse(snapshot_path(operation).exists())
-        operation = c.aside(grace=0, selected=[operation['operation']])
+        operation = c.aside(grace=0)
         def stop_deleted(stage):
             if stage == 'delivered_after_deleted': raise RuntimeError('interrupted after durable deletion')
         with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop_deleted):
@@ -308,11 +306,9 @@ class RetirementSnapshotReviewTest(unittest.TestCase):
         restored = json.loads(c.cli('worktree', 'restore-retired', operation['operation'], '--apply', '--json'))
         self.assertTrue(restored['reattached']); self.assertTrue(path.exists())
         saved = api.load_governed_worktree_registry(c.repo)[0]['lanes'][0]
-        self.assertGreater(saved['lease_expires_at'], lane['lease_expires_at'])
-        self.assertEqual({key: value for key, value in saved.items() if key != 'lease_expires_at'},
-                         {key: value for key, value in lane.items() if key != 'lease_expires_at'})
+        self.assertEqual(saved, lane)
         status = api.governed_worktree_lane_status(c.repo, c.manifest, saved)
-        self.assertIsNone(status['code'])
+        self.assertEqual(status['code'], 'expired')
         self.assertTrue(path.exists())
 
 
@@ -795,7 +791,7 @@ class DeferredFingerprintTest(unittest.TestCase):
             info = root.stat(); dev = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
             host = [(dev, '/', '/')]
             self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root), '/workspace')]), {str(root)})
-            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root.parent), '/workspace')]), set())
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root.parent), '/workspace')]), {str(root)})
             self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, str(root / 'child'), '/workspace')]), {str(root)})
             self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/')]), set())
-            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/host')]), set())
+            self.assertEqual(processes.namespace_mount_users([str(root)], host, [(dev, '/', '/host')]), {str(root)})

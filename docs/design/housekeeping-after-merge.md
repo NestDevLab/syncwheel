@@ -73,9 +73,7 @@ fetches delivery targets into a disposable repository without changing local ref
 
 Delivery needs the exact merged PR head and base, with its merge reachable from
 the updated delivery target. Successful local merge receipts remain usable when
-the forge is unavailable. Ancestry alone is insufficient. A branch other than the PR head branch must
-have commits beyond its recorded lane base or known branch creation tip; an
-unknown start holds, and simply opening a branch at a delivered tip is insufficient. Foreign owners/locks,
+the forge is unavailable. Ancestry alone is insufficient. Foreign owners/locks,
 active coordination, process use, tracked or untracked changes reported by Git,
 Git operations in progress and initialized submodules hold phase 1.
 
@@ -112,16 +110,9 @@ reattach the recorded branch only if its tip is unchanged and it is not checked
 out elsewhere, then release the own lock. Otherwise retain detached HEAD and
 report `reattached: false`. Refuse an occupied original path. Preserve the current
 files, index, administration and shared stash; undo only this operation's own
-HEAD/reflog changes. Before unlocking, record durable retention in the lifecycle
-ledger and renew the lane's normal lease for compatibility with older executors.
-The lease is not the retention mechanism: even if it expires again, restored
-lanes, desks and plain worktrees stay protected from expiry, automatic preflights
-and bulk delivered retirement, including after edits, commits or amendments.
-Only an explicitly named `worktree release <lane> --apply` or
-`gc --apply --delivered --lane <lane>` ends retention. For a desk or plain checkout,
-the displayed operation ID can be used as the named gc selector. Previews list
-these subjects as kept and print the applicable release command. Registry
-records are matched by lane generation or desk identity, never just by path.
+HEAD/reflog changes. The saved lane lease is preserved, including an expired
+lease. Restore itself runs no expiry cleanup; subsequent ordinary cleanup or
+mutating preflights can still select that lane under the existing expiry policy.
 External changes, including expiration by Git GC, are not rewound or
 reconstructed. No recovery refs or reflog anchors are created.
 
@@ -135,38 +126,24 @@ only that option accepts 0. Clock rollback cannot qualify an operation.
 
 After the grace period, preview lists what will be deleted now. One strict
 content check, only in phase 2, compares the recorded folder/admin stat data
-(device, inode, mode, size, mtime and ctime), without hashing every file. Content,
-HEAD and other administration entries stay strict. The initial administration
-comparison excludes directory times, `index` and `logs/HEAD`: normal Git GC,
-reflog expiry and status refresh them. Instead, prove index entries equal HEAD
-and reflog objects remain reachable. The final pass compares every entry,
-including those exclusions, against the freshly proved observation. Any other
+(device, inode, mode, size, mtime and ctime), without hashing every file. Any
 change holds, names changed paths and prints restore instructions. Process and
 lock checks run again. Unknown administration entries, unique pseudoref/reflog
 objects, worktree refs/configuration, nested repositories, hidden index edits,
-initialized submodules and valuable ignored files hold. Files with clean/process filter drivers, `ident` or `working-tree-encoding`
-must contain exactly the bytes a checkout would write. Other files use Git's
-normalised comparison: line-ending-only differences are not compared byte for
-byte. Missing sparse paths marked skip-worktree are allowed; present hidden
-edits still hold. A normalised COMMIT_EDITMSG that is empty or matches HEAD or
-an own-reflog commit message is not a draft; strip comments and scissors text. `FETCH_HEAD` alone
+initialized submodules and valuable ignored files hold. Custom clean filters
+must leave exactly the working bytes a checkout would write. `FETCH_HEAD` alone
 never holds; sparse-checkout configuration keys are harmless. Unrelated Git
 locks do not block every worktree.
 
 Recognised caches include Python bytecode/tool caches and installed packages,
 including nested node_modules, shipped fixtures, yarn state, modern mypy SQLite
-caches (including numbered SQLite databases), ordinary pnpm workspace-state JSON
-and virtual node_modules, Vite and Prisma client output. Group nested caches under their top root.
+caches, Vite and Prisma client output. Group nested caches under their top root.
 Credential/secret/key-like names inside a real installed package are accepted
 only when the entry is no newer than installer metadata. Newer or unqualified
 entries hold and are named. `.env*`, npmrc/envrc, private `id_*` keys, databases and
 dumps always hold, even when old. Outside packages the existing private-name rules
 remain. Other newer package files are listed; age alone does not hold them.
-Symlinks are not traversed. Files a person places inside recognised node_modules
-packages or generated cache/bin/Vite/Prisma folders can be deleted in phase 2,
-including custom source files: those names are not a personal-data boundary.
-Keep personal work outside these folders, or restore the complete folder before
-any later explicit deletion.
+Symlinks are not traversed.
 
 Before the final rename to `proven-deleting`, record a pre-deletion checking
 state. Repeat the cheap stat comparison after the rename, ignoring only the root
@@ -174,15 +151,7 @@ ctime change caused by that rename. Changes hold before any deletion; both a hel
 and interrupted checking state can restore from the new path. An interrupted
 checking run requires restore before planning another retirement. Only after this
 pass record deletion started. Delete without a timeout, then remove the matching
-administration directory. Once the checkout is gone, require the administration
-identity, owned lock token and expected gitdir together. Atomically rename it to
-a private operation name next to the snapshot, outside `worktrees/`, before
-removal. After interruption finish that private directory only; a new registration
-at the old public name is never touched, even if its inode has been reused.
-Missing tokens print the native lock-and-retry command. Missing original
-administration before restore requires recovery of that complete directory;
-never recreate it from HEAD and pretend its local history has been recovered.
-A writer after this final observation can still race
+administration directory. A writer after this final observation can still race
 rmtree: no atomic filesystem snapshot or exclusion of arbitrary writers is claimed.
 Interrupted deletion only moves forward on the next explicit delivered apply; it can never restore
 partial content. This path executes no Git inside the partially deleted folder,
@@ -198,12 +167,9 @@ and repairing it, or inspecting native prune's dry run, rather than pretending
 that record-only closure completed. Pending desk releases retain their original
 recovery command. Unrelated expired lanes, registries and branches stay intact.
 
-Process checks cover cwd, root, descriptors and mappings. A foreign namespace's
-direct bind of this folder or a child holds. A bind of a parent is only visibility:
-translate actual process paths through its mount table into device/path pairs
-and hold on real matches. Untranslatable readable paths are unknown only when
-they could refer to the same device. Ordinary shared host-root mounts do not
-hold by themselves. Positive use or unusable proc data holds. Disappearing
+Process checks cover cwd, root, descriptors, mappings and foreign mount namespace
+aliases exposing this folder, a parent or child. Ordinary shared host-root mounts
+do not hold by themselves. Positive use or unusable proc data holds. Disappearing
 processes/descriptors are skipped; permission-denied observations are counted as
 limited visibility. Sequential proofs are not a filesystem-wide snapshot or
 proof that inaccessible processes are inactive.

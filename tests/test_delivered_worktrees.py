@@ -170,9 +170,9 @@ class DeliveredTest(unittest.TestCase):
         self.g(self.repo, 'worktree', 'remove', str(path))
         return path, lane, proof
 
-    def aside(self, path=None, grace=None, selected=()):
-        plan = self.engine.plan(False, grace_days=grace, selected_lanes=selected)
-        result = self.engine.retire_delivered_worktrees(plan, lanes=selected, fetch=False, delete_retired=True)
+    def aside(self, path=None, grace=None):
+        plan = self.engine.plan(False, grace_days=grace)
+        result = self.engine.retire_delivered_worktrees(plan, fetch=False, delete_retired=True)
         self.assertEqual(result['failures'], [], result)
         return result['newly_set_aside'][0]
 
