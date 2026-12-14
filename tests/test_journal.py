@@ -644,6 +644,38 @@ class JournalModeTest(unittest.TestCase):
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/journal').split()[0], remote_tip)
         self.assertNotIn('notes.txt', self.git('ls-tree', '--name-only', remote_tip).splitlines())
 
+    def test_automatic_replay_rejects_delete_then_recreate_after_remote_deletion(self):
+        (self.repo / 'notes.txt').unlink()
+        self.cli('journal', 'snapshot', '--apply')
+        (self.repo / 'notes.txt').write_text('recreated locally\n')
+        self.cli('journal', 'snapshot', '--apply')
+        head = self.git('rev-parse', 'HEAD')
+        remote_tip = self.publish_from_other_clone({}, deleted=('notes.txt',))
+        for command in ('snapshot', 'publish'):
+            with self.subTest(command=command):
+                index = (self.repo / '.git' / 'index').read_bytes()
+                result = self.cli('journal', command, '--apply', expected=2)
+                self.assertIn('conflict', result.stderr)
+                self.assertIn('notes.txt', result.stderr)
+                self.assertIn('refusing resurrection', result.stderr)
+                self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+                self.assertEqual((self.repo / '.git' / 'index').read_bytes(), index)
+                self.assertEqual((self.repo / 'notes.txt').read_text(), 'recreated locally\n')
+                self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/journal').split()[0],
+                                 remote_tip)
+
+    def test_publish_bootstraps_missing_remote_with_unpruned_tracking_ref(self):
+        head = self.git('rev-parse', 'HEAD')
+        subprocess.run(['git', '--git-dir', str(self.remote), 'update-ref', '-d',
+                        'refs/heads/journal'], check=True)
+        self.assertEqual(self.git('rev-parse', 'origin/journal'), head)
+
+        result = json.loads(self.cli('journal', 'publish', '--committed-only', '--apply').stdout)
+
+        self.assertEqual(result['pull']['relation'], 'remote-missing')
+        self.assertIsNone(result['expected_remote_tip'])
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/journal').split()[0], head)
+
     def test_publish_nothing_to_publish_never_pushes_or_moves_head(self):
         module = self.load_module()
         manifest, _ = module.load_manifest(self.repo)

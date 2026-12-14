@@ -105,6 +105,9 @@ class JournalWorkflow:
     def synchronize(self, manifest, apply=False):
         """Fetch and reconcile unpublished snapshots before recording new work."""
         plan = self.pull_plan(manifest, allow_diverged=True)
+        if plan['relation'] == 'remote-missing':
+            plan['mode'] = 'apply' if apply else 'plan'
+            return plan
         if plan['relation'] == 'diverged':
             recovery = self.recover(manifest, apply=apply)
             plan.update({'mode': 'apply' if apply else 'plan',
@@ -697,6 +700,26 @@ class JournalWorkflow:
                 )
             plan['absorbed'] = prefix
             commits = commits[len(prefix):]
+        # A delete followed by an add can cherry-pick cleanly even when the
+        # remote deleted the same path. Reject that sequence before replay so
+        # empty deletions cannot turn later additions into remote resurrection.
+        base = self.repository.command(repo_root, 'merge-base', head, tip).stdout.strip()
+        deleted = {path.decode() for path in self.repository.output_bytes(
+            repo_root, 'diff', '--name-only', '--no-renames', '--diff-filter=D',
+            '-z', base, tip,
+        ).split(b'\0') if path}
+        for commit in commits:
+            touched = {path.decode() for path in self.repository.output_bytes(
+                repo_root, 'diff-tree', '--no-commit-id', '--name-only',
+                '--no-renames', '-z', '-r', commit,
+            ).split(b'\0') if path}
+            candidates = sorted(deleted & touched)
+            restored = [path for path, entry in self.pull_tree_entries(commit, candidates).items()
+                        if entry is not None]
+            if restored:
+                raise SyncwheelError(f'journal recovery conflict at {commit}: '
+                                     + ', '.join(restored)
+                                     + '; remote deleted these paths; refusing resurrection')
         paths = {path.decode() for path in self.repository.output_bytes(repo_root, 'diff', '--name-only', '--no-renames', '-z', head, tip).split(b'\0') if path}
         for commit in commits:
             paths.update(path.decode() for path in self.repository.output_bytes(repo_root, 'diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-z', '-r', commit).split(b'\0') if path)
