@@ -370,9 +370,11 @@ class MultiRefRepairTest(unittest.TestCase):
         self.coordination.git(repo, 'push', '--no-verify', 'origin', tip + ':' + state_ref)
         return tip
 
-    def assert_recovery_message(self, error, child_tip):
+    def assert_recovery_message(self, error, child_tip, missing=False):
         self.assertIn(child_tip, str(error))
-        self.assertIn('run syncwheel handoff, then plan again', str(error))
+        recovery = ('run syncwheel handoff, then re-apply the same reviewed plan'
+                    if missing else 'run syncwheel handoff, then plan again')
+        self.assertIn(recovery, str(error))
 
     def assert_rejection_message(self, error, child_tip):
         self.assertIn('nothing was recorded', str(error))
@@ -512,9 +514,33 @@ class MultiRefRepairTest(unittest.TestCase):
                 observe.assert_not_called()
                 self.assert_rejection_message(error.exception, kwargs['new_state_tip'])
 
+    def test_repair_remote_failure_observes_old_or_new_tips(self):
+        for missing in (False, True):
+            for landed in (False, True):
+                for mixed in (False, True):
+                    with self.subTest(missing=missing, landed=landed, mixed=mixed):
+                        module, backend, kwargs, expected, new = self.repair_push_case(missing)
+                        output = ''.join(
+                            '!\t' + tip + ':' + ref + '\t' + (
+                                '[remote failure] (remote failed to report status)'
+                                if not mixed or ref == kwargs['state_ref'] else '[rejected] (atomic push failed)'
+                            ) + '\n' for ref, tip in new.items())
+                        result = subprocess.CompletedProcess([], 1, output, '')
+                        with mock.patch.object(module, 'run_authorized_push', return_value=result), \
+                                mock.patch.object(module, 'remote_ref_tips', return_value=new if landed else expected) as observe:
+                            if landed:
+                                self.assertEqual(backend.apply(**kwargs)['proof'], backend.proof)
+                            else:
+                                with self.assertRaisesRegex(module.SyncwheelError, 'outcome is unknown') as error:
+                                    backend.apply(**kwargs)
+                                self.assert_recovery_message(error.exception, kwargs['new_state_tip'], missing=missing)
+                                self.assertNotIn('nothing was recorded', str(error.exception))
+                        observe.assert_called_once_with(kwargs['repo_root'], kwargs['remote'], list(new))
+
     def test_repair_rejection_matching_does_not_invent_a_winning_writer(self):
         for missing in (False, True):
-            for reason in ('[remote rejected] (fixture policy)', '[rechazado] (información obsoleta)'):
+            for reason in ('[rejected] (fixture policy)', '[remote rejected] (fixture policy)',
+                           '[rechazado] (información obsoleta)', '[unrecognized] (fixture status)'):
                 with self.subTest(missing=missing, reason=reason):
                     module, backend, kwargs, expected, new = self.repair_push_case(missing)
                     output = ''.join('!\t' + tip + ':' + ref + '\t' + reason + '\n'
@@ -526,7 +552,12 @@ class MultiRefRepairTest(unittest.TestCase):
                         with self.assertRaises(module.SyncwheelError) as error:
                             backend.apply(**kwargs)
                     self.assertNotIn('another writer won', str(error.exception))
-                    self.assert_rejection_message(error.exception, kwargs['new_state_tip'])
+                    if reason.startswith(('[rejected]', '[remote rejected]')):
+                        self.assert_rejection_message(error.exception, kwargs['new_state_tip'])
+                    else:
+                        self.assertIn('outcome is unknown', str(error.exception))
+                        self.assert_recovery_message(error.exception, kwargs['new_state_tip'], missing=missing)
+                        self.assertNotIn('nothing was recorded', str(error.exception))
 
     def test_repair_failed_mixed_or_repeated_results_without_new_tips_are_uncertain(self):
         for missing in (False, True):

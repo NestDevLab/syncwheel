@@ -8373,7 +8373,10 @@ def coordination_repair_push(
         else:
             rows[ref].append((fields[0], fields[2]))
     complete = single_destination and not unexpected and all(len(entries) == 1 for entries in rows.values())
-    if complete and all(entries[0][0] == '!' for entries in rows.values()):
+    if complete and all(
+        entries[0][0] == '!' and entries[0][1].startswith(('[rejected]', '[remote rejected]'))
+        for entries in rows.values()
+    ):
         lease_rejected = any(
             entries[0][1] == '[rejected] (stale info)' for entries in rows.values()
         )
