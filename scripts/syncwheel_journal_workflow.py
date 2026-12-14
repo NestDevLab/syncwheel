@@ -50,7 +50,7 @@ class JournalWorkflow:
 
     def status_entries(self):
         result = self.repository.command(
-            self.repository.root, 'status', '--porcelain=v1', '-z',
+            self.repository.root, '--no-optional-locks', 'status', '--porcelain=v1', '-z',
             '--untracked-files=all', '--ignore-submodules=all', '--no-renames',
         )
         return parse_status_entries(result.stdout)
@@ -572,7 +572,7 @@ class JournalWorkflow:
 
     def recover_clean_paths(self, paths):
         repo_root = self.repository.root
-        status = self.repository.command(repo_root, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+        status = self.repository.command(repo_root, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all',
                      '--ignore-submodules=none', '--no-renames').stdout
         dirty = [entry[3:] for entry in status.split('\0') if entry]
         dirty.extend(path.decode() for path in self.repository.output_bytes(
