@@ -1230,9 +1230,9 @@ class GovernedWorktrees:
     ):
         repo_root = self.repository.root
         if lane['state'] == 'reaped' and lane.get('pending_reason') == 'ledger_pending':
-            return True, self.governed_worktree_lane_status(manifest, lane)
+            return True, self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
 
-        status = self.governed_worktree_lane_status(manifest, lane)
+        status = self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
         if status.get('code') == 'retirement_moved':
             return False, status
         lock, lock_failure = self.lock_governed_worktree_for_cleanup(lane)
@@ -1529,7 +1529,7 @@ class GovernedWorktrees:
         lane['pending_reason'] = 'ledger_pending'
         if persist:
             persist()
-        return True, self.governed_worktree_lane_status(manifest, lane)
+        return True, self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
 
     def append_governed_worktree_cleanup_event(self, lane, manifest_path=None):
         repo_root = self.repository.root
@@ -1576,7 +1576,7 @@ class GovernedWorktrees:
                     continue
                 if protect_lane and protect_lane(lane):
                     continue
-                status = self.governed_worktree_lane_status(manifest, lane)
+                status = self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
                 if (
                     status.get('path_moved')
                     and (repair_all_paths or candidate_ids is None or lane['id'] in candidate_ids)

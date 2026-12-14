@@ -1157,6 +1157,23 @@ class RetirementReviewTest(unittest.TestCase):
             self.assertIn(str(path), item['remedy'])
         self.assertTrue(Path(intent['destination']).exists())
 
+    def test_review6_unrelated_release_uses_the_explicit_manifest_for_moved_intents(self):
+        c = self.case; path = c.worktree(); c.merge(path); lane = c.lane(path)
+        def stop(stage):
+            if stage == 'delivered_after_moved_unlock': raise RuntimeError('interrupted')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+            with self.assertRaises(RuntimeError): self.retire()
+        intent = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+        ledger = c.engine.service.ledger
+        real = ledger.load_ledger_events
+        def explicit(root, manifest_path=None):
+            return real(root, manifest_path) if manifest_path == c.manifest_path else []
+        with mock.patch.object(ledger, 'load_ledger_events', side_effect=explicit):
+            released, status = c.engine.service.reap_governed_worktree_lane(c.manifest, lane, manifest_path=c.manifest_path)
+        self.assertFalse(released)
+        self.assertEqual(status['code'], 'retirement_moved')
+        self.assertTrue(Path(intent['destination']).exists())
+
     def test_review6_relative_git_pointer_repairs_or_returns_unchanged(self):
         c = self.case; path = c.worktree(); c.merge(path)
         admin = c.g(path, 'rev-parse', '--absolute-git-dir')
