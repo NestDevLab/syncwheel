@@ -595,6 +595,7 @@ def build_parser(commands, version):
         parents=[common],
     )
     gc_p.add_argument('-F', '--no-fetch', dest='fetch', action='store_false')
+    gc_p.add_argument('--delivered', action='store_true', help='apply only branch-preserving delivered worktree retirement')
     gc_p.add_argument('-a', '--apply', action='store_true')
     gc_p.add_argument('-j', '--json', action='store_true')
     gc_p.add_argument(
@@ -1386,8 +1387,8 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_stack_land'],
         commands['command_stack_merge_pr'],
         commands['command_worktree_release'],
-        commands['command_gc'],
     ), mutates='apply', manifest_mutates='apply')
+    register((commands['command_gc'],), mutates='apply')
     register((commands['command_worktree_retire_copy'],), mutates='apply')
     register((
         commands['command_coordination_claims_backfill'],

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "name": "NestDevLab/syncwheel",
-  "version": "0.53.22",
+  "version": "0.54.0",
   "provides": [
     {
       "type": "skills",

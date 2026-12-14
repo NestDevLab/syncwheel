@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.54.0
+
+- Add exact-PR delivered worktree retirement through `gc`, preserving branches and
+  remote refs across ordinary, active-active and journal repositories.
+- Report delivered candidates, holds and unknown evidence in JSON and text;
+  support delivered-only and named-lane apply, local-only evidence, old roots,
+  detached recovery, recursive submodule proofs and resumable local receipts.
+- Keep previews free of repository writes and unrelated expired lanes untouched.
+
 ## 0.53.22 - 2026-12-13
 
 - Read the Git worktree list once per governed-lane diagnosis and share that snapshot across policy, root and branch lookups. Cleanup and release continue to refresh live worktree registrations under their existing locks.

@@ -567,7 +567,7 @@ GOVERNED_WORKTREE_REAP_PENDING_REASONS = frozenset({
 })
 JOURNAL_FORBIDDEN_COMMANDS = {
     'stack', 's', 'spoke', 'int', 'i', 'publish', 'sync', 'reconcile', 'rec',
-    'resume', 'coordination', 'coord', 'handoff', 'gc', 'worktree', 'wt',
+    'resume', 'coordination', 'coord', 'handoff', 'worktree', 'wt',
     'plan', 'pl', 'manifest', 'm', 'channel', 'ch',
 }
 
@@ -7287,9 +7287,18 @@ def governed_worktree_lane_status(repo_root, manifest, lane, now=None, manifest_
 
 
 def governed_worktree_diagnostics(repo_root, manifest, manifest_path=None):
-    return _governed_worktrees(repo_root).governed_worktree_diagnostics(
-        manifest, manifest_path,
-    )
+    diagnostics = _governed_worktrees(repo_root).governed_worktree_diagnostics(manifest, manifest_path)
+    if any(event.get('type') == 'github_pr_merge_receipt'
+           for event in load_ledger_events(repo_root, manifest_path)):
+        from types import SimpleNamespace
+        from syncwheel_delivered import DeliveredWorktrees
+        delivered = DeliveredWorktrees(SimpleNamespace(**globals()), repo_root, manifest, manifest_path).plan(False)
+        candidates = {c['lane'] for c in delivered['candidates']}
+        for lane in diagnostics['lanes']:
+            if lane.get('id') and lane['id'] in candidates:
+                lane['code'] = 'delivered'
+                lane['remedy'] = f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; add --apply to retire and keep the branch"
+    return diagnostics
 
 
 def governed_worktree_warning_lines(repo_root, manifest, manifest_path=None):
@@ -10117,7 +10126,7 @@ def backup_branch_records(repo_root):
 
 
 def coordination_gc_plan(
-    repo_root, manifest, fetch=True, state_info=None, implicit=False, stack_scope=None,
+    repo_root, manifest, fetch=True, state_info=None, implicit=False, stack_scope=None, exclude_branches=None,
 ):
     config = coordination_config(manifest)
     if not config or config.get('mode') != 'active-active':
@@ -10155,6 +10164,8 @@ def coordination_gc_plan(
     for tombstone in tombstones:
         stack_id = tombstone.get('stack')
         branch = tombstone.get('branch')
+        if branch in (exclude_branches or set()):
+            continue
         ref = coordination_tombstone_ref(tombstone)
         closed_at = parse_coordination_timestamp(tombstone.get('closed_at'))
         label = f'{stack_id or branch or "unknown"}'
@@ -10221,6 +10232,8 @@ def coordination_gc_plan(
         backups = []
     worktree_branches = set(worktrees)
     for index, backup in enumerate(backups):
+        if backup['branch'] in (exclude_branches or set()):
+            continue
         if lease_active:
             skipped.append(f"{backup['branch']}: a local coordination lease is active")
             continue
@@ -10249,7 +10262,7 @@ def coordination_gc_candidate_key(candidate):
 
 
 def coordination_gc_candidate_is_current(
-    repo_root, manifest, candidate, fetch, state_info, implicit=False, stack_scope=None,
+    repo_root, manifest, candidate, fetch, state_info, implicit=False, stack_scope=None, exclude_branches=None,
 ):
     refreshed = coordination_gc_plan(
         repo_root,
@@ -10257,7 +10270,7 @@ def coordination_gc_candidate_is_current(
         fetch=fetch,
         state_info=None if fetch else state_info,
         implicit=implicit,
-        stack_scope=stack_scope,
+        stack_scope=stack_scope, exclude_branches=exclude_branches,
     )
     target = coordination_gc_candidate_key(candidate)
     return any(
@@ -10272,9 +10285,11 @@ def coordination_gc_note_skip(plan, candidate):
 
 
 def run_coordination_gc(
-    repo_root, manifest, apply=False, fetch=True, state_info=None, implicit=False, stack_scope=None,
+    repo_root, manifest, apply=False, fetch=True, state_info=None, implicit=False, stack_scope=None, exclude_branches=None,
 ):
     scope = {'implicit': implicit, 'stack_scope': stack_scope}
+    if exclude_branches:
+        scope['exclude_branches'] = exclude_branches
     plan = coordination_gc_plan(repo_root, manifest, fetch=fetch, state_info=state_info, **scope)
     if not apply or not plan['enabled']:
         return plan
@@ -10326,47 +10341,52 @@ def run_coordination_gc(
 def command_gc(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
-    governed_candidates = governed_worktree_cleanup_candidates(repo_root, manifest)
+    from syncwheel_delivered import DeliveredWorktrees
+    from types import SimpleNamespace
+    engine = DeliveredWorktrees(SimpleNamespace(**globals()), repo_root, manifest, manifest_path)
+    if args.apply:
+        _manifest_storage.load_repaired_ledger_events(repo_root, manifest_path)
+    delivered = engine.plan(fetch=args.fetch)
+    journal = manifest.get('repository_mode') == 'journal'
+    only_delivered = journal or getattr(args, 'delivered', False)
+    governed_candidates = [] if only_delivered else governed_worktree_cleanup_candidates(repo_root, manifest)
+    delivered_ids = set(delivered['protected_lanes'])
+    delivered_ids.update(p.get('lane') for p in delivered.get('pending', []))
+    governed_candidates = [c for c in governed_candidates if c['id'] not in delivered_ids]
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
-    candidate_ids = None
     if named_lanes:
-        eligible = {lane['id'] for lane in governed_candidates}
-        diagnostics = {
-            lane['id']: lane
-            for lane in governed_worktree_diagnostics(repo_root, manifest, manifest_path)['lanes']
-            if lane.get('id')
-        }
-        refused = []
-        for lane_id in named_lanes:
-            if lane_id in eligible:
-                continue
-            lane = diagnostics.get(lane_id)
-            refused.append(
-                f'{lane_id} [{lane["code"] or "active"}]' if lane else f'{lane_id} [unknown]'
-            )
+        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', [])}
+        refused = set(named_lanes) - eligible
         if refused:
-            raise SyncwheelError(
-                'gc --lane names lanes that are not cleanup candidates: '
-                + ', '.join(refused)
-                + '; inspect them with syncwheel status, or use worktree release <lane>'
-            )
-        governed_candidates = [lane for lane in governed_candidates if lane['id'] in named_lanes]
-        candidate_ids = set(named_lanes)
+            diagnostics = {lane['id']: lane for lane in governed_worktree_diagnostics(
+                repo_root, manifest, manifest_path)['lanes'] if lane.get('id')}
+            labels = [f'{name} [{diagnostics[name]["code"] or "active"}]' if name in diagnostics
+                      else f'{name} [unknown]' for name in named_lanes if name in refused]
+            raise SyncwheelError('gc --lane names lanes that are not cleanup candidates: '
+                                 + ', '.join(labels)
+                                 + '; inspect them with syncwheel status, or use worktree release <lane>')
+        governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
+        for category in ('candidates', 'held', 'unknown', 'pending'):
+            delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes]
+    delivered_result = engine.apply(delivered, lanes=named_lanes, fetch=args.fetch) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
-        reconcile_governed_worktrees(
-            repo_root,
-            manifest,
-            manifest_path,
-            candidate_ids=candidate_ids,
-        )
-        if args.apply else {'reaped': [], 'failures': []}
+        reconcile_governed_worktrees(repo_root, manifest, manifest_path,
+                                    candidate_ids={c['id'] for c in governed_candidates})
+        if args.apply and governed_candidates else {'reaped': [], 'failures': []}
     )
-    # A gc that names its lanes removes only those lanes; other local
-    # artifacts are reported, never removed.
-    plan = run_coordination_gc(
-        repo_root, manifest, apply=args.apply and not named_lanes, fetch=args.fetch,
-    )
+    if only_delivered:
+        plan = {'enabled': False, 'candidates': [], 'skipped': ['delivered worktrees only']}
+    else:
+        plan = run_coordination_gc(repo_root, manifest, apply=False, fetch=False)
+        # A delivered worktree retains its branch, including when a tombstone also matches.
+        delivered_branches = set(delivered['protected_branches'])
+        delivered_branches.update(c.get('branch') for c in delivered.get('pending', []))
+        plan['candidates'] = [c for c in plan['candidates'] if c.get('branch') not in delivered_branches]
+        if args.apply and not named_lanes:
+            plan = run_coordination_gc(repo_root, manifest, apply=True, fetch=args.fetch,
+                                       exclude_branches=delivered_branches)
     plan['applied'] = bool(args.apply)
+    plan['delivered_worktrees'] = {**delivered, **delivered_result}
     plan['governed_worktrees'] = governed_worktree_diagnostics(repo_root, manifest, manifest_path)
     plan['governed_worktree_candidates'] = governed_candidates
     plan['governed_worktree_reaped'] = governed_result['reaped']
@@ -10374,21 +10394,21 @@ def command_gc(args):
     if args.json:
         print(json.dumps(plan, indent=2))
     else:
-        if not plan['enabled']:
-            print('gc: active-active coordination is not enabled')
-        if governed_result['reaped']:
-            print(f"gc: reaped {len(governed_result['reaped'])} governed lane(s)")
-        elif governed_candidates:
-            for lane in governed_candidates:
-                print(f"gc: governed lane {lane['id']} [{lane['code']}] ({lane['path']})")
-        elif not plan['candidates']:
-            print('gc: no eligible local worktrees, branches, or backups')
-        else:
-            for candidate in plan['candidates']:
-                print(f"gc: {candidate['type']} {candidate.get('branch') or candidate.get('path')}")
-            if not args.apply:
-                print('gc: dry-run; pass --apply to remove eligible local artifacts')
-    return 1 if governed_result['failures'] else 0
+        print('gc: delivered_worktrees (' + delivered['forge_evidence'] + ')')
+        for category in ('candidates', 'held', 'unknown'):
+            print(f"  {category}: {len(delivered[category])}")
+            for item in delivered[category]:
+                print(f"    {item['path']}: {item.get('code', 'delivered')}; "
+                      + item.get('remedy', 'gc --apply --delivered retains the branch'))
+        for lane in governed_candidates:
+            print(f"gc: governed lane {lane['id']} [{lane['code']}] ({lane['path']})")
+        for candidate in plan['candidates']:
+            print(f"gc: {candidate['type']} {candidate.get('branch') or candidate.get('path')}")
+        print(f"gc: retired {len(delivered_result['retired'])} delivered worktree(s); "
+              f"reaped {len(governed_result['reaped'])} governed lane(s)")
+        if not args.apply:
+            print('gc: dry-run; pass --apply to retire eligible local artifacts')
+    return 1 if governed_result['failures'] or delivered_result['failures'] else 0
 
 
 def command_handoff(args):
@@ -22047,6 +22067,19 @@ def main():
         or (desk_release and not args.apply)
     )
     try:
+        if args.func == command_gc:
+            # Local retirement owns its locks and ledger; startup convergence must
+            # not write manifests, reconcile foreign lanes, or change journal data.
+            args.repo = args.repo or os.environ.get(ENV_REPO)
+            SYNCWHEEL_OWNS_REF_MOVES = bool(args.apply)
+            SYNCWHEEL_REF_AUTH_REPO = resolve_repo_root(args.repo)
+            diagnostic_scope = _READONLY_DIAGNOSTICS.set(not args.apply)
+            authorization_scope = _EXPLICIT_REF_AUTHORIZATION.set(bool(args.apply))
+            try:
+                return command_gc(args)
+            finally:
+                _EXPLICIT_REF_AUTHORIZATION.reset(authorization_scope)
+                _READONLY_DIAGNOSTICS.reset(diagnostic_scope)
         if args.func == command_repo_acceptance:
             return command_repo_acceptance(args)
         if args.func in {command_worktree_policy, command_actor_recovery}:
