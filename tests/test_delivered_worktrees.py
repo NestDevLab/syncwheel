@@ -778,11 +778,13 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
         for absent in (False, True):
             with self.subTest(absent=absent):
                 path = self.worktree('desk-' + str(absent))
-                self.merge(path)
+                proof = self.merge(path)
                 desk = self.register_desk(path)
+                earlier_events = api.load_ledger_events(self.repo, self.manifest_path)
                 if absent:
                     self.g(self.repo, 'worktree', 'remove', str(path))
                 refs = self.g(self.repo, 'show-ref')
+                remote = self.g(self.remote, 'show-ref')
                 before = self.snapshot()
                 plan = self.engine.plan(False)
                 self.candidate(path, plan)
@@ -791,10 +793,96 @@ engine.retire_delivered_worktrees(engine.plan(False), fetch=False)
                 self.assertEqual(result['failures'], [])
                 self.assertFalse(path.exists())
                 self.assertEqual(self.g(self.repo, 'show-ref'), refs)
+                self.assertEqual(self.g(self.remote, 'show-ref'), remote)
                 self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['desks'], [foreign_record])
+                terminal = result['retired'][0]
+                self.assertEqual(terminal['desk'], desk)
+                self.assertEqual(terminal['reason'], 'delivered')
+                self.assertTrue(terminal['branch_kept'])
+                self.assertEqual(terminal['folder_already_absent'], absent)
+                self.assertEqual(api.load_ledger_events(self.repo, self.manifest_path)[:len(earlier_events)], earlier_events)
+                before_retry = self.snapshot()
                 self.assertEqual(self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)['retired'], [])
+                self.assertEqual(self.snapshot(), before_retry)
                 self.assertTrue(foreign.exists())
                 self.assertEqual(foreign_bytes(), protected)
+
+    def test_registered_desk_retirement_preserves_completed_release_receipt_and_recovery_refs(self):
+        historical = self.worktree('historical-desk')
+        record = self.register_desk(historical)
+        lifecycle = api._desk_lifecycle(self.repo)
+        stack = {'id': record['stack'], 'branch': record['branch']}
+        args = SimpleNamespace(apply=False, reason='fixture preservation', legacy_worktree=None)
+        plan = lifecycle.release(args, self.manifest, self.manifest_path, stack, lambda: None)
+        args.apply, args.plan_digest, args.confirm_writers_stopped = True, plan['planDigest'], True
+        released = lifecycle.release(args, self.manifest, self.manifest_path, stack, lambda: None)
+        self.assertEqual(released['status'], 'released')
+        receipt = lifecycle.intent_directory() / (plan['planDigest'] + '.json')
+        original_receipt = receipt.read_bytes()
+        for absent in (False, True):
+            with self.subTest(absent=absent):
+                path = self.worktree('next-desk-' + str(absent))
+                self.merge(path)
+                self.register_desk(path)
+                if absent:
+                    self.g(self.repo, 'worktree', 'remove', str(path))
+                refs = self.g(self.repo, 'show-ref')
+                result = self.engine.retire_delivered_worktrees(self.engine.plan(False), fetch=False)
+                self.assertEqual(result['failures'], [])
+                self.assertEqual(len(result['retired']), 1)
+                self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['desks'], [])
+                self.assertEqual(receipt.read_bytes(), original_receipt)
+                self.assertEqual(self.g(self.repo, 'show-ref'), refs)
+                for ref in plan['recoveryRefs'].values():
+                    self.g(self.repo, 'rev-parse', '--verify', ref)
+
+    def test_absent_desk_without_delivery_or_available_parent_keeps_its_record(self):
+        path = self.worktree('undelivered-desk')
+        desk = self.register_desk(path)
+        self.g(self.repo, 'worktree', 'remove', str(path))
+        before = self.snapshot()
+        plan = self.engine.plan(False)
+        held = next(i for i in plan['held'] if i['path'] == str(path))
+        self.assertEqual(held['code'], 'delivery_unknown')
+        self.assertTrue(held['remedy'])
+        self.assertEqual(self.engine.retire_delivered_worktrees(plan, fetch=False)['retired'], [])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['desks'], [desk])
+        second = self.worktree('unmounted-desk', path=path.parent / 'volume' / 'desk')
+        self.merge(second)
+        second_record = self.register_desk(second)
+        self.g(self.repo, 'worktree', 'remove', str(second))
+        second.parent.rename(self.tmp / 'unavailable-volume')
+        before = self.snapshot()
+        plan = self.engine.plan(False)
+        held = next(i for i in plan['held'] if i['path'] == str(second))
+        self.assertEqual(held['code'], 'parent_unavailable')
+        self.assertTrue(held['remedy'])
+        self.assertEqual(self.engine.retire_delivered_worktrees(plan, fetch=False)['retired'], [])
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn(second_record, api.load_governed_worktree_registry(self.repo)[0]['desks'])
+
+    def test_absent_desk_moved_locked_and_prunable_registrations_are_held(self):
+        import shutil
+        path = self.worktree('registered-desk')
+        self.merge(path)
+        desk = self.register_desk(path)
+        moved = path.parent / 'moved-desk'
+        self.g(self.repo, 'worktree', 'move', str(path), str(moved))
+        for state in ('moved', 'locked', 'prunable'):
+            with self.subTest(state=state):
+                if state == 'locked':
+                    self.g(self.repo, 'worktree', 'lock', '--reason', 'foreign', str(moved))
+                    shutil.rmtree(moved)
+                elif state == 'prunable':
+                    self.g(self.repo, 'worktree', 'unlock', str(moved))
+                before = self.snapshot()
+                plan = self.engine.plan(False)
+                held = next(i for i in plan['held'] if i['path'] == str(path))
+                self.assertEqual(held['code'], 'registration_present')
+                self.assertEqual(self.engine.retire_delivered_worktrees(plan, fetch=False)['retired'], [])
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(api.load_governed_worktree_registry(self.repo)[0]['desks'], [desk])
 
     def test_registered_desk_partial_match_and_pending_release_hold(self):
         path = self.worktree()
