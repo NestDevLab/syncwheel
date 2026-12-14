@@ -316,12 +316,31 @@ pushes one state child under one state-ref lease. Only the selected managed tips
 change; `changed_refs` stays empty and the parent's snapshot, digest, claims,
 tombstones and unselected tips remain unchanged. No code ref is pushed.
 
+For state-only repair, if a push landed or may have landed, the error names its
+child state tip: run `syncwheel handoff`, then plan again. Only one porcelain
+rejection per pushed ref proves that nothing was recorded; seeing the old tip
+alone does not. A proven lease rejection with a rival tip reports another writer
+winning. Successful pushes continue to post-verification. After a failed push
+without proof of rejection, matching new tips for every written ref also allow
+post-verification; otherwise the error reports the observed state and any
+verification failure.
+With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
+
+A fast-forwarded managed ref and a remotely deleted managed ref cannot currently
+be repaired while both are pending: batch FF refuses missing refs, and scalar
+missing-ref restore refuses the other drift. There is no combined repair for
+that situation.
+
+Joint plan/apply requires **0.53.25**. Reading the repaired state and publishing
+stacks afterwards are tested down to **0.47.10**; claims backfill and scalar
+repair on that state are tested with **0.53.22**. Versions before 0.47.10 are
+unverified.
+
 Single-ref plans, digests and evidence retain schema 1. Multi-ref plans use
 schema 2 with ordered `repairedRefs` and a `refProofs` map; their evidence uses
-schema 2 with a `refs` map and scope `repair-evidence-set:v2`. Older versions
-cannot apply these plans. Earlier state readers treat the new evidence as
-opaque: they can read the unchanged outer state format but do not validate the
-multi-ref proofs. Supporting readers validate version 2 evidence strictly only
+schema 2 with a `refs` map and scope `repair-evidence-set:v2`. Versions before 0.53.25
+cannot apply these plans. Tested older readers treat the new evidence as opaque
+and do not validate multi-ref proofs. Supporting readers validate version 2 evidence strictly only
 in scope `repair-evidence-set:v2`. Evidence carried into another scope by an
 older writer is inert history: it remains readable and is never used as proof
 for that publication. Current writers remove or replace inherited set evidence;
@@ -333,7 +352,8 @@ When coordination state still owns a ref that was deleted remotely, use
 to remain actively declared and absent and the recorded commit object to exist
 locally. Apply records a durable intent, then atomically creates that exact ref,
 publishes a successor ownership claim, and appends a child state under exact
-leases. A retry can complete an interrupted successful publication from its
+leases. After a lost reply, run `syncwheel handoff`, then re-apply the same
+reviewed plan: the retry recovers an interrupted successful publication from its
 operation token. Inactive or tombstoned refs are rejected; if any guarded ref
 or claim appears or changes, nothing is overwritten.
 

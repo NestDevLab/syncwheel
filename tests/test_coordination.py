@@ -6546,6 +6546,33 @@ with module.coordination_publication_lock(Path(repo_path)):
             plan['expectedClaimRef'], module.coordination_claim_ref(ref)
         )
 
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                rejected_child = []
+                def reject_push(repo_root, command, *args, **kwargs):
+                    self.assertIn('--porcelain', command)
+                    rejected_child.append(command[-1].split(':', 1)[0])
+                    output = (''.join('!\t' + refspec + '\t[remote rejected] (fixture policy)\n'
+                                      for refspec in command[-3:]) if confirmed else '')
+                    return subprocess.CompletedProcess(command, 1, output, 'fixture push failed')
+
+                with mock.patch.object(module, 'run_authorized_push', side_effect=reject_push):
+                    with self.assertRaises(module.SyncwheelError) as error:
+                        module.apply_coordination_repair_plan(repo, manifest, plan)
+                if confirmed:
+                    self.assertIn('missing-ref CAS was rejected without mutation', str(error.exception))
+                    self.assertIn('nothing was recorded', str(error.exception))
+                    self.assertIn('run syncwheel handoff, then plan again', str(error.exception))
+                    self.assertNotIn('child state tip', str(error.exception))
+                    self.assertNotIn(rejected_child[0], str(error.exception))
+                else:
+                    self.assertIn('outcome is unknown', str(error.exception))
+                    self.assertIn('child state tip: ' + rejected_child[0], str(error.exception))
+                    self.assertIn('re-apply the same reviewed plan', str(error.exception))
+                    self.assertNotIn('nothing was recorded', str(error.exception))
+                self.assertEqual(self.remote_state(origin)[0], parent_tip)
+                self.assertEqual(module.remote_ref_tips(repo, 'origin', [ref]), {ref: None})
+
         pushes = []
         original_push = module.run_authorized_push
 
@@ -6883,12 +6910,12 @@ with module.coordination_publication_lock(Path(repo_path)):
                 self.git(repo, 'push', '--no-verify', 'origin', refspec)
                 refs_before = self.git(repo, 'ls-remote', '--heads', 'origin').stdout
                 with mock.patch.object(module, 'run_authorized_push') as push:
-                    with self.assertRaisesRegex(module.SyncwheelError, 'non-target managed refs'):
+                    with self.assertRaisesRegex(module.SyncwheelError, 'drifted managed refs'):
                         module.coordination_repair_plan(
                             repo, fixture['manifest'], fixture['ref'],
                             module.COORDINATION_REPAIR_FAST_FORWARD_BACKEND,
                         )
-                    with self.assertRaisesRegex(module.SyncwheelError, 'non-target managed refs'):
+                    with self.assertRaisesRegex(module.SyncwheelError, 'drifted managed refs'):
                         module.apply_coordination_repair_plan(
                             repo, fixture['manifest'], fixture['plan'],
                         )
@@ -6977,7 +7004,9 @@ with module.coordination_publication_lock(Path(repo_path)):
                             publish_peer()
                         return result
 
-                with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted'):
+                message = ('coordination repair was recorded; post-push verification found guarded refs differing from the reviewed tips'
+                           if boundary == 'post-cas' else 'guarded refs drifted')
+                with self.assertRaisesRegex(module.SyncwheelError, message):
                     module.apply_coordination_repair_plan(
                         repo, fixture['manifest'], fixture['plan'], backend=RacingBackend(),
                     )
@@ -7085,7 +7114,10 @@ with module.coordination_publication_lock(Path(repo_path)):
                 )
                 return result
 
-        with self.assertRaisesRegex(module.SyncwheelError, 'guarded refs drifted'):
+        with self.assertRaisesRegex(
+            module.SyncwheelError,
+            'coordination repair was recorded; post-push verification found guarded refs differing from the reviewed tips',
+        ):
             module.apply_coordination_repair_plan(
                 after['repo'],
                 after['manifest'],
@@ -7163,14 +7195,18 @@ with module.coordination_publication_lock(Path(repo_path)):
                 return result
 
         with self.assertRaisesRegex(
-            module.SyncwheelError, 'already owned by another coordination domain'
-        ):
+            module.SyncwheelError, 'managed refs owned by another coordination domain'
+        ) as error:
             module.apply_coordination_repair_plan(
                 fixture['repo'],
                 fixture['manifest'],
                 fixture['plan'],
                 backend=OwnershipRaceBackend(),
             )
+
+        self.assertIn('was recorded', str(error.exception))
+        self.assertIn('post-push verification', str(error.exception))
+        self.assertNotIn('before', str(error.exception))
 
         accepted_tip, accepted = self.remote_state(fixture['origin'])
         self.assertNotEqual(accepted_tip, fixture['parent_tip'])

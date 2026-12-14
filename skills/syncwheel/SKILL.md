@@ -198,8 +198,10 @@ repair` is the family of named remedies, always plan-first then `--apply --plan-
 | A state was published before 0.42.2 and carries the legacy manifest-digest form | `--freeze-backend state-digest-migration` (or let the next publish/push/compose migrate it automatically) |
 
 Multi-ref plans and evidence use schema 2; single-ref schema 1 remains unchanged.
-Older readers treat set evidence as opaque, but older executors cannot apply
-set plans. Strict evidence validation applies only in scope
+Joint plan/apply needs 0.53.25. Reading repaired state and publishing stacks
+afterwards are tested down to 0.47.10; claims backfill and scalar repair on it
+with 0.53.22. These older readers do not validate set evidence; versions before
+0.47.10 are unverified. Older executors cannot apply set plans. Strict evidence validation applies only in scope
 `repair-evidence-set:v2`. Under another scope, evidence inherited from an older
 writer is inert history: it neither invalidates the state nor authorizes the
 publication. Current writers remove or replace inherited set evidence. Backfill
