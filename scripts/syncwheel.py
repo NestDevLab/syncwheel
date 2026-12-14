@@ -8562,7 +8562,7 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
             kwargs['repo_root'], kwargs['manifest'], command, kwargs['remote'],
             {kwargs['state_ref']: kwargs['expected_state_tip']},
             {kwargs['state_ref']: kwargs['new_state_tip']}, kwargs['state_ref'], 'state',
-            verification=kwargs.get('verification'), coordination=kwargs['coordination'],
+            verification=kwargs.get('verification'), coordination=kwargs.get('coordination'),
         )
         return {'proof': self.proof, 'stateOnly': True}
 
@@ -8644,7 +8644,7 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
             {kwargs['state_ref']: kwargs['new_state_tip'],
              repaired_ref: repaired_tip, claim_ref: new_claim_tip},
             kwargs['state_ref'], 'missing-ref',
-            verification=kwargs.get('verification'), coordination=kwargs['coordination'],
+            verification=kwargs.get('verification'), coordination=kwargs.get('coordination'),
         )
         return {'proof': self.proof, 'atomicCreate': True}
 
