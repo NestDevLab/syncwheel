@@ -8375,13 +8375,14 @@ class CoordinationRepairVerification:
                    if self.recorded else 'coordination repair outcome is unknown: current state')
         raise self.error(f'{message} {observed_tip} does not contain our child')
 
-    def observe(self, action, *args, **kwargs):
+    @contextlib.contextmanager
+    def observation(self):
         try:
-            observed = action(*args, **kwargs)
+            yield
+        except CoordinationRepairRecoveryError:
+            raise
         except SyncwheelError:
             raise self.unavailable() from None
-        self.check_state(observed.get(self.state_ref))
-        return observed
 
     def changed(self, detail):
         return self.error(f'coordination repair was recorded; subsequent post-verification found {detail}')
@@ -8397,7 +8398,9 @@ def coordination_repair_verify_observations(
     if phase == 'postflight':
         verification = verification or CoordinationRepairVerification(
             repo_root, remote, state_ref, expected_state_tip, coordination, missing=label == 'missing-ref')
-        observed = verification.observe(remote_ref_tips, repo_root, remote, refs)
+        with verification.observation():
+            observed = remote_ref_tips(repo_root, remote, refs)
+        verification.check_state(observed.get(state_ref))
         try:
             # Fetch objects only: the ownership reader must not update tracking refs.
             states = git(repo_root, 'ls-remote', '--heads', remote,
@@ -8434,12 +8437,13 @@ def coordination_repair_recovery_error(
     )
 
 
+@contextlib.contextmanager
 def coordination_repair_with_recovery(
-    child_tip, action, *args, recovery='run syncwheel handoff, then plan again', **kwargs,
+    child_tip, *, recovery='run syncwheel handoff, then plan again',
 ):
     """Keep the prepared child and recovery step visible after an uncertain push."""
     try:
-        return action(*args, **kwargs)
+        yield
     except CoordinationRepairRecoveryError:
         raise
     except SyncwheelError as exc:
@@ -8503,7 +8507,9 @@ def coordination_repair_push(
         raise coordination_repair_recovery_error(
             f'coordination repair {label} CAS was rejected without mutation'
         )
-    observed = verification.observe(remote_ref_tips, repo_root, remote, list(new_refs))
+    with verification.observation():
+        observed = remote_ref_tips(repo_root, remote, list(new_refs))
+    verification.check_state(observed.get(state_ref))
     if all(observed.get(ref) == tip for ref, tip in new_refs.items()):
         return
     raise verification.error('coordination repair was recorded; outcome is unknown: written refs changed after the push')
@@ -8815,12 +8821,15 @@ def apply_coordination_multi_repair_plan(repo_root, manifest, plan, backend=None
     child_tip = create_coordination_state_commit(repo_root, child, previous['tip'])
     verification = CoordinationRepairVerification(repo_root, config['remote'], plan['stateRef'], child_tip, config)
     result = backend.apply(**arguments, manifest=manifest, new_state_tip=child_tip, verification=verification)
-    observed = verification.observe(backend.observe, repo_root, config['remote'], [plan['stateRef'], *plan['guardedRefs']])
+    with verification.observation():
+        observed = backend.observe(repo_root, config['remote'], [plan['stateRef'], *plan['guardedRefs']])
+    verification.check_state(observed.get(plan['stateRef']))
     if any(observed.get(ref) != tip for ref, tip in plan['guardedRefs'].items()):
         raise verification.changed('guarded refs drifted after the push')
-    coordination_repair_with_recovery(child_tip, backend.postflight, **{**arguments, 'expected_state_tip': child_tip, 'verification': verification})
-    verified = coordination_repair_with_recovery(child_tip, coordination_state_from_commit, repo_root, child_tip, config['id'])
-    parents = coordination_repair_with_recovery(child_tip, git, repo_root, 'rev-list', '--parents', '-n', '1', child_tip).stdout.split()
+    with coordination_repair_with_recovery(child_tip):
+        backend.postflight(**{**arguments, 'expected_state_tip': child_tip, 'verification': verification})
+        verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
+        parents = git(repo_root, 'rev-list', '--parents', '-n', '1', child_tip).stdout.split()
     if verified != child or parents[1:] != [previous['tip']]:
         raise coordination_repair_recovery_error('coordination repair post-verification failed: invalid multi-ref child state', child_tip)
     return {'status': 'repaired', 'state_tip': child_tip, 'parent_state': previous['tip'],
@@ -9158,35 +9167,35 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
     )
     recovery = ('run syncwheel handoff, then re-apply the same reviewed plan'
                 if missing_ref_repair else 'run syncwheel handoff, then plan again')
-    post_check = functools.partial(coordination_repair_with_recovery, child_tip, recovery=recovery)
     post_error = functools.partial(coordination_repair_recovery_error, child_tip=child_tip, recovery=recovery)
     expected_post_refs = dict(plan['guardedRefs'])
     if missing_ref_repair:
         expected_post_refs[plan['repairedRef']] = plan['expectedRecordedTip']
-    observed = verification.observe(backend.observe,
-        repo_root, config['remote'], [plan['stateRef'], *expected_post_refs]
-    )
+    with verification.observation():
+        observed = backend.observe(repo_root, config['remote'], [plan['stateRef'], *expected_post_refs])
+    verification.check_state(observed.get(plan['stateRef']))
     drifted = {
         ref: (tip, observed.get(ref)) for ref, tip in expected_post_refs.items()
         if observed.get(ref) != tip
     }
     if drifted:
         raise verification.changed('guarded refs drifted after the push')
-    post_check(backend.postflight,
-        verification=verification,
-        repo_root=repo_root,
-        coordination=config,
-        remote=config['remote'],
-        state_ref=plan['stateRef'],
-        expected_state_tip=child_tip,
-        guarded_refs=expected_post_refs,
-        repaired_ref=plan['repairedRef'],
-        repaired_tip=plan['expectedRecordedTip'],
-        claim_ref=plan.get('expectedClaimRef'),
-        expected_claim_tip=(child.get('claims') or {}).get(plan['repairedRef']),
-    )
-    verified = post_check(coordination_state_from_commit, repo_root, child_tip, config['id'])
-    git_parent = post_check(git, repo_root, 'rev-parse', f'{child_tip}^').stdout.strip()
+    with coordination_repair_with_recovery(child_tip, recovery=recovery):
+        backend.postflight(
+            verification=verification,
+            repo_root=repo_root,
+            coordination=config,
+            remote=config['remote'],
+            state_ref=plan['stateRef'],
+            expected_state_tip=child_tip,
+            guarded_refs=expected_post_refs,
+            repaired_ref=plan['repairedRef'],
+            repaired_tip=plan['expectedRecordedTip'],
+            claim_ref=plan.get('expectedClaimRef'),
+            expected_claim_tip=(child.get('claims') or {}).get(plan['repairedRef']),
+        )
+        verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
+        git_parent = git(repo_root, 'rev-parse', f'{child_tip}^').stdout.strip()
     if (
         git_parent != previous['tip']
         or verified['parent_state'] != previous['tip']
@@ -9240,12 +9249,13 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
             or evidence.get('claimCommit') != claim_tip
         ):
             raise post_error('coordination repair post-verification failed: invalid missing-ref evidence')
-        post_check(complete_coordination_publication,
-            repo_root,
-            resolved_manifest_path,
-            operation,
-            {'state_tip': child_tip, 'status': 'published'},
-        )
+        with coordination_repair_with_recovery(child_tip, recovery=recovery):
+            complete_coordination_publication(
+                repo_root,
+                resolved_manifest_path,
+                operation,
+                {'state_tip': child_tip, 'status': 'published'},
+            )
     repaired = {
         'status': 'repaired',
         'state_tip': child_tip,
@@ -9266,9 +9276,10 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
         resolved_manifest_path = (
             Path(manifest_path) if manifest_path else repo_root / '.syncwheel' / 'manifest.json'
         )
-        post_check(record_coordination_state_digest_heal,
-            repo_root, resolved_manifest_path, config, plan, child_tip
-        )
+        with coordination_repair_with_recovery(child_tip, recovery=recovery):
+            record_coordination_state_digest_heal(
+                repo_root, resolved_manifest_path, config, plan, child_tip
+            )
     return repaired
 
 

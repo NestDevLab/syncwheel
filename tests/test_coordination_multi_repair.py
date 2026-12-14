@@ -626,6 +626,30 @@ class MultiRefRepairTest(unittest.TestCase):
                         repo, fixture['manifest'], replanned)['status'], 'repaired')
                 self.assertEqual(tips(repo, 'origin', [recorded['ref']])[recorded['ref']], recorded['changed'])
 
+    def test_repair_recovery_context_preserves_causes_without_double_wrapping(self):
+        module = self.coordination.load_module()
+        original = module.SyncwheelError('fixture failure')
+        child = '2' * 40
+        with self.assertRaises(module.SyncwheelError) as error:
+            with module.coordination_repair_with_recovery(child):
+                raise original
+        wrapped = error.exception
+        self.assertIs(wrapped.__cause__, original)
+        self.assertEqual(str(wrapped).count('child state tip: ' + child), 1)
+        self.assertEqual(str(wrapped).count('run syncwheel handoff, then plan again'), 1)
+        with self.assertRaises(module.SyncwheelError) as repeated:
+            with module.coordination_repair_with_recovery(child):
+                raise wrapped
+        self.assertIs(repeated.exception, wrapped)
+        self.assertIs(repeated.exception.__cause__, original)
+        verification = module.CoordinationRepairVerification(
+            self.coordination.tmp, 'origin', 'refs/heads/syncwheel/state/fixture', child, {})
+        with self.assertRaises(module.SyncwheelError) as observed:
+            with verification.observation():
+                raise wrapped
+        self.assertIs(observed.exception, wrapped)
+        self.assertIs(observed.exception.__cause__, original)
+
     def repair_push_case(self, missing):
         module = self.coordination.load_module()
         state_ref = 'refs/heads/syncwheel/state/fixture'
