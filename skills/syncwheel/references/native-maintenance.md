@@ -13,13 +13,17 @@ or integrity changes. Verify the exact candidate and required forge checks, then
 merge normally with the expected head pinned and required reviews satisfied.
 See the [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/main/docs/github-pr-merge.md#review-evidence-and-formal-review-gates).
 
-Install the exact merged revision using the existing package manager or artifact
-installer. For agent resources, use Agentwheel from the workspace that already
-owns the target runtime paths. Its effective revision provider must be native Git
-for this maintenance route; retain reason, journal, CAS and commit verification.
+Install the exact merged revision using the package manager or artifact installer
+declared for the target. For agent resources, use the configured distribution
+workspace that already owns the runtime paths. If Agentwheel is that manager,
+use its existing workspace; this skill does not require or install Agentwheel.
+Use native Git for revision capture in this maintenance route, without invoking
+the installed Syncwheel CLI, provider or hooks. Retain reason, journal, CAS and
+commit verification through the selected workflow's documented controls. If it
+cannot preserve a required control, report that gap before installation.
 A different checkout or profile is not permission to take over runtime ownership.
-Qualify the installer in an isolated fixture, including its subprocess trace,
-then inspect an intended-only plan before applying to the authorized owner.
+Qualify the selected installer in an isolated fixture, including its subprocess
+trace, then inspect an intended-only plan before applying to the authorized owner.
 
 Verify installed version, source pin and module/resource bytes. Run the smoke in
 an isolated user/repository fixture and compare protected settings, manifests,

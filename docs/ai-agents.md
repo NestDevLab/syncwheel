@@ -33,9 +33,12 @@ retains its own authorization boundary. A merge preference never widens authorit
 Explicitly authorized native maintenance follows [its separate procedure](native-maintenance.md)
 without invoking the installed CLI or revision provider for this preflight.
 
-Assign an independent reviewer subagent through the environment's authored role
-routing. Record its identity, reviewed full SHA, verdict, findings and validation;
-the writer cannot approve its own work. Resolve findings, request review of the
+Assign an independent reviewer through the repository's documented review process.
+Use an agent supported by the environment or a human reviewer. If the environment
+declares an authored role-routing contract, follow it; Syncwheel does not supply
+or require an external role catalog or harness launcher. Record the reviewer's
+identity, reviewed full SHA, verdict, findings and validation; the writer cannot
+approve its own work. Resolve findings, request review of the
 new delta and pin the resulting verdict to the final SHA. If the reviewer becomes
 unavailable, explicitly reassign that bounded review and preserve the prior record.
 Do not treat an old verdict as approval of a new head.

@@ -21,6 +21,13 @@ without the installed CLI, revision provider or transitive hooks. Preserve the
 managed lanes and follow [native maintenance delivery](references/native-maintenance.md).
 This exception does not change application authority or server rules.
 
+## External integrations
+
+Use the target repository's declared review and installation capabilities.
+Examples of role routing or artifact managers apply only where those integrations
+are configured; they are not dependencies installed by this skill. No external
+role catalog, fixed role-to-harness mapping or launcher is assumed.
+
 ## Independent review and merge
 
 Follow the [agent instructions](https://github.com/NestDevLab/syncwheel/blob/main/docs/ai-agents.md#independent-review-and-merge) for authority preflight, independent reviewer assignment and exact-head delivery. The [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/main/docs/github-pr-merge.md#review-evidence-and-formal-review-gates) describes the shared policy and its default of no exceptions.
