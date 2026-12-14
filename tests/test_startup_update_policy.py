@@ -96,6 +96,7 @@ class StartupUpdatePolicyTest(unittest.TestCase):
         self.assert_off_has_no_refresh()
 
     def test_notify_and_auto_from_real_settings_reuse_valid_cache(self):
+        (self.root / 'VERSION').write_text('1.0.0\n')
         status = {'update_available': True, 'install_root': str(self.root), 'install_kind': 'script',
                   'current_version': '1.0.0', 'latest_version': '2.0.0', 'recommended_command': 'fixture self update'}
         for mode in ('notify', 'auto'):
@@ -119,6 +120,69 @@ class StartupUpdatePolicyTest(unittest.TestCase):
                 else:
                     update.assert_called_once_with(fetch=True)
                     self.assertIn('syncwheel auto-updated', output.getvalue())
+
+    def test_upgraded_install_refreshes_cache_and_unchanged_version_reuses_it(self):
+        self.write_settings('notify')
+        (self.root / 'VERSION').write_text('0.53.25\n')
+        cached = {'install_root': str(self.root), 'install_kind': 'script',
+                  'current_version': '0.53.22', 'latest_version': '0.53.24',
+                  'update_available': True, 'recommended_command': 'fixture self update'}
+        refreshed = {**cached, 'current_version': '0.53.25',
+                     'latest_version': '0.53.25', 'update_available': False}
+        self.state.write_text(json.dumps({'last_checked_epoch': int(time.time()), 'status': cached}))
+        output = io.StringIO()
+        with mock.patch.object(self.module, 'detect_syncwheel_install', return_value={
+                'install_root': str(self.root), 'kind': 'script'}), \
+             mock.patch.object(self.module, 'collect_self_update_status', return_value=refreshed) as collect, \
+             mock.patch.object(self.module, 'save_update_state', wraps=self.module.save_update_state) as save, \
+             mock.patch.object(self.module.urllib.request, 'urlopen', side_effect=AssertionError('unexpected network')), \
+             mock.patch.object(self.module, 'git', side_effect=AssertionError('unexpected git')), \
+             contextlib.redirect_stderr(output):
+            self.module.maybe_handle_startup_update_policy(SimpleNamespace(command='plan'))
+            collect.assert_called_once_with(fetch=True)
+            save.assert_called_once()
+            self.assertEqual(json.loads(self.state.read_text())['status'], refreshed)
+            saved = self.state.read_bytes()
+            collect.reset_mock()
+            save.reset_mock()
+            self.module.maybe_handle_startup_update_policy(SimpleNamespace(command='plan'))
+            collect.assert_not_called()
+            save.assert_not_called()
+            self.assertEqual(self.state.read_bytes(), saved)
+        self.assertNotIn('NOTICE: syncwheel update available', output.getvalue())
+
+    def test_cache_refresh_after_downgrade_and_offline_upgrade(self):
+        for installed, cached_version in (('0.53.22', '0.53.25'), ('0.53.26', '0.53.22')):
+            for offline in (False, True):
+                with self.subTest(installed=installed, offline=offline):
+                    self.write_settings('notify')
+                    cached = {'install_root': str(self.root), 'install_kind': 'uv-tool',
+                              'current_version': cached_version, 'latest_version': cached_version,
+                              'update_available': False}
+                    self.state.write_text(json.dumps({'last_checked_epoch': int(time.time()), 'status': cached}))
+                    output = io.StringIO()
+                    with mock.patch.object(self.module, 'detect_syncwheel_install', return_value={
+                            'install_root': str(self.root), 'kind': 'uv-tool'}), \
+                         mock.patch.object(self.module, 'package_metadata_version', return_value=installed), \
+                         mock.patch.object(self.module, 'uv_tool_source', return_value='fixture'), \
+                         mock.patch.object(self.module, 'remote_version_url', return_value='https://example.invalid/VERSION'), \
+                         mock.patch.object(self.module, 'fetch_remote_version', return_value='0.53.26') as fetch, \
+                         mock.patch.object(self.module.urllib.request, 'urlopen', side_effect=AssertionError('unexpected network')), \
+                         contextlib.redirect_stderr(output):
+                        if offline:
+                            fetch.side_effect = self.module.SyncwheelError('fixture offline')
+                        self.module.maybe_handle_startup_update_policy(SimpleNamespace(command='plan'))
+                        status = json.loads(self.state.read_text())['status']
+                        self.assertEqual(status['current_version'], installed)
+                        self.assertEqual(status['latest_version'], installed if offline else '0.53.26')
+                        self.assertEqual(status['update_available'], not offline and installed != '0.53.26')
+                        if offline:
+                            self.assertEqual(status['reason'], 'fixture offline')
+                            self.assertNotIn('NOTICE: syncwheel update available', output.getvalue())
+                        saved = self.state.read_bytes()
+                        self.module.maybe_handle_startup_update_policy(SimpleNamespace(command='plan'))
+                        fetch.assert_called_once()
+                        self.assertEqual(self.state.read_bytes(), saved)
 
     def test_self_commands_skip_automatic_policy_even_with_invalid_settings(self):
         self.settings.write_text('{invalid')

@@ -306,9 +306,11 @@ its correspondence with managed tips only in scope `repair-evidence-set:v2`;
 post-verification checks the exact child.
 
 Single-ref schema 1 plans and evidence are unchanged, including their digest
-calculation. Existing state schemas remain readable by earlier versions, which
-treat repair evidence as opaque and cannot validate the new proof map. Their
-single-ref apply protocol rejects version 2 plans. An older claims-backfill
+calculation. Joint plan/apply requires 0.53.25. Reading repaired state and
+publishing stacks afterwards are tested down to 0.47.10; claims backfill and
+scalar repair on it with 0.53.22. These older readers do not validate the new
+evidence; versions before 0.47.10 are unverified. The old single-ref apply
+protocol rejects version 2 plans. An older claims-backfill
 writer can carry version 2 evidence into its differently scoped child. Supporting
 readers treat that inherited field as inert history, without validating it as a
 current proof or using it to authorize an operation. This keeps such children
@@ -316,6 +318,21 @@ readable and permits subsequent publications and scalar repairs. Current
 publications build fresh state, scalar repairs and backfill remove inherited set
 evidence, and multi-ref repair replaces it with a freshly checked proof. Backfill
 validates its child before pushing; the original proof stays in its repair parent.
+
+A fast-forward drift and a remotely deleted managed ref cannot be repaired while
+both remain pending. A batch cannot include missing-ref restoration, and that
+scalar restoration refuses other drift; this protocol has no combined remedy.
+
+Uncertain state-only pushes and failed verification identify the child state
+tip: run `syncwheel handoff`, then plan again. A single porcelain rejection for
+every pushed ref proves nothing was recorded; observing the old tip does not.
+Only an exact stale-lease rejection with a rival tip reports another writer
+winning. Exit code 0 always continues to post-verification. Failed pushes without
+proof of rejection also continue if every written ref has its new tip; mismatched
+or unavailable observations report the observed state and any verification
+failure. For missing-ref restore after a lost reply, run `syncwheel handoff`, then re-apply the same reviewed plan
+to recover the publication from its operation token.
+With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
 
 ### Recorded control-manifest digest forms
 
