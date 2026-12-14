@@ -931,8 +931,11 @@ exception remains in its existing reference.
 Delivered retirement binds unfinished intents to exact heads, branches,
 generations and Git administration. Never reuse a completed terminal to retire a
 reopened path. Preserve nested repositories, worktree-local rewritten refs and
-HEAD-reflog-only commits. A current-user process visibility failure holds cleanup;
-other-user visibility limits are reported once per run. Plain Git removal is
+HEAD-reflog-only commits with durable recovery refs unless the kept branch's
+reflog already retains them. Submodule reflogs need external recovery. Permission
+denied for any user's process is reported once per run as limited visibility;
+disappearing process/descriptor observations are skipped. Positive use and an
+unusable `/proc` hold cleanup. Plain Git removal is
 preferred. Force is limited to Git's submodule refusal with renewed proofs, and
 the result records it. A remaining unregistered folder needs explicit recovery;
 do not remove it with a raw recursive-delete fallback.

@@ -168,18 +168,26 @@ remedies. Default delivery targets use `canonical_remote`, as stacks do. A live
 lane on a different PR head branch is held until its lease timestamp expires.
 
 Any unproven nested `.git` entry holds, including inside ignored dependency and
-cache directories. Worktree-specific `refs/rewritten/*`, as well as worktree and
+cache directories. A bare repository signature (`HEAD`, `objects`, `refs`) is
+also checked there. Worktree-specific `refs/rewritten/*`, as well as worktree and
 bisect refs, must be preserved. Commits reachable only from the worktree HEAD
-reflog are held until anchored; this also applies to submodules. A failed Git
+reflog are anchored automatically before removal and recorded in
+`reflog_recovery_refs` in the durable receipt. Commits already retained by the
+kept branch's own reflog need no extra anchor, including amended or rebased
+predecessors. Anchoring failures hold. Submodule administration is removed with
+the worktree, so its branch reflogs do not count as retained history: reflog-only
+submodule commits still require external recovery before retirement. A failed Git
 worktree enumeration is unknown, never evidence that a folder is unregistered.
 
-Process checks cover cwd, root and open file descriptors. Current-user processes
-that cannot be inspected hold as `in_use_unknown`, except those that have exited.
-An unusable `/proc` also holds. Inaccessible processes of other users do not hold;
-their distinct count is reported once per run in `process_visibility` and text.
-This is a visibility limit, not proof that those processes are inactive.
+Process checks cover cwd, root and open file descriptors. Permission-denied
+observations for any user do not hold; their distinct process count is reported
+once per run as `process_visibility.unreadable_processes` and in text. The
+existing `unreadable_other_users` field counts its foreign-user subset. A process
+or descriptor that disappears during the scan is skipped. A positive match
+holds, and an unusable `/proc` holds as `in_use_unknown`. Limited visibility is
+not proof that inaccessible processes are inactive.
 
-Before removal, repeat cheap status and process checks. Release Syncwheel's own
+Before removal, repeat cheap status, ignored-file and process checks. Release Syncwheel's own
 Git worktree lock and first try plain `git worktree remove`, preserving Git's
 native dirt and foreign-lock checks. Force is allowed only after Git specifically
 refuses submodule removal, with another full proof under the owned lock and a
@@ -195,3 +203,9 @@ items still run. If Git removed registration but left a folder, the dedicated
 reconciling that folder before retrying. No raw directory deletion is attempted.
 Automatic gc in sync/publish conservatively excludes locally evidenced delivered
 branches from tombstone and backup deletion, without resuming completed intents.
+
+Every gc caller also consults local merge facts and branch-kept terminal
+receipts, even when no worktree record remains. Later gc runs preserve these
+branches and exclude them from tombstone and backup deletion. Path observations
+use lossless decoding; an individual planning error holds that item while other
+items remain observable.

@@ -696,6 +696,7 @@ def run(cmd, cwd=None, check=True, input_text=None, env=None, authorize=True):
         cwd=cwd,
         input=input_text,
         text=True,
+        errors='surrogateescape',
         capture_output=True,
         env=process_env,
     )
@@ -10399,12 +10400,15 @@ def run_coordination_gc(
 
 
 def delivered_branch_exclusions(repo_root, manifest, manifest_path):
-    from syncwheel_delivered import receipt_evidence
-    evidence = receipt_evidence(load_ledger_events(repo_root, manifest_path))
+    from syncwheel_delivered import TERMINAL, receipt_evidence
+    events = load_ledger_events(repo_root, manifest_path)
+    evidence = receipt_evidence(events)
+    kept = {e['payload']['branch'] for e in events if e.get('type') == TERMINAL
+            and e.get('payload', {}).get('branch_kept') is True and e['payload'].get('branch')}
     tips = git(repo_root, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads/').stdout
     stacks = {s['branch']: s for s in manifest.get('stacks', [])}
     base = manifest.get('defaults', {}).get('base_branch')
-    return {branch for line in tips.splitlines() for branch, tip in [line.split(' ', 1)]
+    return kept | {branch for line in tips.splitlines() for branch, tip in [line.split(' ', 1)]
             if any(e.get('head') == tip and e.get('base') == (stacks.get(branch, {}).get('target_branch') or base)
                    for e in evidence)}
 
@@ -10491,7 +10495,8 @@ def command_gc(args):
         plan = {'enabled': False, 'candidates': [], 'skipped': ['delivered worktrees only']}
     else:
         # Delivered branches never enter legacy tombstone or backup deletion.
-        delivered_branches = set(delivered['protected_branches'])
+        delivered_branches = delivered_branch_exclusions(repo_root, manifest, manifest_path)
+        delivered_branches.update(delivered['protected_branches'])
         delivered_branches.update(c.get('branch') for c in delivered.get('pending', []))
         if args.apply and not named_lanes:
             plan = run_coordination_gc(repo_root, manifest, apply=True, fetch=args.fetch,
@@ -10510,8 +10515,8 @@ def command_gc(args):
     else:
         print('gc: delivered_worktrees (' + delivered['forge_evidence'] + ')')
         visibility = plan['delivered_worktrees'].get('process_visibility', {})
-        if visibility.get('unreadable_other_users'):
-            print(f"gc: visibility limited: {visibility['unreadable_other_users']} other-user process(es) could not be inspected")
+        if visibility.get('unreadable_processes'):
+            print(f"gc: visibility limited: {visibility['unreadable_processes']} process(es) could not be inspected")
         for category in ('candidates', 'held', 'unknown'):
             print(f"  {category}: {len(delivered[category])}")
             for item in delivered[category]:

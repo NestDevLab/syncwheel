@@ -177,6 +177,9 @@ Delivery hints appear in a separate `delivery_hint` field. They do not replace
 health codes, recovery remedies or admission gates. A lane on a different merged
 PR head branch remains held while its lease is valid, independently of expiry
 policy. Reopened lane generations cannot inherit an older cleanup's timestamp
-exception. Inaccessible current-user processes and missing process visibility
-hold destructive cleanup; inaccessible other-user processes are counted as a
-reported visibility limitation.
+exception. Permission-denied process observations for any user are counted as
+limited visibility without holding cleanup. Disappearing processes/descriptors
+are skipped; a positive match or unusable `/proc` holds. Reflog-only commits are
+anchored before removal unless the kept branch's reflog already retains them;
+submodule reflogs require external recovery. Later gc runs retain branches
+covered by branch-kept receipts even after their worktree records are gone.

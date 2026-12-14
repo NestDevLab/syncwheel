@@ -306,7 +306,7 @@ class RetirementReviewTest(unittest.TestCase):
         c.g(path, 'add', 'private')
         c.g(path, 'commit', '-qm', 'private', env=OLD)
         c.g(path, 'checkout', '-q', 'feature', env=OLD)
-        self.assertIn('head_reflog_recovery_required', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+        self.assertTrue(c.candidate(path)['reflog_commits'])
         second = c.worktree('submodule')
         child = c.submodule(second)
         c.merge(second)
@@ -435,6 +435,233 @@ class RetirementReviewTest(unittest.TestCase):
         self.assertTrue(any(i['head'] == first['head'] for i in facts))
 
 
+    def test_review3_kept_branch_survives_two_real_gc_calls_with_old_tombstone(self):
+        c = self.case
+        config = {'mode': 'active-active', 'remote': 'origin', 'gc': {
+            'worktree_grace_days': 0, 'backup_retention_days': 30, 'backup_keep': 9}}
+        real = api.run_coordination_gc
+        for delivered_first in (False, True):
+            with self.subTest(delivered_first=delivered_first):
+                path = c.worktree('kept-' + str(delivered_first))
+                proof = c.merge(path)
+                c.g(c.repo, 'push', '-q', 'origin', path.name)
+                state = {'tip': proof['mergeCommit'], 'state': {'tombstones': [{
+                    'stack': 'gone', 'branch': path.name, 'remote_tip': proof['head'], 'reason': 'merged',
+                    'closed_at': '2020-01-01T00:00:00Z'}]}}
+                def run(root, manifest, **kwargs):
+                    return real(root, manifest, **{**kwargs, 'state_info': state})
+                remote = c.g(c.remote, 'show-ref')
+                with mock.patch.object(api, 'coordination_config', return_value=config), \
+                     mock.patch.object(api, 'remote_ref_tips', return_value={'refs/heads/' + path.name: proof['head']}), \
+                     mock.patch.object(api, 'run_coordination_gc', side_effect=run):
+                    first = c.command_gc('apply', *(['delivered'] if delivered_first else []))
+                    self.assertEqual(len(first['delivered_worktrees']['retired']), 1)
+                    for flags in (('apply',), ('apply', 'delivered'), ('apply',)):
+                        result = c.command_gc(*flags)
+                        self.assertEqual(result.get('applied_candidates', []), [])
+                        self.assertEqual(c.g(c.repo, 'rev-parse', path.name), proof['head'])
+                        self.assertEqual(c.g(c.remote, 'show-ref'), remote)
+
+    def test_review3_sync_and_publish_pass_delivery_exclusions_to_real_gc(self):
+        c = self.case
+        path = c.worktree('kept')
+        proof = c.merge(path)
+        c.g(c.repo, 'worktree', 'remove', str(path))
+        c.g(c.repo, 'push', '-q', 'origin', path.name)
+        config = {'mode': 'active-active', 'remote': 'origin', 'gc': {
+            'worktree_grace_days': 0, 'backup_retention_days': 30, 'backup_keep': 9}}
+        state = {'tip': proof['mergeCommit'], 'state': {'tombstones': [{
+            'stack': 'gone', 'branch': path.name, 'remote_tip': proof['head'], 'reason': 'merged',
+            'closed_at': '2020-01-01T00:00:00Z'}]}}
+        real = api.run_coordination_gc
+        def run(root, manifest, **kwargs):
+            return real(root, manifest, **{**kwargs, 'fetch': False, 'state_info': state})
+        with contextlib.ExitStack() as patches:
+            replacements = {
+                'coordination_config': config, 'coordination_is_active': True,
+                'coordination_remote_is_reachable': True, 'validate_manifest': {'errors': []},
+                'integration_sync_report': {}, 'reconcile_actions': [],
+                'integration_commit_diagnostics': [], 'collect_repo_snapshot': {},
+                'pending_coordination_publications': [], 'pending_coordination_publication_for_scope': None,
+                'resolve_pending_coordination_publications': None, 'local_manifest_projection_is_convergent': True,
+                'begin_coordination_publication': {'expected_coordination_state_tip': None, 'operation_token': 'fixture'},
+                'coordinated_publish': {'state_tip': 'fixture', 'status': 'published'},
+                'complete_coordination_publication': None, 'print_reconcile_report': None,
+            }
+            for name, value in replacements.items():
+                patches.enter_context(mock.patch.object(api, name, return_value=value))
+            patches.enter_context(mock.patch.object(api, 'remote_ref_tips', return_value={'refs/heads/kept': proof['head']}))
+            calls = patches.enter_context(mock.patch.object(api, 'run_coordination_gc', side_effect=run))
+            for command in ('sync', 'publish'):
+                with self.subTest(command=command), contextlib.redirect_stdout(io.StringIO()):
+                    args = api.build_parser().parse_args([command, '--no-fetch', '--repo', str(c.repo)])
+                    args.git_args = []
+                    self.assertEqual(getattr(api, 'command_' + command)(args), 0)
+                    self.assertIn('kept', calls.call_args.kwargs['exclude_branches'])
+                    self.assertEqual(c.g(c.repo, 'rev-parse', 'kept'), proof['head'])
+            self.assertEqual(calls.call_count, 2)
+
+    def test_review3_amend_rebase_and_detached_experiment_preserve_reflog_commits(self):
+        c = self.case
+        for method in ('amend', 'rebase', 'detached'):
+            with self.subTest(method=method):
+                path = c.worktree('reflog-' + method)
+                original = c.g(path, 'rev-parse', 'HEAD')
+                if method == 'amend':
+                    c.g(path, 'commit', '-q', '--amend', '-m', 'amended', env=OLD)
+                elif method == 'rebase':
+                    (c.repo / 'upstream').write_text('upstream')
+                    c.g(c.repo, 'add', 'upstream'); c.g(c.repo, 'commit', '-qm', 'upstream')
+                    c.g(path, 'rebase', '-q', 'main', env=OLD)
+                else:
+                    c.g(path, 'checkout', '-q', '--detach', env=OLD)
+                    (path / 'experiment').write_text('private experiment')
+                    c.g(path, 'add', 'experiment'); c.g(path, 'commit', '-qm', 'experiment', env=OLD)
+                    original = c.g(path, 'rev-parse', 'HEAD')
+                    c.g(path, 'checkout', '-q', path.name, env=OLD)
+                c.merge(path)
+                plan = c.engine.plan(False)
+                item = c.candidate(path, plan)
+                self.assertEqual(bool(item['reflog_commits']), method == 'detached')
+                result = self.retire(plan)
+                self.assertEqual(result['failures'], [])
+                terminal = next(i for i in result['retired'] if i['path'] == str(path))
+                if method == 'detached':
+                    ref = terminal['reflog_recovery_refs'][original]
+                    self.assertEqual(c.g(c.repo, 'rev-parse', ref), original)
+                else:
+                    self.assertIn(original, c.g(c.repo, 'reflog', 'show', '--format=%H', path.name).splitlines())
+                c.g(c.repo, 'cat-file', '-e', original + '^{commit}')
+
+    def test_review3_failed_reflog_anchor_holds_and_releases_owned_lock(self):
+        c = self.case
+        path = c.worktree()
+        c.g(path, 'checkout', '-q', '--detach', env=OLD)
+        (path / 'experiment').write_text('keep')
+        c.g(path, 'add', 'experiment'); c.g(path, 'commit', '-qm', 'experiment', env=OLD)
+        c.g(path, 'checkout', '-q', path.name, env=OLD); c.merge(path)
+        with mock.patch.object(c.engine.service, 'ensure_governed_worktree_recovery_ref', side_effect=api.SyncwheelError('fixture failure')):
+            result = self.retire()
+        self.assertEqual(result['failures'][0]['code'], 'head_reflog_recovery_required')
+        self.assertTrue(path.exists())
+        self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+        self.assertEqual(self.retire()['failures'], [])
+
+    def test_review3_missing_folder_stack_lock_is_a_hold(self):
+        c = self.case
+        path, lane, _ = c.missing_lane()
+        registry, _ = api.load_governed_worktree_registry(c.repo)
+        registry['lanes'][0]['target'] = 'selected'
+        api.save_governed_worktree_registry(c.repo, registry)
+        before = c.snapshot()
+        with mock.patch.object(api, 'coordination_profile', return_value=({}, {'locks': {'selected': {}}})):
+            plan = c.engine.plan(False)
+        self.assertIn('stack_locked', [i['code'] for i in plan['held'] if i['path'] == str(path)])
+        self.assertEqual(c.snapshot(), before)
+
+    def test_review3_submodule_branch_reflog_is_not_retained_with_the_parent(self):
+        c = self.case
+        path = c.worktree()
+        child = c.submodule(path)
+        c.g(child, 'config', 'user.name', 'Fixture')
+        c.g(child, 'config', 'user.email', 'fixture@example.invalid')
+        c.g(child, 'checkout', '-q', 'main')
+        original = c.g(child, 'rev-parse', 'HEAD')
+        c.g(child, 'commit', '-q', '--amend', '-m', 'amended module')
+        c.g(child, 'push', '-q', '--force', 'origin', 'main')
+        c.g(path, 'add', 'module'); c.g(path, 'commit', '-qm', 'published module amendment', env=OLD)
+        c.merge(path)
+        self.assertIn(original, c.g(child, 'reflog', 'show', '--format=%H', 'main').splitlines())
+        self.assertIn('submodule_recovery_required', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+
+    def test_review3_reflog_anchor_receipt_survives_interruption(self):
+        c = self.case
+        path = c.worktree()
+        head = c.g(path, 'rev-parse', 'HEAD')
+        c.g(path, 'checkout', '-q', '--detach', env=OLD)
+        (path / 'experiment').write_text('keep')
+        c.g(path, 'add', 'experiment'); c.g(path, 'commit', '-qm', 'experiment', env=OLD)
+        experiment = c.g(path, 'rev-parse', 'HEAD')
+        c.g(path, 'checkout', '-q', '--detach', head, env=OLD)
+        c.g(c.repo, 'branch', '-D', path.name)
+        c.merge(path)
+        real = c.engine.append_retirement_event
+        def stop(kind, *args):
+            result = real(kind, *args)
+            if kind == retirement.REFLOG_ANCHORED:
+                raise RuntimeError('interrupted after durable anchor')
+            return result
+        with mock.patch.object(c.engine, 'append_retirement_event', side_effect=stop):
+            with self.assertRaises(RuntimeError): self.retire()
+        result = self.retire()
+        self.assertEqual(result['failures'], [])
+        self.assertEqual(c.g(c.repo, 'rev-parse', result['retired'][0]['recovery_ref']), head)
+        ref = result['retired'][0]['reflog_recovery_refs'][experiment]
+        self.assertEqual(c.g(c.repo, 'rev-parse', ref), experiment)
+
+    def test_review3_non_utf8_paths_and_subject_errors_do_not_abort_gc(self):
+        import os
+        c = self.case
+        broken = c.worktree('bad'); c.merge(broken)
+        good = c.worktree('good'); c.merge(good)
+        raw_path = Path(os.fsdecode(os.fsencode(c.repo / 'var/syncwheel') + b'/caf\xe9'))
+        binary = c.worktree('binary-path', path=raw_path)
+        c.merge(binary)
+        fd = os.open(os.fsencode(broken) + b'/caf\xe9', os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+        for flags in ((), ('delivered',)):
+            plan = c.command_gc(*flags)
+            self.assertIn(str(broken), [i['path'] for i in plan['delivered_worktrees']['held']])
+            self.assertIn(str(good), [i['path'] for i in plan['delivered_worktrees']['candidates']])
+            self.assertIn(str(binary), [i['path'] for i in plan['delivered_worktrees']['candidates']])
+        real = c.engine.prove_local
+        def fail(item, *args, **kwargs):
+            if item['path'] == str(broken):
+                raise OSError('fixture observation failure')
+            return real(item, *args, **kwargs)
+        with mock.patch.object(c.engine, 'prove_local', side_effect=fail):
+            plan = c.engine.plan(False)
+        self.assertIn('planning_unavailable', [i['code'] for i in plan['held'] if i['path'] == str(broken)])
+        self.assertIn(str(good), [i['path'] for i in plan['candidates']])
+        for flags in (('apply', 'delivered'), ('apply',)):
+            result = c.command_gc(*flags)
+            self.assertEqual(result['delivered_worktrees']['failures'], [])
+            self.assertTrue(broken.exists())
+        self.assertFalse(good.exists())
+        self.assertFalse(binary.exists())
+
+    def test_review3_late_ignored_files_and_nested_bare_cache_hold(self):
+        c = self.case
+        path = c.worktree(); c.merge(path)
+        def late(stage):
+            if stage == 'delivered_before_final_probe':
+                (path / 'late.secret').write_text('keep')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=late):
+            result = self.retire()
+        self.assertEqual(result['failures'][0]['code'], 'ignored_content')
+        self.assertTrue((path / 'late.secret').exists())
+        (path / 'late.secret').unlink()
+        c.g(c.repo, 'init', '--bare', '-q', str(path / 'node_modules/private.git'))
+        self.assertIn('nested_repository', [i['code'] for i in c.engine.plan(False)['held'] if i['path'] == str(path)])
+
+    def test_review3_force_proof_hold_releases_owned_lock(self):
+        c = self.case
+        path = c.worktree(); c.submodule(path); c.merge(path)
+        plan = c.engine.plan(False)
+        real = c.engine.prove_local
+        calls = 0
+        def refuse(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return retirement.hold('dirty', 'fixture refusal') if calls == 3 else real(*args, **kwargs)
+        with mock.patch.object(c.engine, 'prove_local', side_effect=refuse):
+            result = self.retire(plan)
+        self.assertEqual(result['failures'][0]['code'], 'dirty')
+        self.assertNotIn('locked', c.g(c.repo, 'worktree', 'list', '--porcelain'))
+        self.assertTrue(path.exists())
+        self.assertEqual(self.retire()['failures'], [])
+
+
 class ForgeBatchReviewTest(unittest.TestCase):
     def graph(self):
         sha = 'a' * 40
@@ -500,6 +727,32 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
         import syncwheel_retire_copy as processes
         return processes.inspect_lane_users(self.worktree, self.proc)
 
+    def test_review3_real_proc_unused_folder_and_real_child_cwd_or_descriptor(self):
+        import subprocess
+        import sys
+        import syncwheel_retire_copy as processes
+        # This test deliberately uses the real /proc, without the shared substitute.
+        self.assertIsNone(processes.inspect_lane_users(self.worktree)['code'])
+        file = self.worktree / 'open-file'
+        file.write_text('fixture')
+        for kind in ('cwd', 'descriptor'):
+            with self.subTest(kind=kind):
+                code = 'import sys; '
+                if kind == 'descriptor':
+                    code += 'f=open(sys.argv[1]); '
+                code += 'print("ready",flush=True); sys.stdin.read()'
+                child = subprocess.Popen([sys.executable, '-c', code, str(file)],
+                                         cwd=self.worktree if kind == 'cwd' else self.root,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(child.stdout.readline().strip(), 'ready')
+                    result = processes.inspect_lane_users(self.worktree)
+                    self.assertEqual(result['code'], 'visible_process')
+                    self.assertIn(str(child.pid), result['remedy'])
+                finally:
+                    child.communicate(timeout=10)
+        self.assertIsNone(processes.inspect_lane_users(self.worktree)['code'])
+
     def test_cwd_root_and_open_descriptors_are_checked(self):
         for name in ('cwd', 'root', 'fd/1'):
             link = self.process / name
@@ -510,7 +763,20 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
             link.unlink()
             if previous is not None: link.symlink_to(previous)
 
-    def test_current_user_unknown_foreign_count_exit_and_missing_proc(self):
+    def test_denied_cwd_does_not_hide_a_positive_root_match(self):
+        import syncwheel_retire_copy as processes
+        (self.process / 'root').unlink()
+        (self.process / 'root').symlink_to(self.worktree)
+        real = processes.os.readlink
+        def deny(path, *args, **kwargs):
+            if str(path).endswith('/cwd'):
+                raise PermissionError('fixture')
+            return real(path, *args, **kwargs)
+        with mock.patch.object(processes.os, 'readlink', side_effect=deny):
+            self.assertEqual(self.inspect()['code'], 'visible_process')
+            self.assertEqual(self.inspect()['unreadable'], {123})
+
+    def test_permission_denied_any_user_is_counted_and_missing_proc_holds(self):
         import os
         import syncwheel_retire_copy as processes
         original = processes.os.readlink
@@ -519,16 +785,16 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
                 raise PermissionError('fixture')
             return original(path, *args, **kwargs)
         with mock.patch.object(processes.os, 'readlink', side_effect=deny):
-            self.assertEqual(self.inspect()['code'], 'in_use_unknown')
+            self.assertIsNone(self.inspect()['code'])
+            self.assertEqual(self.inspect()['unreadable'], {123})
             with mock.patch.object(processes.os, 'geteuid', return_value=os.geteuid() + 1):
                 result = self.inspect()
                 self.assertIsNone(result['code'])
                 self.assertEqual(result['unreadable_others'], {123})
-            (self.process / 'stat').write_text('123 (fixture) Z 0')
             self.assertIsNone(self.inspect()['code'])
         self.assertEqual(processes.inspect_lane_users(self.worktree, self.root / 'absent')['code'], 'in_use_unknown')
 
-    def test_unreadable_current_user_root_or_descriptor_is_unknown(self):
+    def test_disappearing_process_links_and_descriptors_are_skipped(self):
         import syncwheel_retire_copy as processes
         (self.process / 'fd/0').symlink_to('/dev/null')
         real = processes.os.readlink
@@ -537,9 +803,11 @@ class ProcessVisibilityReviewTest(unittest.TestCase):
                 if str(path).endswith(suffix): raise FileNotFoundError('descriptor vanished while owner is alive')
                 return real(path, *args, **kwargs)
             with mock.patch.object(processes.os, 'readlink', side_effect=deny):
-                self.assertEqual(self.inspect()['code'], 'in_use_unknown')
+                self.assertIsNone(self.inspect()['code'])
+                self.assertEqual(self.inspect()['unreadable'], set())
         with mock.patch.object(processes.os, 'scandir', side_effect=PermissionError('unreadable descriptors')):
-            self.assertEqual(self.inspect()['code'], 'in_use_unknown')
+            self.assertIsNone(self.inspect()['code'])
+            self.assertEqual(self.inspect()['unreadable'], {123})
 
     def test_foreign_visibility_limit_is_reported_once_per_run(self):
         c = fixtures.DeliveredTest(); c.setUp(); self.addCleanup(c.doCleanups)

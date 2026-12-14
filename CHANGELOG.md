@@ -17,6 +17,11 @@
   branches, desk recovery evidence and journal content intact. Match delivery
   evidence before local probes and reuse immutable forge/target observations.
 
+- Preserve branch-kept receipts across later gc runs. Sync/publish no longer
+  delete old tombstoned branches that have a merge receipt (behaviour change).
+- Anchor worktree-only reflog commits, retain branch reflog history, tolerate
+  denied process visibility, and isolate lossless path observations and failures.
+
 ## 0.53.23 - 2026-12-14
 
 - Add explicit journal realignment for snapshots published elsewhere whose exact content is already present or superseded in remote journal history. Refuse unique snapshots, save uncommitted files as private binary patches and a backup ref, then align under the managed ref guard without pushing.

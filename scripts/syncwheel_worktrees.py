@@ -916,7 +916,7 @@ class GovernedWorktrees:
         for admin_dir in sorted(item for item in worktrees_dir.iterdir() if item.is_dir()):
             gitdir_path = admin_dir / 'gitdir'
             try:
-                raw_gitdir = gitdir_path.read_text(encoding='utf-8').strip()
+                raw_gitdir = gitdir_path.read_text(encoding='utf-8', errors='surrogateescape').strip()
             except OSError:
                 continue
             candidate = Path(raw_gitdir)
@@ -931,8 +931,8 @@ class GovernedWorktrees:
         path = Path(path).resolve(strict=False)
         admin_dir = Path(admin_dir).resolve(strict=False)
         try:
-            raw_gitdir = (admin_dir / 'gitdir').read_text(encoding='utf-8').strip()
-            head = (admin_dir / 'HEAD').read_text(encoding='utf-8').strip()
+            raw_gitdir = (admin_dir / 'gitdir').read_text(encoding='utf-8', errors='surrogateescape').strip()
+            head = (admin_dir / 'HEAD').read_text(encoding='utf-8', errors='surrogateescape').strip()
         except OSError:
             return False
         registered_gitdir = Path(raw_gitdir)

@@ -692,19 +692,13 @@ def require_no_visible_lane_users(path):
 
 
 def inspect_lane_users(path, proc_root=Path('/proc')):
-    """Inspect visible users without treating inaccessible foreign processes as safe."""
+    """Check visible process use; denied observations limit visibility, not safety."""
     path = Path(path).resolve()
-    unreadable = set()
+    unreadable, others = set(), set()
     seen = False
 
-    def exited(process):
-        try:
-            raw = (process / 'stat').read_text()
-            return raw.rsplit(')', 1)[1].split()[0] == 'Z'
-        except FileNotFoundError:
-            return not process.exists()
-        except (OSError, IndexError):
-            return False
+    def result(code=None, remedy=None):
+        return {'code': code, 'remedy': remedy, 'unreadable': unreadable, 'unreadable_others': others}
 
     def using(target):
         target = target.removesuffix(' (deleted)')
@@ -713,43 +707,56 @@ def inspect_lane_users(path, proc_root=Path('/proc')):
     try:
         processes = list(proc_root.iterdir())
     except OSError:
-        return {'code': 'in_use_unknown', 'remedy': 'restore readable /proc process visibility before retirement',
-                'unreadable_others': unreadable}
+        return result('in_use_unknown', 'restore readable /proc process visibility before retirement')
     for process in processes:
         if not process.name.isdecimal():
             continue
         seen = True
-        if exited(process):
-            continue
         try:
-            own = process.stat().st_uid == os.geteuid()
-        except FileNotFoundError:
+            foreign = process.stat().st_uid != os.geteuid()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            unreadable.add(int(process.name))
             continue
         except OSError:
-            return {'code': 'in_use_unknown', 'remedy': 'verify the unreadable process owner before retirement',
-                    'unreadable_others': unreadable}
+            return result('in_use_unknown', 'restore a usable /proc process inventory before retirement')
+
+        def observe(read):
+            try:
+                return read()
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+            except PermissionError:
+                unreadable.add(int(process.name))
+                if foreign:
+                    others.add(int(process.name))
+                return None
+
         try:
             for name in ('cwd', 'root'):
-                if using(os.readlink(process / name)):
-                    return {'code': 'visible_process', 'remedy': f'stop process {process.name} using the worktree first',
-                            'unreadable_others': unreadable}
-            # Keep scandir's own descriptor open while inspecting this process.
-            with os.scandir(process / 'fd') as descriptors:
-                for descriptor in descriptors:
-                    if using(os.readlink(descriptor.path)):
-                        return {'code': 'visible_process', 'remedy': f'close process {process.name} worktree descriptors first',
-                                'unreadable_others': unreadable}
-        except OSError:
-            if exited(process):
-                continue
-            if own:
-                return {'code': 'in_use_unknown', 'remedy': f'restore inspection of current-user process {process.name} before retirement',
-                        'unreadable_others': unreadable}
+                target = observe(lambda: os.readlink(process / name))
+                if target and using(target):
+                    return result('visible_process', f'stop process {process.name} using the worktree first')
+            descriptors = observe(lambda: os.scandir(process / 'fd'))
+            if descriptors is not None:
+                # Keep scandir's own descriptor open while inspecting this process.
+                with descriptors:
+                    for descriptor in descriptors:
+                        target = observe(lambda: os.readlink(descriptor.path))
+                        if target and using(target):
+                            return result('visible_process', f'close process {process.name} worktree descriptors first')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
             unreadable.add(int(process.name))
+            if foreign:
+                others.add(int(process.name))
+        except OSError:
+            return result('in_use_unknown', f'restore inspection of process {process.name} before retirement')
     if not seen:
-        return {'code': 'in_use_unknown', 'remedy': 'restore a usable /proc process inventory before retirement',
-                'unreadable_others': unreadable}
-    return {'code': None, 'unreadable_others': unreadable}
+        return result('in_use_unknown', 'restore a usable /proc process inventory before retirement')
+    return result()
 
 
 def git_mode(mode):

@@ -22,12 +22,13 @@ OPERATIONS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', '
 INTENT = 'delivered_worktree_retirement_intent'
 TERMINAL = 'delivered_worktree_retired'
 REMOVAL_PREPARED = 'delivered_worktree_removal_prepared'
+REFLOG_ANCHORED = 'delivered_worktree_reflog_anchored'
 
 
 def git(path, *args, check=True):
     result = subprocess.run(
         ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', *args],
-        cwd=path, text=True, capture_output=True, timeout=60,
+        cwd=path, text=True, errors='surrogateescape', capture_output=True, timeout=60,
         env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'},
     )
     if check and result.returncode:
@@ -44,7 +45,13 @@ def cache_path(name):
     return bool(set(parts) & CACHES) or name.endswith('.pyc')
 
 
-def content_hold(path):
+def ignored_hold(path):
+    ignored = git(path, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout
+    if any(not cache_path(name) for name in ignored.split('\0') if name):
+        return hold('ignored_content', 'preserve ignored files other than regenerable caches before retirement')
+
+
+def content_hold(path, *, allow_reflog_recovery=False):
     admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
     if any((admin / name).exists() for name in OPERATIONS):
         return hold('operation_in_progress', 'finish or recover the Git operation before retirement')
@@ -54,15 +61,14 @@ def content_hold(path):
         return hold('git_lock', 'wait for the Git writer to release its locks')
     if git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree/', 'refs/bisect/', 'refs/rewritten/').stdout.strip():
         return hold('worktree_refs', 'preserve worktree-specific refs before retirement')
-    reflog = reflog_hold(path)
-    if reflog:
-        return reflog
+    if not allow_reflog_recovery and reflog_recovery(path, kept_branch=False):
+        return hold('head_reflog_recovery_required', 'preserve submodule reflog-only commits outside its administration before retirement')
     status = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
     if status.stdout:
         return hold('dirty', 'commit or preserve tracked and untracked changes before retirement')
-    ignored = git(path, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout
-    if any(not cache_path(name) for name in ignored.split('\0') if name):
-        return hold('ignored_content', 'preserve ignored files other than regenerable caches before retirement')
+    ignored = ignored_hold(path)
+    if ignored:
+        return ignored
     # Compare through a fresh index: skip-worktree and assume-unchanged cannot hide bytes.
     with tempfile.TemporaryDirectory(prefix='syncwheel-retirement-index-') as directory:
         env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_INDEX_FILE': str(Path(directory) / 'index')}
@@ -75,23 +81,32 @@ def content_hold(path):
     return None
 
 
-def reflog_hold(path):
-    admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
+def reflog_tips(path):
     try:
-        lines = (admin / 'logs/HEAD').read_text().splitlines()
+        lines = path.read_text(errors='surrogateescape').splitlines()
     except FileNotFoundError:
-        return None
+        return set()
     tips = set()
     for line in lines:
         fields = line.split(' ', 2)
         if len(fields) < 3 or any(not SHA.fullmatch(v) for v in fields[:2]):
-            return hold('head_reflog_recovery_required', 'preserve the unreadable HEAD reflog before retirement')
+            raise SyncwheelError('unreadable reflog; preserve it before retirement')
         tips.update(v for v in fields[:2] if set(v) != {'0'})
-    if tips:
-        extra = git(path, 'rev-list', '--objects', *sorted(tips), '--not', '--all', 'HEAD', check=False)
-        if extra.returncode or extra.stdout.strip():
-            return hold('head_reflog_recovery_required', 'anchor commits reachable only from the worktree HEAD reflog, then retry')
-    return None
+    return tips
+
+
+def reflog_recovery(path, *, kept_branch=True):
+    admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
+    tips = reflog_tips(admin / 'logs/HEAD')
+    if not tips:
+        return []
+    branch = git(path, 'symbolic-ref', '-q', 'HEAD', check=False).stdout.strip()
+    kept = set()
+    if kept_branch and branch.startswith('refs/heads/'):
+        common = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
+        kept = reflog_tips(common / 'logs' / branch)
+    extra = git(path, 'rev-list', *sorted(tips), '--not', '--all', 'HEAD', *sorted(kept))
+    return extra.stdout.splitlines()
 
 
 def nested_repository_hold(path, approved):
@@ -99,6 +114,10 @@ def nested_repository_hold(path, approved):
         raise error
     try:
         for directory, folders, files in os.walk(path, followlinks=False, onerror=unreadable):
+            if 'HEAD' in files and 'objects' in folders and 'refs' in folders:
+                bare = git(directory, 'rev-parse', '--is-bare-repository', check=False)
+                if bare.returncode or bare.stdout.strip() == 'true':
+                    return hold('nested_repository', 'preserve the nested bare Git repository before retirement')
             if '.git' in folders or '.git' in files:
                 if Path(directory).resolve() not in approved:
                     return hold('nested_repository', 'preserve the unregistered nested Git repository before retirement')
@@ -230,6 +249,7 @@ class DeliveredWorktrees:
         self.manifest_path = manifest_path
         self.service = api._governed_worktrees(root)
         self.unreadable_others = set()
+        self.unreadable_processes = set()
         self.legacy_pending = set()
 
     def records(self):
@@ -247,6 +267,7 @@ class DeliveredWorktrees:
         except SyncwheelError as exc:
             return hold('visible_process', str(exc))
         self.unreadable_others.update(result.get('unreadable_others', set()))
+        self.unreadable_processes.update(result.get('unreadable', result.get('unreadable_others', set())))
         return hold(result['code'], result['remedy']) if result.get('code') else None
 
     def evidence_context(self, fetch):
@@ -328,8 +349,8 @@ class DeliveredWorktrees:
             failure = submodule_hold(path)
             if failure:
                 return failure
-            return content_hold(path)
-        except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+            return content_hold(path, allow_reflog_recovery=True)
+        except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
             return hold('unavailable', f'restore readable Git and worktree state before retirement: {exc}')
 
     def subject_records(self, registry, records, pending):
@@ -426,7 +447,8 @@ class DeliveredWorktrees:
             if not failure:
                 try:
                     admin = Path(git(item['path'], 'rev-parse', '--absolute-git-dir').stdout.strip())
-                    last = (admin / 'logs/HEAD').read_text().splitlines()[-1]
+                    item['reflog_commits'] = reflog_recovery(item['path'])
+                    last = (admin / 'logs/HEAD').read_text(errors='surrogateescape').splitlines()[-1]
                     if last.split(' ', 2)[1] != item['head']:
                         raise ValueError('reflog does not describe the current HEAD')
                     timestamp = int(last.split('\t')[0].rsplit(' ', 2)[-2])
@@ -499,53 +521,61 @@ class DeliveredWorktrees:
         with observed_targets(self.root, targets, fetch) as observations:
             for record in selected:
                 path = str(Path(record['path']).resolve())
-                lane = lanes.get(path) or lane_branches.get(record.get('branch'))
-                desk = desks.get(path) or desk_branches.get(record.get('branch'))
-                intent = pending.get(path)
-                item = {'path': path, 'head': record.get('HEAD'), 'branch': record.get('branch'),
-                        'lane': lane.get('id') if lane else None, 'generation': identity(lane),
-                        'desk': desk, 'desk_generation': identity(desk),
-                        'folder_absent': not os.path.lexists(path), 'retirement_pending': False,
-                        'folder_already_absent': intent.get('folder_already_absent') if intent else not os.path.lexists(path)}
-                same_operation = self.matches_intent(item, intent)
-                item['same_operation'] = same_operation
-                item['retirement_pending'] = same_operation
-                item['folder_already_absent'] = intent.get('folder_already_absent') if same_operation else item['folder_absent']
-                remote, base = self.target(lane, item['branch'])
-                repo = repositories[(remote, base)]
-                matches = [e for e in evidence if e.get('head') == item['head'] and e.get('base') == base
-                           and (not repo or str(e.get('repository') or '').casefold() == repo.casefold())]
-                if matches or same_operation:
-                    section['protected_branches'].append(item['branch'])
-                    section['protected_lanes'].append(item['lane'])
-                proof = None
-                for candidate in matches:
-                    if not SHA.fullmatch(item.get('head') or ''):
+                try:
+                    lane = lanes.get(path) or lane_branches.get(record.get('branch'))
+                    desk = desks.get(path) or desk_branches.get(record.get('branch'))
+                    intent = pending.get(path)
+                    item = {'path': path, 'head': record.get('HEAD'), 'branch': record.get('branch'),
+                            'lane': lane.get('id') if lane else None, 'generation': identity(lane),
+                            'desk': desk, 'desk_generation': identity(desk),
+                            'folder_absent': not os.path.lexists(path), 'retirement_pending': False,
+                            'folder_already_absent': intent.get('folder_already_absent') if intent else not os.path.lexists(path)}
+                    same_operation = self.matches_intent(item, intent)
+                    item['same_operation'] = same_operation
+                    item['retirement_pending'] = same_operation
+                    item['folder_already_absent'] = intent.get('folder_already_absent') if same_operation else item['folder_absent']
+                    remote, base = self.target(lane, item['branch'])
+                    repo = repositories[(remote, base)]
+                    matches = [e for e in evidence if e.get('head') == item['head'] and e.get('base') == base
+                               and (not repo or str(e.get('repository') or '').casefold() == repo.casefold())]
+                    if matches or same_operation:
+                        section['protected_branches'].append(item['branch'])
+                        section['protected_lanes'].append(item['lane'])
+                    proof = None
+                    for candidate in matches:
+                        if not SHA.fullmatch(item.get('head') or ''):
+                            continue
+                        commit = candidate.get('mergeCommit')
+                        observed = observations.get((remote, base))
+                        if (not parse_coordination_timestamp(candidate.get('mergedAt'))
+                                or not isinstance(commit, str) or not SHA.fullmatch(commit)
+                                or type(candidate.get('number')) is not int or not observed):
+                            continue
+                        if git(observed[0], 'merge-base', '--is-ancestor', commit, observed[1], check=False).returncode == 0:
+                            proof = {**candidate, 'target_remote': remote, 'target_branch': base}
+                            break
+                    if not proof:
+                        category = 'held' if desk and item['folder_absent'] else 'unknown'
+                        section[category].append({**item, **hold('delivery_unknown', 'verify an exact merged PR head, delivery target and merge ancestry')})
                         continue
-                    commit = candidate.get('mergeCommit')
-                    observed = observations.get((remote, base))
-                    if (not parse_coordination_timestamp(candidate.get('mergedAt'))
-                            or not isinstance(commit, str) or not SHA.fullmatch(commit)
-                            or type(candidate.get('number')) is not int or not observed):
-                        continue
-                    if git(observed[0], 'merge-base', '--is-ancestor', commit, observed[1], check=False).returncode == 0:
-                        proof = {**candidate, 'target_remote': remote, 'target_branch': base}
-                        break
-                if not proof:
-                    category = 'held' if desk and item['folder_absent'] else 'unknown'
-                    section[category].append({**item, **hold('delivery_unknown', 'verify an exact merged PR head, delivery target and merge ancestry')})
-                    continue
-                item['delivery'] = proof
-                if same_operation:
-                    item['admin'] = intent.get('admin')
-                failure = self.prove_local(item, lane, desk, registry, self.owned_lock(intent, path))
-                if failure:
-                    section['held'].append({**item, **failure})
-                else:
-                    section['candidates'].append(item)
+                    item['delivery'] = proof
+                    if same_operation:
+                        item['admin'] = intent.get('admin')
+                    failure = self.prove_local(item, lane, desk, registry, self.owned_lock(intent, path))
+                    if failure:
+                        section['held'].append({**item, **failure})
+                    else:
+                        section['candidates'].append(item)
+                except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+                    code = 'worktree_list_unknown' if isinstance(exc, ObservationUnknown) else 'planning_unavailable'
+                    section['held'].append({'path': path, **hold(code, f'restore readable worktree evidence and preview again: {exc}')})
+                    section['protected_branches'].append(record.get('branch'))
+                    affected = lanes.get(path) or lane_branches.get(record.get('branch'))
+                    section['protected_lanes'].append(affected.get('id') if affected else None)
         section['protected_lanes'].extend(i.get('lane') for i in completed)
         section['protected_branches'].extend(i.get('branch') for i in completed)
-        section['process_visibility'] = {'unreadable_other_users': len(self.unreadable_others)}
+        section['process_visibility'] = {'unreadable_other_users': len(self.unreadable_others),
+                                                   'unreadable_processes': len(self.unreadable_processes)}
         section['completed'] = completed
         section['pending'] = [intent for path, intent in pending.items()
                               if any(i['path'] == path and i.get('same_operation') for i in section['candidates'])]
@@ -559,6 +589,11 @@ class DeliveredWorktrees:
             path = payload.get('path')
             if event.get('type') == INTENT:
                 pending[path] = payload
+            elif event.get('type') == REFLOG_ANCHORED and path in pending:
+                if pending[path].get('operation') == payload.get('operation'):
+                    refs = dict(pending[path].get('reflog_recovery_refs') or {})
+                    refs[payload['head']] = payload['ref']
+                    pending[path] = {**pending[path], 'reflog_recovery_refs': refs}
             elif event.get('type') == REMOVAL_PREPARED and path in pending:
                 if pending[path].get('operation') == payload.get('operation'):
                     pending[path] = {**pending[path], 'removal': payload['removal']}
@@ -617,9 +652,33 @@ class DeliveredWorktrees:
         status = git(item['path'], 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')
         if status.stdout:
             return hold('dirty', 'preserve changes written immediately before removal')
-        return self.process_proof(item['path'])
+        ignored = ignored_hold(item['path'])
+        return ignored or self.process_proof(item['path'])
+
+    def release_owned_retirement_lock(self, item, intent):
+        record = next((r for r in self.records() if str(Path(r['path']).resolve()) == item['path']), {})
+        if record.get('locked') == intent['lock']:
+            git(self.root, 'worktree', 'unlock', item['path'])
+
+    def anchor_retirement_reflog(self, item, intent):
+        try:
+            refs = intent.setdefault('reflog_recovery_refs', {})
+            for commit in item.get('reflog_commits', []):
+                ref = 'refs/syncwheel/recovery/delivered-reflog/' + intent['operation'] + '/' + commit
+                self.service.ensure_governed_worktree_recovery_ref(ref, commit)
+                self.append_retirement_event(REFLOG_ANCHORED, {
+                    'path': item['path'], 'operation': intent['operation'], 'head': commit, 'ref': ref,
+                }, intent['operation'] + ':reflog:' + commit)
+                refs[commit] = ref
+        except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+            return hold('head_reflog_recovery_required', f'preserve reflog-only commits before retirement: {exc}')
+        return None
 
     def remove_folder(self, item, intent, lane, desk, registry):
+        failure = self.anchor_retirement_reflog(item, intent)
+        if failure:
+            self.release_owned_retirement_lock(item, intent)
+            return failure
         for force in (False, True):
             record = next((r for r in self.records() if str(Path(r['path']).resolve()) == item['path']), None)
             if record and record.get('locked'):
@@ -629,9 +688,11 @@ class DeliveredWorktrees:
             if force:
                 git(self.root, 'worktree', 'lock', '--reason', intent['lock'], item['path'])
                 failure = self.prove_local(item, lane, desk, registry, intent['lock'])
+                if not failure:
+                    failure = self.anchor_retirement_reflog(item, intent)
+                self.release_owned_retirement_lock(item, intent)
                 if failure:
                     return failure
-                git(self.root, 'worktree', 'unlock', item['path'])
             removal = {'force': force, 'reasons': ['submodules'] if force else [], 'owned_lock_released': True}
             intent['removal'] = removal
             self.append_retirement_event(REMOVAL_PREPARED, {
@@ -729,7 +790,7 @@ class DeliveredWorktrees:
                     failure = self.prove_local(item, lane, desk, registry, intent.get('lock'))
                     if failure:
                         if not absent:
-                            git(self.root, 'worktree', 'unlock', path, check=False)
+                            self.release_owned_retirement_lock(item, intent)
                         failures.append({'path': path, **failure})
                         continue
                     if not absent:
@@ -753,7 +814,7 @@ class DeliveredWorktrees:
                         persist()
                     self.checkpoint('after_registry')
                     results.append(terminal)
-                except (SyncwheelError, OSError, subprocess.SubprocessError) as exc:
+                except (SyncwheelError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
                     code = 'retirement_failed'
                     remedy = str(exc)
                     try:
@@ -769,4 +830,5 @@ class DeliveredWorktrees:
                         remedy = 'restore Git worktree enumeration before retrying'
                     failures.append({'path': path, 'code': code, 'remedy': remedy})
         return {'retired': results, 'failures': failures,
-                'process_visibility': {'unreadable_other_users': len(self.unreadable_others)}}
+                'process_visibility': {'unreadable_other_users': len(self.unreadable_others),
+                                                   'unreadable_processes': len(self.unreadable_processes)}}
