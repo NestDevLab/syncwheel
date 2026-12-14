@@ -19,7 +19,7 @@ import uuid
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
 from syncwheel_restored import RELEASED, kept_lane, kept_subject, release_command, restored_subjects, same_subject
-from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot
+from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot, snapshot_path
 from syncwheel_retire_copy import (
     inspect_lane_users as require_no_visible_lane_users,
     inspect_lane_users_many as inspect_retirement_users,
@@ -52,12 +52,17 @@ def hold(code, remedy):
     return {'code': code, 'remedy': remedy}
 
 
-def submodule_hold(path):
+def submodule_hold(path, *, include_deinitialized=False):
     for link in git(path, 'ls-files', '--stage', '-z').stdout.split('\0'):
         if link.startswith('160000 '):
             child = Path(path) / link.split('\t', 1)[1]
             if (child / '.git').exists():
                 return hold('submodule_initialized', 'deinitialize the submodule before setting this worktree aside')
+    if include_deinitialized:
+        admin = Path(git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
+        modules = admin / 'modules'
+        if modules.is_dir() and any(modules.iterdir()):
+            return hold('submodule_deinitialized', 'preserve deinitialized submodule administration: ' + str(modules))
     return None
 
 
@@ -575,7 +580,8 @@ class DeliveredWorktrees:
         self.api.append_ledger_event(self.root, kind, payload, self.manifest_path, idempotency_key=key)
 
     def restore_command(self, operation):
-        return 'syncwheel worktree restore-retired ' + operation['operation']
+        return ('syncwheel gc --apply --delivered' if operation.get('state') in {'deleting', 'deleted'}
+                else 'syncwheel worktree restore-retired ' + operation['operation'])
 
     def retired_view(self, operation, days):
         since = parse_coordination_timestamp(operation.get('set_aside_at'))
@@ -719,6 +725,7 @@ class DeliveredWorktrees:
         moment = self.now()
         delta = {'operation': operation['operation'], 'set_aside_at': moment.isoformat(),
                  'delete_after': (moment + datetime.timedelta(days=days)).isoformat(),
+                 'admin_gitdir': (Path(operation['admin']) / 'gitdir').read_text().strip(),
                  **save_snapshot(operation, fingerprint(destination), fingerprint(Path(operation['admin'])))}
         self.checkpoint('after_snapshot')
         self.append_retirement_event(TERMINAL, delta, operation['operation'] + ':set-aside')
@@ -847,8 +854,8 @@ class DeliveredWorktrees:
             return failure
         if any((Path(operation['admin']) / name).exists() for name in OPERATIONS):
             return hold('operation_in_progress', 'finish the operation after restoring this worktree')
-        for proof in (working_tree_hold(path), administration_hold(path, operation['admin'], git, retained_root=self.root),
-                      checkout_bytes_hold(path, git), submodule_hold(path)):
+        for proof in (working_tree_hold(path), submodule_hold(path, include_deinitialized=True),
+                      administration_hold(path, operation['admin'], git, retained_root=self.root), checkout_bytes_hold(path, git)):
             if proof:
                 return proof
         if git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none').stdout:
@@ -857,7 +864,8 @@ class DeliveredWorktrees:
             observed = fingerprint(root, writable=True)
             changed = fingerprint_changes(snapshot[label], observed)
             if changed['total']:
-                return hold('retired_content_changed', label + ' changed: ' + ', '.join(changed['paths']) + f"; total {changed['total']}")
+                return hold('retired_content_changed', label + ' changed: ' + ', '.join(changed['paths']) + f"; total {changed['total']}"
+                            + ('; administrative refreshes also hold: keep and restore before a new named retirement' if label == 'admin' else ''))
             if label == 'folder':
                 entries = observed['entries']
                 for name in entries:
@@ -910,11 +918,51 @@ class DeliveredWorktrees:
             self.checkpoint('during_delete')
             shutil.rmtree(deleting)
         self.checkpoint('after_folder_deleted')
-        if admin.exists():
-            info = admin.lstat()
-            if [info.st_dev, info.st_ino] != operation['admin_identity']:
-                raise SyncwheelError('administration identity changed during deletion')
-            shutil.rmtree(admin)
+        private_admin = snapshot_path(operation).with_suffix('.admin')
+        if not os.path.lexists(private_admin) and admin.exists():
+            expected = operation.get('admin_gitdir', str(source / '.git'))
+            try:
+                current = (admin / 'gitdir').read_text().strip()
+            except FileNotFoundError:
+                current = None
+            except (OSError, UnicodeError) as exc:
+                retained = private_admin.with_suffix('.unverified-admin')
+                raise SyncwheelError('administration gitdir is unreadable; left untouched; preserve it with '
+                    + shlex.join(['mv', '-T', '--no-clobber', '--', str(admin), str(retained)])
+                    + '; then syncwheel gc --apply --delivered') from exc
+            if current == expected:
+                info = admin.lstat()
+                if [info.st_dev, info.st_ino] != operation['admin_identity']:
+                    retained = private_admin.with_suffix('.unverified-admin')
+                    raise SyncwheelError('administration identity changed; preserve it with '
+                        + shlex.join(['mv', '-T', '--no-clobber', '--', str(admin), str(retained)]) + '; then syncwheel gc --apply --delivered')
+                try:
+                    self.operation_lock(operation)
+                except (SyncwheelError, OSError) as exc:
+                    raise SyncwheelError('administration still belongs to this operation; ask any foreign lock owner to release it, then '
+                        + shlex.join(['git', 'worktree', 'lock', '--reason', operation['lock'], str(source)])
+                        + '; then syncwheel gc --apply --delivered') from exc
+                if (admin / 'gitdir').read_text().strip() == expected:
+                    private_admin.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    self.rename_retirement_folder(admin, private_admin)
+                    self.checkpoint('after_admin_rename')
+        if os.path.lexists(private_admin):
+            info = private_admin.lstat()
+            token = private_admin / 'locked'; pointer = private_admin / 'gitdir'
+            try:
+                token_known = token.is_file() and not token.is_symlink() and token.read_text().strip() == operation['lock']
+                pointer_known = pointer.is_file() and not pointer.is_symlink() and pointer.read_text().strip() == operation.get('admin_gitdir', str(source / '.git'))
+            except (OSError, UnicodeError):
+                token_known = pointer_known = False
+            uncertain = (not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != operation['admin_identity']
+                         or not token_known or not pointer_known)
+            if uncertain:
+                retained = private_admin.with_suffix('.unverified-admin')
+                raise SyncwheelError('private administration ownership is unproven; left untouched; preserve it with '
+                    + shlex.join(['mv', '-T', '--no-clobber', '--', str(private_admin), str(retained)])
+                    + '; then syncwheel gc --apply --delivered')
+            self.checkpoint('during_admin_delete')
+            shutil.rmtree(private_admin)
         self.checkpoint('after_admin_deleted')
         self.append_retirement_event(DELETED, {'operation': operation['operation']}, operation['operation'] + ':deleted')
         self.checkpoint('after_deleted')

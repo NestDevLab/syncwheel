@@ -139,20 +139,36 @@ content check, only in phase 2, compares the recorded folder/admin stat data
 change holds, names changed paths and prints restore instructions. Process and
 lock checks run again. Unknown administration entries, unique pseudoref/reflog
 objects, worktree refs/configuration, nested repositories, hidden index edits,
-initialized submodules and valuable ignored files hold. Custom clean filters
-must leave exactly the working bytes a checkout would write. `FETCH_HEAD` alone
+initialized or deinitialized submodule data and valuable ignored files hold.
+Files with clean/process drivers, ident or working-tree-encoding must contain
+exactly the bytes a checkout would write. Other files use Git's normalised
+comparison: line-ending-only differences are not compared byte for byte. `FETCH_HEAD` alone
 never holds; sparse-checkout configuration keys are harmless. Unrelated Git
 locks do not block every worktree.
 
+Uncertain deletion stays held; the folder is kept and the reason and restore
+command are printed. In particular, administration index/reflog/directory stat
+changes caused by normal Git maintenance remain holds. No alternative semantic
+index/reflog proof relaxes the snapshot. COMMIT_EDITMSG is accepted only when
+literally empty or equal to HEAD's message after trimming whitespace; nontrivial
+editor comments, scissors text or older reflog messages stay held. Missing sparse
+paths that fail the fresh working comparison also stay held. Restore and make a
+new explicitly named retirement when appropriate, rather than weakening checks.
+
 Recognised caches include Python bytecode/tool caches and installed packages,
 including nested node_modules, shipped fixtures, yarn state, modern mypy SQLite
-caches, Vite and Prisma client output. Group nested caches under their top root.
+caches, including numbered SQLite databases verified by their header, Vite and
+Prisma client output. Valid pnpm workspace-state JSON is recognised; a virtual
+`.pnpm/node_modules` layout without a small existing package proof remains held. Group nested caches under their top root.
 Credential/secret/key-like names inside a real installed package are accepted
 only when the entry is no newer than installer metadata. Newer or unqualified
 entries hold and are named. `.env*`, npmrc/envrc, private `id_*` keys, databases and
 dumps always hold, even when old. Outside packages the existing private-name rules
 remain. Other newer package files are listed; age alone does not hold them.
-Symlinks are not traversed.
+Symlinks are not traversed. Files a person places inside recognised node_modules
+packages or generated cache/bin/Vite/Prisma folders can be deleted in phase 2,
+including custom source files. Keep personal work outside these folders or
+restore the complete folder before any later explicit deletion.
 
 Before the final rename to `proven-deleting`, record a pre-deletion checking
 state. Repeat the cheap stat comparison after the rename, ignoring only the root
@@ -160,7 +176,15 @@ ctime change caused by that rename. Changes hold before any deletion; both a hel
 and interrupted checking state can restore from the new path. An interrupted
 checking run requires restore before planning another retirement. Only after this
 pass record deletion started. Delete without a timeout, then remove the matching
-administration directory. A writer after this final observation can still race
+administration directory. Require the administration identity, owned lock token
+and expected gitdir together, then atomically move it beside the snapshot, outside
+`worktrees/`, before removal. Resume never touches another registration at the
+old public name. The private directory also stays untouched if its identity,
+token or gitdir cannot still prove ownership after an interruption. The hold
+prints a no-clobber move that preserves the entire unknown directory for manual
+inspection, followed by the command to finish the retirement. No replacement
+proof or administration reconstruction is attempted.
+A writer after this final observation can still race
 rmtree: no atomic filesystem snapshot or exclusion of arbitrary writers is claimed.
 Interrupted deletion only moves forward on the next explicit delivered apply; it can never restore
 partial content. This path executes no Git inside the partially deleted folder,

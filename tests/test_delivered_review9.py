@@ -217,4 +217,3 @@ class ParentMountReviewTest(unittest.TestCase):
         self.assertEqual(self.inspect()['code'], 'in_use_unknown')
         (self.process / 'mountinfo').write_text('2 1 999:999 /foreign /sandbox rw - ext4 fixture rw\n')
         self.assertEqual(self.inspect()['code'], 'in_use_unknown')
-

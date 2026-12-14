@@ -2,6 +2,13 @@
 
 ## 0.54.0
 
+- Isolate administration deletion in private custody and retain any directory
+  whose identity, token or gitdir is unproven, including during resume.
+- Check process-only filters, ident and encoding. Accept only the small numbered
+  mypy SQLite/header, empty editor-message and valid pnpm JSON rules; retain holds
+  for administrative refreshes, nontrivial editor messages, sparse absences and
+  unproved virtual node_modules instead of adding replacement proofs.
+
 - Retain restored lanes/desks/plain worktrees until explicitly named release,
   independently of their renewed lease, working state or branch tip. Match lane
   generations and desk identities rather than hiding new subjects at old paths.

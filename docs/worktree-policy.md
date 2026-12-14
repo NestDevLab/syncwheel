@@ -172,6 +172,8 @@ changed or unqualified private-looking content holds with restore instructions. 
 and automatic preflights never delete set-aside folders. There is no timer.
 Restored subjects stay kept, even after edits or lease expiry, until explicitly
 released by name; the preview prints the applicable command.
+Unproven deletion stays held. Files placed inside recognised node_modules
+packages or generated caches can be deleted in phase 2.
 
 Expiry does not disable delivered retirement. Foreign owners and locks still
 protect lanes. Missing delivered lanes and registered desks may close only their

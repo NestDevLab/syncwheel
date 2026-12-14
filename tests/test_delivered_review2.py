@@ -135,7 +135,7 @@ class DeferredLifecycleReviewTest(unittest.TestCase):
         stages += [('restore', stage) for stage in ('before_restore_move', 'after_restore_move', 'before_restore_unlock', 'after_restore_unlock')]
         stages += [('check', stage) for stage in ('before_delete_rename', 'after_delete_rename', 'after_final_stat')]
         stages += [('delete', stage) for stage in ('after_delete_started', 'during_delete',
-                   'inside_rmtree', 'after_folder_deleted', 'after_admin_deleted')]
+                   'inside_rmtree', 'after_folder_deleted', 'after_admin_rename', 'during_admin_delete', 'inside_admin_rmtree', 'after_admin_deleted')]
         for action, stage in stages:
             with self.subTest(action=action, stage=stage):
                 c = fixtures.DeliveredTest(); c.setUp()
@@ -160,14 +160,16 @@ def checkpoint(name):
         Path({str(marker)!r}).touch()
         os.kill(os.getpid(), signal.SIGSTOP)
 api.governed_worktree_cleanup_checkpoint = checkpoint
-if {stage!r} == 'inside_rmtree':
+if {stage!r} in {{'inside_rmtree', 'inside_admin_rmtree'}}:
     real_unlink = os.unlink
     removed = 0
     def unlink(*args, **kwargs):
         global removed
         result = real_unlink(*args, **kwargs)
         removed += 1
-        if removed == 500: checkpoint('delivered_inside_rmtree')
+        if {stage!r} == 'inside_rmtree' and removed == 500: checkpoint('delivered_inside_rmtree')
+        if {stage!r} == 'inside_admin_rmtree' and kwargs.get('dir_fd') is not None and '.admin' in os.readlink('/proc/self/fd/' + str(kwargs.get('dir_fd'))):
+            checkpoint('delivered_inside_admin_rmtree')
         return result
     os.unlink = unlink
 if {action!r} == 'restore':
@@ -197,6 +199,15 @@ else:
                     active = c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path))
                     if action == 'delete':
                         result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+                        if result['failures']:
+                            from syncwheel_retired_snapshot import snapshot_path
+                            current = next(iter(c.engine.pending(api.load_ledger_events(c.repo, c.manifest_path)).values()))
+                            private = snapshot_path(current).with_suffix('.admin')
+                            self.assertTrue(private.exists())
+                            self.assertIn('ownership is unproven', result['failures'][0]['remedy'])
+                            retained = private.with_suffix('.unverified-admin'); private.rename(retained)
+                            result = c.engine.retire_delivered_worktrees(c.engine.plan(False, grace_days=0), delete_retired=True)
+                            self.assertTrue(retained.exists())
                         self.assertEqual(result['failures'], [], result)
                         self.assertFalse(path.exists())
                     else:

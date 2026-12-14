@@ -82,8 +82,8 @@ def administration_hold(path, admin, git, *, retained_root):
                 key = entry.split('\n', 1)[0]
                 return refusal('worktree_configuration', 'restore the worktree and preserve or clear configuration key ' + key)
     message = admin / 'COMMIT_EDITMSG'
-    if message.exists() and message.read_text(errors='surrogateescape').strip() != git(path, 'log', '-1', '--format=%B').stdout.strip():
-        return refusal('administration_unknown', 'preserve the COMMIT_EDITMSG draft before deletion')
+    if message.exists() and message.read_text(errors='surrogateescape').strip() not in {'', git(path, 'log', '-1', '--format=%B').stdout.strip()}:
+        return refusal('administration_unknown', 'COMMIT_EDITMSG does not exactly match HEAD; keep the worktree and preserve this editor message before deletion')
     refs = git(retained_root, 'for-each-ref', '--format=%(objectname)').stdout.splitlines()
     # A kept branch's reflog is outside the administration being deleted.
     for log in (common / 'logs/refs/heads').rglob('*'):
@@ -122,27 +122,31 @@ def checkout_bytes_hold(path, git):
     if not names:
         return None
     environment = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1'}
-    attributes = subprocess.run(['git', '--no-replace-objects', 'check-attr', '-z', '--stdin', 'filter'], cwd=path,
+    attributes = subprocess.run(['git', '--no-replace-objects', 'check-attr', '-z', '--stdin',
+                                 'filter', 'ident', 'working-tree-encoding'], cwd=path,
                                 input=b'\0'.join(os.fsencode(name) for name in names) + b'\0',
                                 capture_output=True, timeout=60, env=environment)
     if attributes.returncode:
         return refusal('checkout_unknown', 'restore readable checkout attributes')
-    fields = attributes.stdout.split(b'\0')
+    fields = attributes.stdout.split(b'\0'); selected = set()
     for offset in range(0, len(fields) - 2, 3):
-        name, _, driver = map(os.fsdecode, fields[offset:offset + 3])
-        if driver in {'unspecified', 'unset'}:
+        name, attribute, value = map(os.fsdecode, fields[offset:offset + 3])
+        if value in {'unspecified', 'unset'}:
             continue
-        clean = git(path, 'config', '--get', 'filter.' + driver + '.clean', check=False)
-        if clean.returncode or not clean.stdout.strip():
+        if attribute != 'filter' or any(git(path, 'config', '--get', 'filter.' + value + '.' + key,
+                                            check=False).stdout.strip() for key in ('clean', 'process')):
+            selected.add(name)
+    for name in sorted(selected):
+        target = Path(path) / name
+        if not os.path.lexists(target):
             continue
         expected = subprocess.run(['git', '--no-replace-objects', 'cat-file', '--filters', '--path=' + name, 'HEAD:' + name],
                                   cwd=path, capture_output=True, timeout=60, env=environment)
-        target = Path(path) / name
         if expected.returncode or target.is_symlink():
             return refusal('checkout_unknown', 'preserve the filtered working file ' + name)
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
             if stream.read() != expected.stdout:
-                return refusal('filtered_working_bytes', 'restore and preserve bytes omitted by the clean filter: ' + name)
+                return refusal('filtered_working_bytes', 'restore and preserve transformed working bytes: ' + name)
     return None
 
 
@@ -156,5 +160,5 @@ def working_tree_hold(path):
                                      '-c', 'core.fsmonitor=false', '-c', 'core.filemode=true', *arguments],
                                     cwd=path, env=environment, capture_output=True, timeout=60)
             if result.returncode:
-                return refusal('hidden_working_edits', 'restore and preserve bytes concealed by index flags')
+                return refusal('hidden_working_edits', 'fresh working comparison is unproven (including missing sparse paths); keep and restore the worktree')
     return None
