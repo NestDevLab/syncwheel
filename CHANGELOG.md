@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.26 - 2026-12-14
+
+- Clarify repair errors to claim certainty only with proof and give recovery steps. Refresh the startup update notice after an upgrade, and add guard and lease regression tests.
+
 ## 0.53.25 - 2026-12-14
 
 - Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Strict version 2 evidence validation applies only in scope `repair-evidence-set:v2`; evidence inherited by an older writer under another scope remains readable as inert history and is never used as proof. Current writers remove or replace inherited set evidence, and backfill validates its child before publishing.
