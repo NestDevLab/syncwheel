@@ -39,8 +39,31 @@ def kept_subject(operation, record, lane=None, desk=None):
         return False
 
 
+def pending_checkout(operation, path):
+    if str(path) != operation['path']:
+        return False
+    try:
+        info = Path(path).lstat()
+        return [info.st_dev, info.st_ino] == operation.get('checkout_identity')
+    except OSError:
+        return False
+
+
+def retained_operation(retentions, operation):
+    return next((retained for retained in retentions if (
+        retained['operation'] == operation.get('restored_selection')
+        or same_subject(retained.get('saved_lane'), operation.get('saved_lane'))
+        or same_subject(retained.get('saved_desk'), operation.get('saved_desk'), desk=True)
+        or (retained['path'] == operation['path']
+            and retained.get('checkout_identity') == operation.get('checkout_identity')))), None)
+
+
 def release_command(operation):
     if operation.get('saved_lane'):
         import shlex
-        return 'syncwheel worktree release ' + shlex.quote(operation['saved_lane']['id']) + ' --reason restored-work-complete --apply'
-    return 'syncwheel gc --apply --delivered --lane ' + operation['operation']
+        return 'syncwheel worktree release ' + shlex.quote(operation['saved_lane']['id']) + ' --reason restored-work-complete'
+    return 'syncwheel gc --delivered --lane ' + operation['operation']
+
+
+def release_remedy(operation):
+    return release_command(operation) + '; release removes the folder, including ignored files; preview first'

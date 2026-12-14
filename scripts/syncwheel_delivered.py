@@ -18,7 +18,7 @@ import uuid
 
 from syncwheel_contracts import parse_coordination_timestamp
 from syncwheel_errors import SyncwheelError, WorktreeObservationUnknown as ObservationUnknown
-from syncwheel_restored import RELEASED, kept_lane, kept_subject, release_command, restored_subjects, same_subject
+from syncwheel_restored import RELEASED, kept_lane, kept_subject, release_remedy, restored_subjects, same_subject, pending_checkout, retained_operation
 from syncwheel_retired_snapshot import load_snapshot, remove_snapshot, save_snapshot, snapshot_path
 from syncwheel_retire_copy import (
     inspect_lane_users as require_no_visible_lane_users,
@@ -420,13 +420,17 @@ class DeliveredWorktrees:
             if paths is not None and path not in paths:
                 continue
             matched = next((op for op in pending.values() if (
-                same_subject(op.get('saved_lane'), lane) or same_subject(op.get('saved_desk'), desk, desk=True))), None)
-            if matched or path in moved_paths:
-                continue
+                same_subject(op.get('saved_lane'), lane) or same_subject(op.get('saved_desk'), desk, desk=True)
+                or pending_checkout(op, path))), None)
             retained = next((op for op in restored if kept_subject(op, record, lane, desk)), None)
+            if matched or path in moved_paths:
+                if retained:
+                    kept.append({'path': path, 'branch': record.get('branch'), 'lane': lane.get('id') if lane else None,
+                                 **hold('restored_kept', release_remedy(retained))})
+                continue
             if retained and not ((lane and lane['id'] in selected_lanes) or retained['operation'] in selected_lanes):
                 kept.append({'path': path, 'branch': record.get('branch'), 'lane': lane.get('id') if lane else None,
-                             **hold('restored_kept', release_command(retained))})
+                             **hold('restored_kept', release_remedy(retained))})
             else:
                 selected.append({**record, **({'restored_selection': retained['operation']} if retained else {})})
         targets = {self.target(lanes.get(r['path']) or lane_branches.get(r.get('branch')), r.get('branch')) for r in selected}
@@ -659,9 +663,9 @@ class DeliveredWorktrees:
                 terminal = {**item, 'operation': uuid.uuid4().hex, 'state': 'closed_absent', 'branch_kept': True,
                             'saved_lane': lane, 'saved_desk': desk}
                 self.append_retirement_event(TERMINAL, terminal, terminal['operation'] + ':closed')
+                self.release_restored(lane, item.get('restored_selection'))
                 self.remove_registration(terminal, registry, persist)
                 return terminal
-            self.release_restored(lane, item.get('restored_selection'))
             fingerprint(item['path'], writable=True)
             key = uuid.uuid4().hex
             records = self.records()
@@ -731,6 +735,7 @@ class DeliveredWorktrees:
         self.append_retirement_event(TERMINAL, delta, operation['operation'] + ':set-aside')
         terminal = {**operation, **delta, 'state': 'set_aside'}
         self.checkpoint('after_set_aside')
+        self.release_restored(operation.get('saved_lane'), operation.get('restored_selection'))
         self.remove_registration(terminal, registry, persist)
         self.checkpoint('after_registry')
         return terminal
@@ -976,7 +981,9 @@ class DeliveredWorktrees:
     def retire_delivered_worktrees(self, section, lanes=None, fetch=True, *, delete_retired=False):
         results, deleted, failures = [], [], []
         days = section.get('grace_days', self.grace_days())
-        operations = self.operations(self.api.load_ledger_events(self.root, self.manifest_path))
+        events = self.api.load_ledger_events(self.root, self.manifest_path)
+        retentions = restored_subjects(events)
+        operations = self.operations(events)
         existing = [operation for operation in operations.values() if operation['state'] not in {'restored', 'deleted', 'closed_absent'}]
         selected = lambda operation: not lanes or operation.get('lane') in lanes or operation.get('restored_selection') in lanes
         with self.deferred_process_checks(), self.service.governed_worktree_registry_lock():
@@ -993,9 +1000,12 @@ class DeliveredWorktrees:
                     continue
                 try:
                     if operation['state'] == 'preparing':
+                        if retained_operation(retentions, operation) and not lanes:
+                            continue
                         result = self.set_aside(operation, registry, persist, days)
                         (failures if result.get('code') else results).append(result)
                     elif operation['state'] == 'set_aside':
+                        self.release_restored(operation.get('saved_lane'), operation.get('restored_selection'))
                         self.remove_registration(operation, registry, persist)
                         if delete_retired and self.retired_view(operation, days)['eligible']:
                             failure = self.deletion_proof(operation)

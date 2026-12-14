@@ -567,7 +567,9 @@ first set aside in the same run. Strict content checks run only in phase 2;
 changed or unqualified private-looking content holds with restore instructions. Plain gc
 and automatic preflights never delete set-aside folders. There is no timer.
 Restored subjects stay kept, even after edits or lease expiry, until explicitly
-released by name; the preview prints the applicable command.
+released successfully by name. A refused or interrupted action keeps protection
+until its named retry. Suggested commands preview first; release warns that it
+removes ignored files too, and a restored lane's release preview lists them.
 Unproven deletion stays held. Files placed inside recognised node_modules
 packages or generated caches can be deleted in phase 2.
 See the [retirement contract](docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).

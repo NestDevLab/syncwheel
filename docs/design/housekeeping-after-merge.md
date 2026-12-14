@@ -119,9 +119,16 @@ lanes, desks and plain worktrees stay protected from expiry, automatic preflight
 and bulk delivered retirement, including after edits, commits or amendments.
 Only an explicitly named `worktree release <lane> --apply` or
 `gc --apply --delivered --lane <lane>` ends retention. For a desk or plain checkout,
-the displayed operation ID can be used as the named gc selector. Previews list
-these subjects as kept and print the applicable release command. Registry
-records are matched by lane generation or desk identity, never just by path.
+the displayed operation ID can be used as the named gc selector. Retention ends
+only after a successful reap or a durable new set-aside receipt, idempotently on
+retry. A refused or interrupted named action keeps protection; bulk gc leaves a
+restored subject's unfinished set-aside for the same named retry. Previews list
+these subjects as kept and print the applicable release command without
+`--apply`, warning that release removes the folder including ignored files.
+A restored lane's release preview inventories its ignored files even if dirty.
+Registry records are matched by lane generation or desk identity. Pending plain
+checkouts also match their recorded path together with device/inode, preventing
+duplicate intents after interruption before the own lock.
 External changes, including expiration by Git GC, are not rewound or
 reconstructed. No recovery refs or reflog anchors are created.
 
@@ -203,7 +210,10 @@ recovery command. Unrelated expired lanes, registries and branches stay intact.
 Process checks cover cwd, root, descriptors and mappings. A foreign namespace's
 direct bind of this folder or a child holds. A bind of a parent is only visibility:
 translate actual process paths through its mount table into device/path pairs
-and hold on real matches. Readable process paths that cannot be translated reliably hold cleanup;
+and hold on real matches. A mapped file's device field need not match the mount
+table: a translated path match holds. A foreign namespace with a root link other
+than `/` holds as unknown because mount and path roots may differ.
+Readable process paths that cannot be translated reliably hold cleanup;
 unknown translation is never proof of absence. Ordinary shared host-root mounts do not
 hold by themselves. Positive use or unusable proc data holds. Disappearing
 processes/descriptors are skipped; permission-denied observations are counted as

@@ -645,12 +645,12 @@ class GovernedWorktrees:
         diagnostics = [self.governed_worktree_lane_status(
             manifest, lane, manifest_path=manifest_path, worktrees=worktrees, retirement_intents=retirement_intents)
                        for lane in registry['lanes']]
-        from syncwheel_restored import kept_lane, release_command
+        from syncwheel_restored import kept_lane, release_remedy
         keep_events = self.ledger.load_ledger_events(repo_root, manifest_path)
         for lane, status in zip(registry['lanes'], diagnostics):
             retained = kept_lane(keep_events, lane)
             if retained:
-                status['restored_keep'] = release_command(retained)
+                status['restored_keep'] = release_remedy(retained)
         known_paths = {item['path'] for item in diagnostics if item.get('id')}
         known_paths.update(item['moved_path'] for item in diagnostics if item.get('moved_path'))
         for worktree in worktrees:
@@ -1245,8 +1245,8 @@ class GovernedWorktrees:
         repo_root = self.repository.root
         retained = self.restored_lane(lane, manifest_path)
         if retained and event_type != 'governed_worktree_released':
-            from syncwheel_restored import release_command
-            return False, {**self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path), 'code': 'restored_kept', 'remedy': release_command(retained)}
+            from syncwheel_restored import release_remedy
+            return False, {**self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path), 'code': 'restored_kept', 'remedy': release_remedy(retained)}
         if lane['state'] == 'reaped' and lane.get('pending_reason') == 'ledger_pending':
             return True, self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
 

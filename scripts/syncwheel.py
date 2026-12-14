@@ -7347,11 +7347,11 @@ def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, wo
     try:
         events = load_ledger_events(repo_root, manifest_path)
         evidence = receipt_evidence(events)
-        from syncwheel_restored import same_subject
+        from syncwheel_restored import same_subject, pending_checkout
         pending = list(DeliveredWorktrees.pending(events).values())
         def is_pending(row):
             lane = next((lane for lane in registry['lanes'] if lane['id'] == row.get('id')), None)
-            if any(same_subject(op.get('saved_lane'), lane) for op in pending):
+            if any(same_subject(op.get('saved_lane'), lane) or pending_checkout(op, row['path']) for op in pending):
                 return True
             record = next((record for record in worktrees if record['path'] == row['path']), {})
             return any(record.get('locked') == op.get('lock') for op in pending)
@@ -10859,7 +10859,10 @@ def command_gc(args):
     governed_candidates = [c for c in governed_candidates if c['id'] not in delivered_ids]
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     if named_lanes:
-        eligible = {c['id'] for c in governed_candidates} | {c['lane'] for c in delivered['candidates']} | {c.get('restored_selection') for c in delivered['candidates']} | {p.get('lane') for p in delivered.get('pending', []) + delivered.get('completed', []) + delivered.get('held_pending', []) + delivered.get('moved_pending', [])}
+        retirement_rows = [row for category in ('candidates', 'pending', 'completed', 'held_pending', 'moved_pending', 'set_aside')
+                           for row in delivered.get(category, [])]
+        eligible = {c['id'] for c in governed_candidates}
+        eligible.update(row.get(key) for row in retirement_rows for key in ('lane', 'restored_selection'))
         refused = set(named_lanes) - eligible
         if refused:
             diagnostics = {lane['id']: lane for lane in governed_worktree_diagnostics(
@@ -10870,7 +10873,7 @@ def command_gc(args):
                                  + ', '.join(labels)
                                  + '; inspect them with syncwheel status, or use worktree release <lane>')
         governed_candidates = [c for c in governed_candidates if c['id'] in named_lanes]
-        for category in ('candidates', 'held', 'unknown', 'pending', 'completed', 'held_pending'):
+        for category in ('candidates', 'held', 'unknown', 'pending', 'completed', 'held_pending', 'moved_pending', 'set_aside'):
             delivered[category] = [c for c in delivered.get(category, []) if c.get('lane') in named_lanes or c.get('restored_selection') in named_lanes]
     delivered_result = engine.retire_delivered_worktrees(delivered, lanes=named_lanes, fetch=args.fetch, delete_retired=bool(getattr(args, 'delivered', False))) if args.apply else {'retired': [], 'failures': []}
     governed_result = (
@@ -13652,6 +13655,27 @@ def command_worktree_retire_copy(args):
     return 0
 
 
+def restored_release_preview(args, lane, registry_path, status, reason):
+    path = Path(status['path']); pointer = path / '.git'
+    readable = path.is_dir() and pointer.is_file() and not pointer.is_symlink()
+    ignored = [name for name in git(path, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout.split('\0') if name] if readable else []
+    output = {'lane': lane, 'reason': reason, 'registry_path': str(registry_path), 'applied': False,
+              'status': status, 'ignoredFiles': ignored, 'ignoredInventoryUnknown': not readable,
+              'releaseWarning': 'release removes the folder, including ignored files'}
+    if args.json:
+        print(json.dumps(output, indent=2, sort_keys=True))
+    else:
+        print_path_safe(f"release preview for restored worktree {lane['id']}: {path}")
+        print('  release removes the folder, including ignored files; review before adding --apply')
+        for name in ignored:
+            print_path_safe('    ignored: ' + name)
+        if not readable:
+            print('  ignored inventory unavailable; recover the checkout before release')
+        if status.get('code'):
+            print_path_safe(f"  status: {status['code']}; {status['remedy']}")
+    return 0
+
+
 def command_worktree_release(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
@@ -13761,13 +13785,15 @@ def command_worktree_release(args):
                 f"governed worktree lane {lane_id!r} must retry its original --reason "
                 f'{pending_event_reason!r}'
             )
-        if args.apply:
-            _delivered_worktrees(repo_root, manifest, manifest_path).release_restored(lane)
         status = governed_worktree_lane_status(repo_root, manifest, lane)
         if args.apply and status.get('path_moved'):
             lane['path'] = status['path']
             persist()
             status = governed_worktree_lane_status(repo_root, manifest, lane)
+        if not args.apply:
+            from syncwheel_restored import kept_lane
+            if kept_lane(load_ledger_events(repo_root, manifest_path), lane):
+                return restored_release_preview(args, lane, registry_path, status, reason)
         missing_abandoned_path = (
             status['code'] == 'unregistered_worktree'
             and not Path(lane['path']).resolve(strict=False).exists()
@@ -13841,6 +13867,7 @@ def command_worktree_release(args):
             raise SyncwheelError(
                 f"cannot release governed worktree lane {lane_id!r}: {detail['code']}; {detail['remedy']}"
             )
+        _delivered_worktrees(repo_root, manifest, manifest_path).release_restored(lane)
         terminal_type = lane.get('cleanup_event_type') or 'governed_worktree_reaped'
         terminal_reason = lane.get('cleanup_event_reason') or 'expired'
         try:

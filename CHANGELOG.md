@@ -2,6 +2,11 @@
 
 ## 0.54.0
 
+- End restored retention only after successful release or durable set-aside,
+  preserving named retry protection. Print release previews with ignored-file
+  warnings and inventory. Coalesce plain pre-lock intents by checkout identity;
+  hold translated mappings despite device discrepancies and foreign process roots.
+
 - Isolate administration deletion in private custody and retain any directory
   whose identity, token or gitdir is unproven, including during resume.
 - Check process-only filters, ident and encoding. Accept only the small numbered

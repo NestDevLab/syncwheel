@@ -755,7 +755,7 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
 
     process_mount_table = None
 
-    def mark(target, remedy, mapped_device=None):
+    def mark(target, remedy):
         nonlocal unknown
         target = target.removesuffix(' (deleted)').removeprefix('(unreachable)')
         if not target.startswith('/'):
@@ -764,7 +764,7 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
             translated = mount_coordinate(target, process_mount_table)
             for root, result in results.items():
                 host = mount_coordinate(root, own_mounts)
-                if host and translated and (mapped_device is None or mapped_device == host[0]) and host[0] == translated[0] and (translated[1] == host[1] or translated[1].startswith(host[1].rstrip('/') + '/')):
+                if host and translated and host[0] == translated[0] and (translated[1] == host[1] or translated[1].startswith(host[1].rstrip('/') + '/')):
                     result.update(code='visible_process', remedy=remedy)
                 elif host and translated is None:
                     if result['code'] is None:
@@ -812,6 +812,10 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
         try:
             namespace = observe(lambda: os.readlink(process / 'ns/mnt'))
             if namespace and namespace != own_namespace:
+                process_root = observe(lambda: os.readlink(process / 'root'))
+                if process_root is not None and process_root != '/':
+                    unknown = f'process {process.name} has a foreign root; filesystem translation is unproven'
+                    continue
                 mounts = observe(lambda: process_mounts(process / 'mountinfo'))
                 if mounts is not None:
                     if own_mounts is None:
@@ -828,11 +832,10 @@ def inspect_lane_users_many(paths, proc_root=Path('/proc')):
                     return finish()
             def mapped_names():
                 with (process / 'maps').open(errors='surrogateescape') as stream:
-                    return [(fields[5], ':'.join(str(int(part, 16)) for part in fields[3].split(':')))
-                            for line in stream if len(fields := line.rstrip('\n').split(None, 5)) == 6]
-            for mapped, mapped_device in observe(mapped_names) or ():
+                    return [fields[5] for line in stream if len(fields := line.rstrip('\n').split(None, 5)) == 6]
+            for mapped in observe(mapped_names) or ():
                 target = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), os.fsencode(mapped)))
-                if mark(target, f'unmap process {process.name} worktree files first', mapped_device):
+                if mark(target, f'unmap process {process.name} worktree files first'):
                     return finish()
             descriptors = observe(lambda: os.scandir(process / 'fd'))
             if descriptors is not None:
