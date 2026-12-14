@@ -480,6 +480,59 @@ class JournalModeTest(unittest.TestCase):
         self.assertEqual((self.repo / '.git/index').read_bytes(), index)
         self.assertEqual((self.repo / 'notes.txt').read_text(), 'never merged\n')
 
+    def test_realign_preserves_ignored_obstruction_before_any_ref_move(self):
+        _first, head, _tip = self.realign_fixture()
+        self.publish_from_other_clone({'ignored.txt': 'remote\n', 'blocked': 'remote file\n'})
+        with (self.repo / '.git/info/exclude').open('a') as handle:
+            handle.write('ignored.txt\nblocked/\n')
+        (self.repo / 'ignored.txt').write_text('keep ignored\n')
+        (self.repo / 'blocked').mkdir()
+        (self.repo / 'blocked/keep.txt').write_text('keep nested\n')
+        index = (self.repo / '.git/index').read_bytes()
+        module = self.load_module()
+        manifest, _ = module.load_manifest(self.repo)
+        real_git = module.git
+        for reject_ref in (False, True):
+            attempted = []
+            def guarded_git(repo_root, *args, **kwargs):
+                if args[:2] == ('update-ref', 'refs/heads/journal'):
+                    attempted.append(True)
+                    if reject_ref:
+                        return subprocess.CompletedProcess([], 1, '', 'injected ref rejection')
+                return real_git(repo_root, *args, **kwargs)
+            with self.subTest(reject_ref=reject_ref), mock.patch.object(module, 'git', side_effect=guarded_git):
+                with self.assertRaisesRegex(module.SyncwheelError, 'ignored obstruction.*blocked/keep.txt.*ignored.txt'):
+                    module.journal_realign(self.repo, manifest, apply=True)
+            self.assertFalse(attempted)
+            self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+            self.assertEqual((self.repo / '.git/index').read_bytes(), index)
+            self.assertEqual((self.repo / 'ignored.txt').read_text(), 'keep ignored\n')
+            self.assertEqual((self.repo / 'blocked/keep.txt').read_text(), 'keep nested\n')
+
+    def test_realign_rechecks_new_ignored_obstruction_under_checkout_lock(self):
+        _first, head, _tip = self.realign_fixture()
+        self.publish_from_other_clone({'ignored.txt': 'remote\n'})
+        with (self.repo / '.git/info/exclude').open('a') as handle:
+            handle.write('ignored.txt\n')
+        index = (self.repo / '.git/index').read_bytes()
+        module = self.load_module()
+        manifest, _ = module.load_manifest(self.repo)
+        real_git = module.git
+
+        def create_after_backup(repo_root, *args, **kwargs):
+            result = real_git(repo_root, *args, **kwargs)
+            if args and args[0] == 'update-ref' and args[1].startswith('refs/backup/'):
+                (self.repo / 'ignored.txt').write_text('created during backup\n')
+            return result
+
+        with mock.patch.object(module, 'git', side_effect=create_after_backup):
+            with self.assertRaisesRegex(module.SyncwheelError, 'ignored obstruction: ignored.txt'):
+                module.journal_realign(self.repo, manifest, apply=True)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual((self.repo / '.git/index').read_bytes(), index)
+        self.assertEqual((self.repo / 'ignored.txt').read_text(), 'created during backup\n')
+        self.assertFalse((self.repo / '.git/index.lock').exists())
+
     def test_realign_ref_rejection_restores_dirty_files_and_index(self):
         _first, head, _remote_tip = self.realign_fixture()
         (self.repo / 'notes.txt').write_text('staged\n')

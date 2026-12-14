@@ -604,10 +604,15 @@ class JournalWorkflow:
             )
             if refreshed.returncode not in (0, 1):
                 raise SyncwheelError('journal recovery index refresh failed: ' + refreshed.stderr.strip())
-            # Two-tree checkout still refuses dirty overlaps and obstructions.
+            # Git may overwrite ignored paths during checkout. Check explicit
+            # file/directory overlaps under both transaction locks before moving.
+            if checkout_before:
+                self.realign_ignored_obstructions(source, after)
             self.repository.command(repo_root, 'read-tree', '-m', '-u', source, after, env=env)
             moved = self.repository.command(repo_root, 'update-ref', f'refs/heads/{branch}', after, before, check=False)
             if moved.returncode:
+                if checkout_before:
+                    self.realign_ignored_obstructions(after, source)
                 self.repository.command(repo_root, 'read-tree', '-m', '-u', after, source, env=env)
                 raise SyncwheelError('journal recovery ref lease lost; checkout restored: ' + moved.stderr.strip())
             try:
@@ -618,6 +623,8 @@ class JournalWorkflow:
                 )
                 if rolled_back.returncode:
                     raise SyncwheelError('journal recovery index alignment and ref rollback failed; STOP') from exc
+                if checkout_before:
+                    self.realign_ignored_obstructions(after, source)
                 self.repository.command(repo_root, 'read-tree', '-m', '-u', after, source, env=env)
                 raise SyncwheelError('journal recovery index alignment failed; branch rolled back') from exc
 
@@ -719,6 +726,22 @@ class JournalWorkflow:
         content, _fingerprint, mode = self.repository.read_file(target, target.lstat().st_size)
         return content, mode
 
+    def realign_ignored_obstructions(self, before, after):
+        root = self.repository.root
+        changed = [path for path in self.repository.output_bytes(
+            root, 'diff', '--name-only', '--no-renames', '--ignore-submodules=none',
+            '-z', before, after,
+        ).split(b'\0') if path]
+        ignored = self.repository.output_bytes(
+            root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z',
+        ).split(b'\0')
+        conflicts = sorted({path.decode() for path in ignored if path and any(
+            path == target or path.startswith(target + b'/') or target.startswith(path + b'/')
+            for target in changed
+        )})
+        if conflicts:
+            raise SyncwheelError('journal realign refuses ignored obstruction: ' + ', '.join(conflicts))
+
     def realign_status(self):
         return parse_status_entries(self.repository.command(
             self.repository.root, '--no-optional-locks', 'status', '--porcelain=v1', '-z',
@@ -740,6 +763,7 @@ class JournalWorkflow:
         if head == tip:
             return result
         result.update(self.realign_proof(head, tip, published_tips))
+        self.realign_ignored_obstructions(head, tip)
         if self.repository.command(root, 'ls-files', '-u').stdout:
             raise SyncwheelError('journal realign refuses an unmerged index')
         flags = self.repository.output_bytes(root, 'ls-files', '-v', '-z').split(b'\0')
@@ -815,6 +839,8 @@ class JournalWorkflow:
             # The captured working tree is the source of the guarded checkout;
             # the original index stays untouched until the branch transition succeeds.
             try:
+                if self.remote_tip(remote, branch) != tip:
+                    raise SyncwheelError('journal realign remote changed after backup; retry')
                 self.recover_move(branch, head, tip, checkout_before=backup, expected_index=original_index)
             except Exception as exc:
                 raise SyncwheelError(
