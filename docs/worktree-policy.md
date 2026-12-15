@@ -155,3 +155,25 @@ with expiry disabled, a foreign record's old timestamp cannot release that
 hold. `retire-copy` still requires its current known owner, stopped writers,
 reviewed digest and content/recovery proofs. Explicit release and GC keep all
 their existing physical, archival and destructive-operation checks.
+
+## Delivered worktree retirement
+
+Delivered retirement frees no disk space. Preview `gc --delivered`; only
+`gc --apply --delivered` sets the complete folder and administration aside under
+an owned lock, retaining its branch. Restore with `worktree restore-retired <id>`
+(preview) and `--apply`. `worktree list` shows the original path, branch, date,
+size (computed with lstat only) and restore command, also as JSON.
+
+Set-aside and restored folders stay protected from ordinary cleanup, expiry,
+automatic preflights, branch pruning and bulk delivered gc, regardless of lease,
+head or files. Restored subjects require an explicitly named successful release
+or new set-aside. Suggested release commands preview first and warn that release
+removes ignored files too; the restored lane's preview lists them.
+
+To free space, restore and release the lane, or remove it manually after checking
+it. Deletion is future work. Main's ordinary expired-lane cleanup, named release,
+and coordination worktree/branch/backup gc remain unchanged, ignored files
+included, except for this protection. Plain gc and automatic steps never set
+folders aside. Missing delivered lanes/desks can close only their records.
+
+See the [full contract](design/housekeeping-after-merge.md#delivered-worktree-retirement-054).

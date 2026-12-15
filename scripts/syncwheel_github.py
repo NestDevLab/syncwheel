@@ -885,10 +885,61 @@ def merge(request, cwd):
     }
 
 
+def delivered_heads(request, cwd):
+    """Observe a bounded chunk without per-worktree forge subprocesses."""
+    repository = validate_repository(request.get('repository'))
+    heads = request.get('heads')
+    if (not isinstance(heads, list) or not 1 <= len(heads) <= 8
+            or any(not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha) for sha in heads)):
+        raise AdapterError('heads must contain one to eight full commit SHAs')
+    owner, name = _split_repository(repository)
+    fields = 'number state headRefOid headRefName baseRefName mergedAt mergeCommit{oid} baseRepository{nameWithOwner}'
+    aliases = ' '.join(
+        'h' + str(i) + ':object(oid:"' + sha + '"){... on Commit{oid associatedPullRequests(first:50){'
+        + 'pageInfo{hasNextPage} nodes{' + fields + '}}}}' for i, sha in enumerate(heads)
+    )
+    query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner ' + aliases + '}}'
+    graph = run_json(['api', 'graphql', '-f', 'query=' + query,
+                      '-F', 'owner=' + owner, '-F', 'name=' + name], cwd)['value']
+    if not isinstance(graph, dict) or 'errors' in graph or not isinstance(graph.get('data'), dict):
+        raise AdapterError('incomplete delivered-head observation')
+    repo = (graph.get('data') or {}).get('repository') or {}
+    if not isinstance(repo, dict) or str(repo.get('nameWithOwner', '')).casefold() != repository.casefold():
+        raise AdapterError('delivered-head repository mismatch')
+    deliveries = []
+    for i, sha in enumerate(heads):
+        if f'h{i}' not in repo:
+            raise AdapterError('missing delivered-head object')
+        commit = repo[f'h{i}']
+        if commit is None:
+            continue
+        if not isinstance(commit, dict):
+            raise AdapterError('malformed delivered-head object')
+        connection = commit.get('associatedPullRequests')
+        if not isinstance(connection, dict) or not isinstance(connection.get('pageInfo'), dict):
+            raise AdapterError('malformed delivered-head PR connection')
+        if (commit.get('oid') != sha or connection.get('pageInfo', {}).get('hasNextPage') is not False
+                or not isinstance(connection.get('nodes'), list)):
+            raise AdapterError('incomplete delivered-head PR connection')
+        for pr in connection['nodes']:
+            if (not isinstance(pr, dict) or not isinstance(pr.get('baseRepository'), dict)
+                    or not isinstance(pr.get('headRefName'), str)
+                    or not isinstance(pr.get('mergeCommit'), (dict, type(None)))):
+                raise AdapterError('malformed delivered-head PR')
+            if (pr.get('state') == 'MERGED' and pr.get('headRefOid') == sha
+                    and str((pr.get('baseRepository') or {}).get('nameWithOwner', '')).casefold() == repository.casefold()):
+                deliveries.append({'repository': repository, 'head': sha, 'headBranch': pr.get('headRefName'), 'base': pr.get('baseRefName'),
+                                   'number': pr.get('number'), 'mergedAt': pr.get('mergedAt'),
+                                   'mergeCommit': (pr.get('mergeCommit') or {}).get('oid')})
+    return {'repository': repository, 'deliveries': deliveries}
+
+
 def handle(request, cwd):
     if not isinstance(request, dict):
         raise AdapterError("request must be an object")
     operation = request.get("operation")
+    if operation == "delivered_heads":
+        return {"ok": True, "observation": delivered_heads(request, cwd)}
     if operation == "observe":
         return {"schemaVersion": SCHEMA_VERSION, "ok": True, "observation": observe(request, cwd)}
     if operation == "observe_acceptance_authority":

@@ -388,6 +388,25 @@ syncwheel gc --lane <lane>
 syncwheel gc --apply --lane <lane>
 ```
 
+Delivered retirement frees no disk space. Preview `gc --delivered`; only
+`gc --apply --delivered` sets the complete folder and administration aside under
+an owned lock, retaining its branch. Restore with `worktree restore-retired <id>`
+(preview) and `--apply`. `worktree list` shows the original path, branch, date,
+size (computed with lstat only) and restore command, also as JSON.
+
+Set-aside and restored folders stay protected from ordinary cleanup, expiry,
+automatic preflights, branch pruning and bulk delivered gc, regardless of lease,
+head or files. Restored subjects require an explicitly named successful release
+or new set-aside. Suggested release commands preview first and warn that release
+removes ignored files too; the restored lane's preview lists them.
+
+To free space, restore and release the lane, or remove it manually after checking
+it. Deletion is future work. Main's ordinary expired-lane cleanup, named release,
+and coordination worktree/branch/backup gc remain unchanged, ignored files
+included, except for this protection. Plain gc and automatic steps never set
+folders aside. Missing delivered lanes/desks can close only their records.
+Read [the full contract](../../docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
+
 ## Locate the CLI
 
 Syncwheel is available as the PATH `syncwheel` command. Install it with:
@@ -754,7 +773,7 @@ syncwheel gc --apply
 ```
 
 `stack close` never deletes a remote branch. Automatic cleanup after `sync` or
-`publish`, and explicit `gc --apply`, only remove old tombstoned local artifacts
+`publish` only removes old tombstoned local artifacts
 that are clean, unlocked, non-current, and recoverable from the remote state.
 Automatic cleanup is limited to the stacks selected with `--stack` and never
 deletes `backup/*` refs; only an explicit `gc --apply` prunes old backups.
@@ -947,3 +966,9 @@ separate Dev/production sign-off, exact-artifact custody, Dev realignment,
 complete source delivery, unsupported-recovery stops and agent-resource drift.
 It preserves repository approval and managed-state controls; the native-maintenance
 exception remains in its existing reference.
+
+Delivered retirement only sets folders aside and restores them. It never frees
+disk space. Use explicit `gc --apply --delivered` for set-aside/resume, keep the
+own lock throughout rename/repair, and preserve complete missing administration
+for recovery rather than reconstructing it. Only a successful named action ends
+restored retention. Never substitute ordinary cleanup for delivered retirement.

@@ -1,0 +1,170 @@
+"""Round-nine regressions; every repository and proc tree is disposable."""
+
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import test_delivered_worktrees as fixtures
+import syncwheel as api
+import syncwheel_delivered as retirement
+
+
+OLD = {'GIT_COMMITTER_DATE': '2020-01-01T00:00:00Z'}
+
+
+class RetirementRoundNineTest(unittest.TestCase):
+    def setUp(self):
+        self.c = fixtures.DeliveredTest(); self.c.setUp(); self.addCleanup(self.c.doCleanups)
+
+
+    def observed_cleanup_cli(self, c, command):
+        marker = c.tmp / 'cleanup-reached'
+        bootstrap = f"""
+import sys, runpy
+from pathlib import Path
+script = sys.argv.pop(1)
+sys.path.insert(0, str(Path(script).parent))
+import syncwheel_delivered as retirement
+retirement.require_no_visible_lane_users = lambda path: {{'code': None, 'unreadable_others': set()}}
+import syncwheel_worktrees as worktrees
+real_retirement = retirement.DeliveredWorktrees.retire_delivered_worktrees
+def observed_retirement(self, *args, **kwargs):
+    Path({str(marker)!r}).touch()
+    return real_retirement(self, *args, **kwargs)
+retirement.DeliveredWorktrees.retire_delivered_worktrees = observed_retirement
+for name in ('reconcile_governed_worktrees', 'governed_worktree_cleanup_candidates'):
+    real = getattr(worktrees.GovernedWorktrees, name)
+    def observed(self, *args, _real=real, **kwargs):
+        Path({str(marker)!r}).touch()
+        return _real(self, *args, **kwargs)
+    setattr(worktrees.GovernedWorktrees, name, observed)
+sys.argv[0] = script
+runpy.run_path(script, run_name='__main__')
+"""
+        result = subprocess.run([sys.executable, '-c', bootstrap, str(api.__file__), *command,
+                                 '--repo', str(c.repo)], cwd=c.tmp, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.exists(), 'command must reach its real cleanup path')
+
+
+    def test_b1_restored_lane_survives_bulk_and_preflight_matrix_after_lease_expires(self):
+        commands = [('gc', '--no-fetch'), ('gc', '--apply', '--no-fetch'), ('gc', '--apply', '--delivered', '--no-fetch'),
+                    ('stack', 'set', 'other', 'main'), ('sync',), ('publish',),
+                    ('reconcile', '--apply', '--no-fetch', '--rebuild', 'none', '--skip-integration')]
+        for variant in ('clean', 'dirty', 'ignored', 'commit', 'amended'):
+            for command in commands:
+                with self.subTest(variant=variant, command=command):
+                    c = fixtures.DeliveredTest(); c.setUp()
+                    try:
+                        c.cli('stack', 'create', 'other')
+                        self.assertEqual(c.g(c.repo, 'status', '--porcelain'), '')
+                        path = c.worktree(); c.merge(path); lane = c.lane(path)
+                        operation = c.aside()
+                        c.engine.restore_retired(operation['operation'], apply=True)
+                        registry, _ = api.load_governed_worktree_registry(c.repo)
+                        saved = registry['lanes'][0]
+                        self.assertGreater(saved['lease_expires_at'], lane['lease_expires_at'])
+                        saved['lease_expires_at'] = '2000-01-01T00:00:00Z'
+                        api.save_governed_worktree_registry(c.repo, registry)
+                        if variant == 'dirty': (path / 'feature').write_text('working change')
+                        if variant in {'ignored', 'commit', 'amended'}: (path / 'result.secret').write_text('valuable')
+                        if variant in {'commit', 'amended'}:
+                            (path / 'feature').write_text('new source')
+                            c.g(path, 'add', 'feature'); c.g(path, 'commit', '-qm', 'new source')
+                            if variant == 'amended': c.g(path, 'commit', '--amend', '-qm', 'amended source')
+                        head = c.g(path, 'rev-parse', 'HEAD')
+                        content = (path / 'feature').read_bytes()
+                        self.assertEqual(c.g(c.repo, 'status', '--porcelain'), '')
+                        self.observed_cleanup_cli(c, command)
+                        self.assertTrue(path.exists()); self.assertEqual((path / 'feature').read_bytes(), content)
+                        self.assertEqual(c.g(c.repo, 'rev-parse', 'feature'), head)
+                        if variant in {'ignored', 'commit', 'amended'}: self.assertEqual((path / 'result.secret').read_text(), 'valuable')
+                        self.assertTrue(any(row['id'] == lane['id'] for row in api.load_governed_worktree_registry(c.repo)[0]['lanes']))
+                        self.assertEqual(c.engine.plan(False)['kept'][0]['code'], 'restored_kept')
+                    finally: c.doCleanups()
+
+
+    def test_b1_protection_is_durable_before_restore_unlock_and_named_gc_releases_it(self):
+        c = self.c; path = c.worktree(); c.merge(path); c.lane(path); operation = c.aside()
+        def stop(stage):
+            if stage == 'delivered_after_restore_unlock': raise RuntimeError('interrupted restore')
+        with mock.patch.object(api, 'governed_worktree_cleanup_checkpoint', side_effect=stop):
+            with self.assertRaises(RuntimeError): c.engine.restore_retired(operation['operation'], apply=True)
+        c.engine.retire_delivered_worktrees(c.engine.plan(False))
+        self.assertTrue(path.exists())
+        c.engine.restore_retired(operation['operation'], apply=True)
+        selected = c.engine.plan(False, selected_lanes=['feature'])
+        result = c.engine.retire_delivered_worktrees(selected, lanes=['feature'])
+        self.assertEqual(result['failures'], [], result); self.assertFalse(path.exists())
+
+
+    def test_b1_explicit_named_release_ends_retention(self):
+        from syncwheel_restored import kept_lane
+        c = self.c; path = c.worktree(); c.merge(path); lane = c.lane(path)
+        operation = c.aside(); c.engine.restore_retired(operation['operation'], apply=True)
+        c.cli('worktree', 'release', lane['id'], '--reason', 'finished', '--apply')
+        self.assertIsNone(kept_lane(api.load_ledger_events(c.repo, c.manifest_path), lane))
+        self.assertFalse(path.exists())
+
+
+    def test_b1_restored_desks_and_plain_worktrees_are_kept_until_named(self):
+        for desk in (False, True):
+            c = fixtures.DeliveredTest(); c.setUp()
+            try:
+                path = c.worktree(); c.merge(path)
+                if desk: c.register_desk(path)
+                operation = c.aside(); c.engine.restore_retired(operation['operation'], apply=True)
+                self.assertEqual(c.engine.plan(False)['kept'][0]['code'], 'restored_kept')
+                plan = c.engine.plan(False, selected_lanes=[operation['operation']])
+                result = c.engine.retire_delivered_worktrees(plan, lanes=[operation['operation']])
+                self.assertEqual(result['failures'], [], result); self.assertFalse(path.exists())
+            finally: c.doCleanups()
+
+
+    def test_m6_fresh_branches_at_delivered_head_need_their_own_commits(self):
+        c = self.c; path = c.worktree(); c.g(c.repo, 'merge', '--ff-only', 'feature'); c.merge(path, method='merge')
+        head = c.g(path, 'rev-parse', 'HEAD')
+        fresh = c.repo / 'var/syncwheel/fresh'; c.g(c.repo, 'worktree', 'add', '-qb', 'fresh', str(fresh), 'main')
+        c.lane(fresh, base=head)
+        plan = c.engine.plan(False)
+        self.assertIn('no_own_commits', [row['code'] for row in plan['held'] if row['path'] == str(fresh)])
+        unknown = c.repo / 'var/syncwheel/unknown'; c.g(c.repo, 'worktree', 'add', '-qb', 'unknown', str(unknown), 'main')
+        (c.repo / '.git/logs/refs/heads/unknown').unlink()
+        self.assertIn('no_own_commits', [row['code'] for row in c.engine.plan(False)['held'] if row['path'] == str(unknown)])
+
+
+    def test_m7_a_new_lane_at_the_old_path_is_visible_and_releasable(self):
+        c = self.c; path = c.worktree(); c.merge(path); c.lane(path); c.aside()
+        c.g(c.repo, 'worktree', 'add', '-qb', 'two', str(path), 'main'); c.lane(path, id='two')
+        listed = json.loads(c.cli('worktree', 'list', '--json'))
+        self.assertIn('two', [row['id'] for row in listed['lanes']])
+        c.cli('worktree', 'release', 'two', '--reason', 'finished', '--apply')
+        self.assertFalse(path.exists())
+
+
+    def test_m7_a_new_desk_at_the_old_path_keeps_its_identity(self):
+        c = self.c; path = c.worktree(); c.merge(path); c.register_desk(path); c.aside()
+        c.g(c.repo, 'worktree', 'add', '-qb', 'two', str(path), 'main'); desk = c.register_desk(path)
+        listed = json.loads(c.cli('worktree', 'list', '--json'))
+        self.assertIn(desk, listed['desks'])
+        plan = c.engine.plan(False)
+        self.assertTrue(any(row['path'] == str(path) for key in ('candidates', 'held', 'unknown') for row in plan[key]))
+
+
+    def test_messages_manual_unlock_restores_and_missing_admin_names_recovery(self):
+        c = self.c; path = c.worktree(); c.merge(path); operation = c.aside()
+        c.g(c.repo, 'worktree', 'unlock', operation['destination'])
+        c.engine.restore_retired(operation['operation'], apply=True)
+        # A plain worktree is selected by its restored operation ID.
+        plan = c.engine.plan(False, selected_lanes=[operation['operation']])
+        result = c.engine.retire_delivered_worktrees(plan, lanes=[operation['operation']])
+        operation = result['retired'][0]; shutil.rmtree(operation['admin'])
+        with self.assertRaisesRegex(api.SyncwheelError, 'git worktree repair'):
+            c.engine.restore_retired(operation['operation'], apply=True)

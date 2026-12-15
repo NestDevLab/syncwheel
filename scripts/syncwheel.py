@@ -237,6 +237,7 @@ from syncwheel_coordination_state import (
 from syncwheel_manifest import coordination_state_ref
 
 from syncwheel_worktrees import (
+    escape_diagnostic_text,
     GovernedWorktrees,
     GOVERNED_WORKTREE_LOCK_STALE_SECONDS,
     GOVERNED_WORKTREE_LOCK_TIMEOUT_SECONDS,
@@ -379,6 +380,7 @@ from syncwheel_errors import (
     IntegrationReconciliationLeaseDrift,
     ManifestDurabilityError,
     SyncwheelError,
+    WorktreeObservationUnknown,
 )
 
 from syncwheel_manifest import (
@@ -567,7 +569,7 @@ GOVERNED_WORKTREE_REAP_PENDING_REASONS = frozenset({
 })
 JOURNAL_FORBIDDEN_COMMANDS = {
     'stack', 's', 'spoke', 'int', 'i', 'publish', 'sync', 'reconcile', 'rec',
-    'resume', 'coordination', 'coord', 'handoff', 'gc', 'worktree', 'wt',
+    'resume', 'coordination', 'coord', 'handoff', 'worktree', 'wt',
     'plan', 'pl', 'manifest', 'm', 'channel', 'ch',
 }
 
@@ -695,6 +697,7 @@ def run(cmd, cwd=None, check=True, input_text=None, env=None, authorize=True):
         cwd=cwd,
         input=input_text,
         text=True,
+        errors='surrogateescape',
         capture_output=True,
         env=process_env,
     )
@@ -3726,6 +3729,8 @@ def get_current_branch(repo_root):
 
 def get_worktrees(repo_root):
     result = git(repo_root, 'worktree', 'list', '--porcelain', check=False)
+    if result.returncode:
+        raise WorktreeObservationUnknown('Git worktree enumeration failed: ' + result.stderr.strip())
     blocks = []
     block = {}
     for line in result.stdout.splitlines():
@@ -7287,10 +7292,106 @@ def governed_worktree_lane_status(repo_root, manifest, lane, now=None, manifest_
     )
 
 
+class _DeliveredApi:
+    def restoration_lease_seconds(self):
+        return GOVERNED_WORKTREE_DEFAULT_LEASE_SECONDS
+
+    def _governed_worktrees(self, root):
+        return _governed_worktrees(root)
+
+    def _desk_lifecycle(self, root):
+        return _desk_lifecycle(root)
+
+    def get_worktrees(self, root):
+        return get_worktrees(root)
+
+    def load_ledger_events(self, root, path):
+        return load_ledger_events(root, path)
+
+    def github_pr_merge_local_profile(self, root):
+        return github_pr_merge_local_profile(root)
+
+    def github_adapter_request(self, root, request):
+        return github_adapter_request(root, request)
+
+    def governed_worktree_owner(self):
+        return governed_worktree_owner()
+
+    def coordination_profile(self, root):
+        return coordination_profile(root)
+
+    def local_lease_is_active(self, coordination):
+        return local_lease_is_active(coordination)
+
+    def governed_worktree_cleanup_checkpoint(self, stage):
+        return governed_worktree_cleanup_checkpoint(stage)
+
+    def append_ledger_event(self, *args, **kwargs):
+        return append_ledger_event(*args, **kwargs)
+
+
+def _delivered_worktrees(repo_root, manifest, manifest_path):
+    from syncwheel_delivered import DeliveredWorktrees
+    return DeliveredWorktrees(_DeliveredApi(), repo_root, manifest, manifest_path)
+
+
+def delivered_worktree_hints(repo_root, manifest, manifest_path, diagnostics, worktrees, registry):
+    from syncwheel_delivered import receipt_evidence, DeliveredWorktrees
+    try:
+        events = load_ledger_events(repo_root, manifest_path)
+        evidence = receipt_evidence(events)
+        from syncwheel_restored import same_subject, pending_checkout
+        pending = list(DeliveredWorktrees.pending(events).values())
+        def is_pending(row):
+            lane = next((lane for lane in registry['lanes'] if lane['id'] == row.get('id')), None)
+            if any(same_subject(op.get('saved_lane'), lane) or pending_checkout(op, row['path']) for op in pending):
+                return True
+            record = next((record for record in worktrees if record['path'] == row['path']), {})
+            return any(record.get('locked') == op.get('lock') for op in pending)
+        diagnostics[:] = [row for row in diagnostics if not is_pending(row)]
+    except SyncwheelError:
+        return
+    if not evidence:
+        return
+    recorded = {r.get('branch'): r.get('HEAD') for r in worktrees if r.get('branch')}
+    missing = {l['branch'] for l in registry['lanes']} - recorded.keys()
+    if missing:
+        refs = git(repo_root, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)',
+                   *['refs/heads/' + b for b in sorted(missing)], check=False)
+        recorded.update(dict(line.split(' ', 1) for line in refs.stdout.splitlines()))
+    stacks = {s['id']: s for s in manifest.get('stacks', [])}
+    default = (manifest.get('defaults') or {}).get('base_branch')
+    if manifest.get('repository_mode') == 'journal':
+        default = manifest['journal']['branch']
+    for lane in diagnostics:
+        base = stacks.get(lane.get('target'), {}).get('target_branch') or default
+        if recorded.get(lane.get('branch')) and any(
+                e.get('head') == recorded[lane['branch']] and e.get('base') == base for e in evidence):
+            lane['delivery_hint'] = {'code': 'delivery_candidate', 'remedy': (f"preview: syncwheel gc --delivered --lane {shlex.quote(lane['id'])}; "
+                              'gc verifies the full delivery and local safety proof before retirement')}
+
+
+def retired_worktree_list(repo_root, manifest, manifest_path, *, include_size=False):
+    engine = _delivered_worktrees(repo_root, manifest, manifest_path)
+    view = engine.sized_retired_view if include_size else engine.retired_view
+    return [view(operation) for operation in
+            engine.pending(load_ledger_events(repo_root, manifest_path)).values()]
+
+
+def command_worktree_restore_retired(args):
+    repo_root = resolve_repo_root(args.repo)
+    manifest, path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
+    result = _delivered_worktrees(repo_root, manifest, path).restore_retired(args.retired_id, apply=args.apply)
+    if args.json:
+        print_path_safe(json.dumps(result, indent=2))
+    else:
+        print_path_safe(f"{result['operation']}: {result.get('state')}; original: {result['path']}; set aside: {result['destination']}")
+        print_path_safe('restored; branch ' + ('reattached' if result.get('reattached') else 'left detached') if args.apply else result['restore_command'] + ' --apply')
+    return 0
+
+
 def governed_worktree_diagnostics(repo_root, manifest, manifest_path=None):
-    return _governed_worktrees(repo_root).governed_worktree_diagnostics(
-        manifest, manifest_path,
-    )
+    return _governed_worktrees(repo_root).governed_worktree_diagnostics(manifest, manifest_path)
 
 
 def governed_worktree_warning_lines(repo_root, manifest, manifest_path=None):
@@ -10451,7 +10552,7 @@ def backup_branch_records(repo_root):
 
 
 def coordination_gc_plan(
-    repo_root, manifest, fetch=True, state_info=None, implicit=False, stack_scope=None,
+    repo_root, manifest, fetch=True, state_info=None, implicit=False, stack_scope=None, exclude_branches=None,
 ):
     config = coordination_config(manifest)
     if not config or config.get('mode') != 'active-active':
@@ -10486,9 +10587,12 @@ def coordination_gc_plan(
     remote_tips = remote_ref_tips(repo_root, config['remote'], tombstoned_refs)
     candidates = []
     skipped = []
+    exclude_branches = set(exclude_branches or ()) | delivered_branch_exclusions(repo_root)
     for tombstone in tombstones:
         stack_id = tombstone.get('stack')
         branch = tombstone.get('branch')
+        if branch in (exclude_branches or set()):
+            continue
         ref = coordination_tombstone_ref(tombstone)
         closed_at = parse_coordination_timestamp(tombstone.get('closed_at'))
         label = f'{stack_id or branch or "unknown"}'
@@ -10555,6 +10659,8 @@ def coordination_gc_plan(
         backups = []
     worktree_branches = set(worktrees)
     for index, backup in enumerate(backups):
+        if backup['branch'] in (exclude_branches or set()):
+            continue
         if lease_active:
             skipped.append(f"{backup['branch']}: a local coordination lease is active")
             continue
@@ -10583,7 +10689,7 @@ def coordination_gc_candidate_key(candidate):
 
 
 def coordination_gc_candidate_is_current(
-    repo_root, manifest, candidate, fetch, state_info, implicit=False, stack_scope=None,
+    repo_root, manifest, candidate, fetch, state_info, implicit=False, stack_scope=None, exclude_branches=None,
 ):
     refreshed = coordination_gc_plan(
         repo_root,
@@ -10591,7 +10697,7 @@ def coordination_gc_candidate_is_current(
         fetch=fetch,
         state_info=None if fetch else state_info,
         implicit=implicit,
-        stack_scope=stack_scope,
+        stack_scope=stack_scope, exclude_branches=exclude_branches,
     )
     target = coordination_gc_candidate_key(candidate)
     return any(
@@ -10606,9 +10712,11 @@ def coordination_gc_note_skip(plan, candidate):
 
 
 def run_coordination_gc(
-    repo_root, manifest, apply=False, fetch=True, state_info=None, implicit=False, stack_scope=None,
+    repo_root, manifest, apply=False, fetch=True, state_info=None, implicit=False, stack_scope=None, exclude_branches=None,
 ):
     scope = {'implicit': implicit, 'stack_scope': stack_scope}
+    if exclude_branches:
+        scope['exclude_branches'] = exclude_branches
     plan = coordination_gc_plan(repo_root, manifest, fetch=fetch, state_info=state_info, **scope)
     if not apply or not plan['enabled']:
         return plan
@@ -10657,9 +10765,62 @@ def run_coordination_gc(
     return plan
 
 
+def delivered_branch_exclusions(repo_root, manifest_path=None):
+    from syncwheel_delivered import TERMINAL, DeliveredWorktrees
+    from syncwheel_restored import restored_subjects
+    events = load_ledger_events(repo_root, manifest_path)
+    protected = [*DeliveredWorktrees.pending(events).values(), *restored_subjects(events)]
+    kept = {op['branch'] for op in protected if op.get('branch')}
+    # Record-only closure also promises to keep the delivered branch.
+    kept.update(e['payload']['branch'] for e in events if e.get('type') == TERMINAL
+                and e.get('payload', {}).get('state') == 'closed_absent' and e['payload'].get('branch'))
+    return kept
+
+
+def print_path_safe(*values, **kwargs):
+    """Keep diagnostic text valid even on a strict UTF-8 output stream."""
+    print(*(escape_diagnostic_text(value) for value in values), **kwargs)
+
+
+def run_delivered_gc(args, repo_root, manifest, manifest_path):
+    engine = _delivered_worktrees(repo_root, manifest, manifest_path)
+    named = list(dict.fromkeys(args.lanes or []))
+    if args.apply:
+        _manifest_storage.load_repaired_ledger_events(repo_root, manifest_path)
+    section = engine.plan(fetch=args.fetch, selected_lanes=named)
+    if named:
+        rows = section['candidates'] + section.get('set_aside', [])
+        eligible = {row.get(key) for row in rows for key in ('lane', 'restored_selection')}
+        refused = set(named) - eligible
+        if refused:
+            raise SyncwheelError('gc --lane names subjects that are not delivered retirement candidates: '
+                                 + ', '.join(sorted(refused)))
+        for category in ('candidates', 'held', 'unknown', 'kept', 'set_aside'):
+            section[category] = [row for row in section.get(category, [])
+                                 if row.get('lane') in named or row.get('restored_selection') in named]
+    result = engine.retire_delivered_worktrees(section, lanes=named) if args.apply else {'retired': [], 'failures': []}
+    output = {'applied': bool(args.apply), 'delivered_worktrees': {**section, **result}}
+    if args.json:
+        print_path_safe(json.dumps(output, indent=2))
+    else:
+        print('gc: delivered set aside only; no disk space is freed')
+        for category in ('candidates', 'held', 'unknown', 'kept', 'set_aside'):
+            for row in section.get(category, []):
+                print_path_safe(f"  {category}: {row['path']}; " + row.get('remedy', row.get('restore_command', 'set aside intact')))
+        for row in result['retired']:
+            print_path_safe(f"  {row['state']}: {row['path']}; " + row['restore_command'])
+        for row in result['failures']:
+            print_path_safe(f"  {row['path']}: {row['code']}; {row['remedy']}")
+        if not args.apply:
+            print('gc: preview; pass --apply --delivered to set eligible folders aside')
+    return 1 if result['failures'] else 0
+
+
 def command_gc(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
+    if getattr(args, 'delivered', False):
+        return run_delivered_gc(args, repo_root, manifest, manifest_path)
     governed_candidates = governed_worktree_cleanup_candidates(repo_root, manifest)
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     candidate_ids = None
@@ -10699,6 +10860,7 @@ def command_gc(args):
     # artifacts are reported, never removed.
     plan = run_coordination_gc(
         repo_root, manifest, apply=args.apply and not named_lanes, fetch=args.fetch,
+        exclude_branches=delivered_branch_exclusions(repo_root, manifest_path),
     )
     plan['applied'] = bool(args.apply)
     plan['governed_worktrees'] = governed_worktree_diagnostics(repo_root, manifest, manifest_path)
@@ -13084,11 +13246,15 @@ def command_worktree_list(args):
     if args.json:
         print(json.dumps({
             'registryPath': diagnostics['registry_path'],
+            'retired': retired_worktree_list(repo_root, manifest, manifest_path, include_size=True),
             'lanes': lanes,
             'desks': desks if not args.problems else [],
             'counts': governed_worktree_problem_counts(diagnostics['lanes']),
         }, indent=2, sort_keys=True))
         return 0
+    for operation in retired_worktree_list(repo_root, manifest, manifest_path, include_size=True):
+        print_path_safe(f"{operation['operation']}  state={operation['state']}  since={operation.get('set_aside_at')}  bytes={operation['bytes']}")
+        print_path_safe(f"    original: {operation['path']}; saved: {operation['destination']}; {operation['restore_command']}")
     for desk in desks if not args.problems else ():
         print(f"{desk['stack']}  kind=replay-desk  branch={desk['branch']}")
         print(f"    path: {desk['path']}")
@@ -13103,6 +13269,10 @@ def command_worktree_list(args):
         print(f"    path: {lane.get('path')}")
         if lane.get('code') and lane.get('remedy'):
             print(f"    remedy: {lane['remedy']}")
+        if lane.get('restored_keep'):
+            print_path_safe('    kept after restore; release: ' + lane['restored_keep'])
+        if lane.get('delivery_hint'):
+            print(f"    delivery: {lane['delivery_hint']['remedy']}")
     return 0
 
 
@@ -13434,6 +13604,27 @@ def command_worktree_retire_copy(args):
     return 0
 
 
+def restored_release_preview(args, lane, registry_path, status, reason):
+    path = Path(status['path']); pointer = path / '.git'
+    readable = path.is_dir() and pointer.is_file() and not pointer.is_symlink()
+    ignored = [name for name in git(path, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout.split('\0') if name] if readable else []
+    output = {'lane': lane, 'reason': reason, 'registry_path': str(registry_path), 'applied': False,
+              'status': status, 'ignoredFiles': ignored, 'ignoredInventoryUnknown': not readable,
+              'releaseWarning': 'release removes the folder, including ignored files'}
+    if args.json:
+        print(json.dumps(output, indent=2, sort_keys=True))
+    else:
+        print_path_safe(f"release preview for restored worktree {lane['id']}: {path}")
+        print('  release removes the folder, including ignored files; review before adding --apply')
+        for name in ignored:
+            print_path_safe('    ignored: ' + name)
+        if not readable:
+            print('  ignored inventory unavailable; recover the checkout before release')
+        if status.get('code'):
+            print_path_safe(f"  status: {status['code']}; {status['remedy']}")
+    return 0
+
+
 def command_worktree_release(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
@@ -13548,6 +13739,10 @@ def command_worktree_release(args):
             lane['path'] = status['path']
             persist()
             status = governed_worktree_lane_status(repo_root, manifest, lane)
+        if not args.apply:
+            from syncwheel_restored import kept_lane
+            if kept_lane(load_ledger_events(repo_root, manifest_path), lane):
+                return restored_release_preview(args, lane, registry_path, status, reason)
         missing_abandoned_path = (
             status['code'] == 'unregistered_worktree'
             and not Path(lane['path']).resolve(strict=False).exists()
@@ -13621,6 +13816,7 @@ def command_worktree_release(args):
             raise SyncwheelError(
                 f"cannot release governed worktree lane {lane_id!r}: {detail['code']}; {detail['remedy']}"
             )
+        _delivered_worktrees(repo_root, manifest, manifest_path).release_restored(lane)
         terminal_type = lane.get('cleanup_event_type') or 'governed_worktree_reaped'
         terminal_reason = lane.get('cleanup_event_reason') or 'expired'
         try:
@@ -13891,6 +14087,7 @@ def command_status(args):
         output['validation'] = validation
         output['plan'] = build_plan(repo_root, manifest, validation)
         output['governed_worktrees'] = governed_worktree_diagnostics(repo_root, manifest, manifest_path)
+        output['retired_worktrees'] = retired_worktree_list(repo_root, manifest, manifest_path)
         if _READONLY_DIAGNOSTICS.get():
             emit_governed_worktree_warnings(
                 repo_root, manifest, args.json, manifest_path, lanes=output['governed_worktrees']['lanes'],
@@ -13899,49 +14096,53 @@ def command_status(args):
             repo_root, manifest, manifest_path,
         )
     if args.json:
-        print(json.dumps(output, indent=2))
+        print_path_safe(json.dumps(output, indent=2))
         primary = output['validation']['details'].get('primary_checkout') if manifest else None
         return 1 if primary and not primary['compliant'] else 0
-    print(f"repo: {snapshot['repo_root']}")
-    print(f"current_branch: {snapshot['current_branch']}")
-    print(f"canonical_remote_head: {snapshot['canonical_remote_head'] or 'unknown'}")
-    print(f"manifest: {manifest_path if manifest else 'missing'}")
+    print_path_safe(f"repo: {snapshot['repo_root']}")
+    print_path_safe(f"current_branch: {snapshot['current_branch']}")
+    print_path_safe(f"canonical_remote_head: {snapshot['canonical_remote_head'] or 'unknown'}")
+    print_path_safe(f"manifest: {manifest_path if manifest else 'missing'}")
     if manifest:
-        print(f"authority: {format_authority_policy(output['authority'])}")
-        print(f"authority_source: {output['authority_provenance']['source']}")
-    print('\nremotes:')
+        print_path_safe(f"authority: {format_authority_policy(output['authority'])}")
+        print_path_safe(f"authority_source: {output['authority_provenance']['source']}")
+    print_path_safe('\nremotes:')
     for line in snapshot['remotes']:
-        print(f'  - {line}')
-    print('\nworktrees:')
+        print_path_safe(f'  - {line}')
+    print_path_safe('\nworktrees:')
     for worktree in snapshot['worktrees']:
         branch = worktree.get('branch', 'DETACHED')
-        print(f"  - {worktree.get('path')} ({branch})")
+        print_path_safe(f"  - {worktree.get('path')} ({branch})")
     if manifest:
+        for operation in output['retired_worktrees']:
+            print_path_safe(f"set aside: {operation['operation']} ({operation['state']}); {operation['restore_command']}")
         governed = output['governed_worktrees']['lanes']
-        print('\ngoverned worktrees:')
+        print_path_safe('\ngoverned worktrees:')
         if not governed:
-            print('  - none')
+            print_path_safe('  - none')
         for lane in governed:
             detail = f" ({lane['code']})" if lane['code'] else ''
-            print(f"  - {lane['id'] or lane['branch']}: state={lane['state']}{detail}")
-    print('\nstashes:')
+            print_path_safe(f"  - {lane['id'] or lane['branch']}: state={lane['state']}{detail}")
+            if lane.get('delivery_hint'):
+                print_path_safe(f"    delivery: {lane['delivery_hint']['remedy']}")
+    print_path_safe('\nstashes:')
     if snapshot['stashes']:
         for line in snapshot['stashes']:
-            print(f'  - {line}')
+            print_path_safe(f'  - {line}')
     else:
-        print('  - none')
+        print_path_safe('  - none')
     if manifest:
         validation = output['validation']
-        print('\nmanifest validation:')
+        print_path_safe('\nmanifest validation:')
         if validation['errors']:
             for line in validation['errors']:
-                print(f'  - ERROR: {line}')
+                print_path_safe(f'  - ERROR: {line}')
         if validation['warnings']:
             for line in validation['warnings']:
-                print(f'  - WARN: {line}')
+                print_path_safe(f'  - WARN: {line}')
         if not validation['errors'] and not validation['warnings']:
-            print('  - OK')
-        print('\nstack state:')
+            print_path_safe('  - OK')
+        print_path_safe('\nstack state:')
         for item in validation['details']['stacks']:
             summary = []
             summary.append('branch=present' if item['branch_exists'] else 'branch=missing')
@@ -13951,10 +14152,10 @@ def command_status(args):
                 summary.append(f"missing_from_integration={len(item['missing_from_integration'])}")
             if item['missing_commits']:
                 summary.append(f"missing_commits={len(item['missing_commits'])}")
-            print(f"  - {item['id']}: {', '.join(summary)}")
-        print('\nchannel state:')
+            print_path_safe(f"  - {item['id']}: {', '.join(summary)}")
+        print_path_safe('\nchannel state:')
         if not validation['details']['channels']:
-            print('  - none')
+            print_path_safe('  - none')
         for item in validation['details']['channels']:
             summary = [
                 'branch=present' if item['branch_exists'] else 'branch=missing',
@@ -13965,8 +14166,8 @@ def command_status(args):
                 summary.append('base_drifted=yes')
             if item['expired']:
                 summary.append('expired=yes')
-            print(f"  - {item['id']}: {', '.join(summary)}")
-        print('\nplan:')
+            print_path_safe(f"  - {item['id']}: {', '.join(summary)}")
+        print_path_safe('\nplan:')
         if output['plan']:
             for action in output['plan']:
                 line = action['type']
@@ -13974,9 +14175,9 @@ def command_status(args):
                     line += f" stack={action['stack']}"
                 if 'branch' in action:
                     line += f" branch={action['branch']}"
-                print(f'  - {line}')
+                print_path_safe(f'  - {line}')
         else:
-            print('  - no actions needed')
+            print_path_safe('  - no actions needed')
     primary = output['validation']['details'].get('primary_checkout') if manifest else None
     return 1 if primary and not primary['compliant'] else 0
 
@@ -15828,6 +16029,8 @@ def command_channel_close(args):
     ref = f'refs/heads/{branch}'
     current = ref_tip(repo_root, branch)
     if args.delete_local and current:
+        if branch in delivered_branch_exclusions(repo_root, manifest_path):
+            raise SyncwheelError('retirement protects this branch; restore and release its named lane first')
         if find_worktree_for_branch(repo_root, branch):
             raise SyncwheelError(f'cannot delete checked-out channel branch: {branch}')
         applied = latest_channel_event(repo_root, manifest_path, channel['id'], 'channel_applied')
@@ -16923,6 +17126,8 @@ def command_stack_archive(args):
 def command_stack_close(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
+    if getattr(args, 'delete_branch', False) and require_stack(manifest, args.stack)['branch'] in delivered_branch_exclusions(repo_root, manifest_path):
+        raise SyncwheelError('retirement protects this branch; restore and release its named lane first')
     return _stack_lifecycle(repo_root).command_stack_close(args, manifest, manifest_path)
 
 
@@ -18540,6 +18745,7 @@ def command_reconcile(args):
             fetch=True,
             implicit=True,
             stack_scope=set(args.stack) if args.stack else None,
+            exclude_branches=delivered_branch_exclusions(repo_root, manifest_path),
         )
         if gc_plan.get('applied_candidates'):
             print(f"automatic gc: processed {len(gc_plan['applied_candidates'])} eligible local artifact(s)")
@@ -21899,7 +22105,7 @@ def governed_worktree_preflight(args):
         # explicit mode must not clean up either related or unrelated lanes.
         emit_governed_worktree_warnings(repo_root, manifest, json_mode=bool(getattr(args, 'json', False)), manifest_path=manifest_path)
         return
-    if args.func in {command_worktree_open, command_worktree_list}:
+    if args.func in {command_worktree_open, command_worktree_list, command_worktree_restore_retired}:
         # Open checks its own target and registry under the lock, and list is
         # the detailed view of the same diagnostics. Recovery of unrelated
         # lanes belongs to explicit release and gc commands.
@@ -22262,7 +22468,7 @@ def stack_adoption_preflight(args):
 def execute_parsed_command(args):
     stack_absorb_preflight(args)
     recover_control_manifest_before_command(args)
-    if args.command in JOURNAL_FORBIDDEN_COMMANDS and hasattr(args, 'repo'):
+    if (args.command in JOURNAL_FORBIDDEN_COMMANDS or (args.func == command_gc and not args.delivered)) and hasattr(args, 'repo'):
         repo_root, manifest_path = resolve_command_manifest_selection(args)
         manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
         if manifest and manifest.get('repository_mode') == 'journal':
@@ -22401,12 +22607,26 @@ def main():
     # Retire-copy owns its explicit, locally journaled writes. Standard
     # startup reconciliation, hooks, and implicit ref authorizations stay off.
     readonly_diagnostics = (
-        args.func == command_worktree_list
+        args.func in {command_worktree_list, command_worktree_restore_retired}
         or retire_copy or recover_stack
         or (args.func in {command_status, command_check} and not args.fetch)
         or (desk_release and not args.apply)
     )
     try:
+        if args.func in {command_gc, command_worktree_restore_retired}:
+            args.repo = args.repo or os.environ.get(ENV_REPO)
+            selected_root, selected_path = resolve_command_manifest_selection(args)
+            isolated_gc = args.func == command_worktree_restore_retired or args.delivered
+            if isolated_gc:
+                SYNCWHEEL_OWNS_REF_MOVES = bool(args.apply)
+                SYNCWHEEL_REF_AUTH_REPO = selected_root
+                diagnostic_scope = _READONLY_DIAGNOSTICS.set(not args.apply)
+                authorization_scope = _EXPLICIT_REF_AUTHORIZATION.set(bool(args.apply))
+                try:
+                    return args.func(args)
+                finally:
+                    _EXPLICIT_REF_AUTHORIZATION.reset(authorization_scope)
+                    _READONLY_DIAGNOSTICS.reset(diagnostic_scope)
         if args.func == command_repo_acceptance:
             return command_repo_acceptance(args)
         if args.func in {command_worktree_policy, command_actor_recovery}:
@@ -22687,6 +22907,7 @@ def command_handlers():
         'command_use': command_use,
         'command_validate': command_validate,
         'command_worktree_list': command_worktree_list,
+        'command_worktree_restore_retired': command_worktree_restore_retired,
         'command_worktree_lock': command_worktree_lock,
         'command_worktree_open': command_worktree_open,
         'command_worktree_release': command_worktree_release,
@@ -22852,6 +23073,9 @@ class _GovernedWorktreeRepository:
 
     def governed_lane_remedy(self, *args, **kwargs):
         return governed_lane_remedy(*args, **kwargs)
+
+    def delivered_worktree_hints(self, *args):
+        return delivered_worktree_hints(*args)
 
     def governed_worktree_registry_io_checkpoint(self, *args, **kwargs):
         return governed_worktree_registry_io_checkpoint(*args, **kwargs)

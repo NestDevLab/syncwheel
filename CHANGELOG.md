@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.54.0
+
+- Set exactly delivered worktrees aside intact by atomic rename and Git repair,
+  retaining branches, ignored files and complete administration. Only explicit
+  `gc --apply --delivered` sets aside or resumes; no folder deletion or disk-space
+  reclamation is included. Close matching lane/desk records, including records
+  whose delivered folder is already gone.
+- Add preview-first `worktree restore-retired` and a read-only list of original
+  paths, branches, dates, lstat sizes and restore commands. Preserve interrupted
+  set-aside/restore operations under an owned lock.
+- Protect set-aside/restored folders from ordinary cleanup and branch pruning
+  until a successful named action. Preview release with an ignored-file warning
+  and inventory; coalesce plain pre-lock intents by checkout identity. Distinguish
+  new lanes/desks at old paths and require proven own branch contributions.
+- Use exact local merge receipts or bounded forge evidence, support delivered-only
+  journal gc and keep ledger metadata outside journal admission.
+
 ## 0.53.26 - 2026-12-14
 
 - Clarify repair errors to claim certainty only with proof and give recovery steps. Refresh the startup update notice after an upgrade, and add guard and lease regression tests.

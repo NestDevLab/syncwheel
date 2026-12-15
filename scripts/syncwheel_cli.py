@@ -596,6 +596,7 @@ def build_parser(commands, version):
         parents=[common],
     )
     gc_p.add_argument('-F', '--no-fetch', dest='fetch', action='store_false')
+    gc_p.add_argument('--delivered', action='store_true', help='set delivered worktrees aside intact; never delete them')
     gc_p.add_argument('-a', '--apply', action='store_true')
     gc_p.add_argument('-j', '--json', action='store_true')
     gc_p.add_argument(
@@ -624,6 +625,12 @@ def build_parser(commands, version):
     worktree_list_p.add_argument('-P', '--problems', action='store_true', help='show only lanes that need attention')
     worktree_list_p.add_argument('-j', '--json', action='store_true')
     worktree_list_p.set_defaults(func=commands['command_worktree_list'])
+
+    restore_p = worktree_sub.add_parser('restore-retired', parents=[common], help='preview or restore a complete folder set aside by delivered retirement')
+    restore_p.add_argument('retired_id')
+    restore_p.add_argument('--apply', action='store_true')
+    restore_p.add_argument('--json', action='store_true')
+    restore_p.set_defaults(func=commands['command_worktree_restore_retired'])
 
     worktree_release_p = worktree_sub.add_parser('release', parents=[common])
     worktree_release_p.add_argument('lane')
@@ -1395,6 +1402,7 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_stack_land'],
         commands['command_stack_merge_pr'],
         commands['command_worktree_release'],
+        commands['command_worktree_restore_retired'],
         commands['command_gc'],
     ), mutates='apply', manifest_mutates='apply')
     register((commands['command_worktree_retire_copy'],), mutates='apply')

@@ -37,6 +37,8 @@ py-modules = [
   "syncwheel_replay",
   "syncwheel_desks",
   "syncwheel_worktrees",
+  "syncwheel_delivered",
+  "syncwheel_restored",
   "syncwheel_worktree_policy",
   "syncwheel_policy",
   "syncwheel_execution_policy",

@@ -124,6 +124,13 @@ def admit_paths(repo_root, journal, entries, paths=None, *, read_file=journal_re
         path = entry['path']
         if paths is not None and path not in paths:
             continue
+        parts = Path(path).parts
+        ledger_metadata = (parts[:2] == ('.syncwheel', 'ledger')
+                           or (parts[:2] == ('.syncwheel', 'manifests')
+                               and any(part.endswith('-ledger') for part in parts[2:])))
+        if ledger_metadata:
+            excluded.append(entry)
+            continue
         if not journal_path_matches(path, journal['include']) or journal_path_matches(path, journal['exclude']):
             excluded.append(entry)
             continue

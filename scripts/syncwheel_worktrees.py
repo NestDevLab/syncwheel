@@ -25,6 +25,10 @@ from syncwheel_manifest import (
     require_stack, safe_ref_segment,
 )
 
+def escape_diagnostic_text(value):
+    return str(value).encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover
@@ -520,7 +524,19 @@ class GovernedWorktrees:
         primary = Path(worktrees[0]['path']).resolve() if worktrees else Path(repo_root).resolve()
         return resolve_worktree_root_path(primary, effective_worktree_root(manifest)).resolve()
 
-    def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None):
+    def delivered_retirement_for_lane(self, lane, manifest_path=None, *, retirement_intents=None):
+        from syncwheel_delivered import DeliveredWorktrees, moved_retirement_present
+        pending = retirement_intents if retirement_intents is not None else DeliveredWorktrees.pending(
+            self.ledger.load_ledger_events(self.repository.root, manifest_path))
+        from syncwheel_restored import same_subject
+        intent = next((operation for operation in pending.values() if same_subject(operation.get('saved_lane'), lane)), None)
+        return intent if intent and moved_retirement_present(intent) else None
+
+    def restored_lane(self, lane, manifest_path=None):
+        from syncwheel_restored import kept_lane
+        return kept_lane(self.ledger.load_ledger_events(self.repository.root, manifest_path), lane)
+
+    def governed_worktree_lane_status(self, manifest, lane, now=None, manifest_path=None, *, worktrees=None, retirement_intents=None):
         repo_root = self.repository.root
         now = now or datetime.datetime.now(datetime.timezone.utc)
         # Only diagnostics supplies a snapshot; mutation callers retain live reads.
@@ -545,6 +561,11 @@ class GovernedWorktrees:
             'target': lane.get('target'), 'lease_expires_at': lane['lease_expires_at'],
             'code': None, 'remedy': None,
         }
+        retirement = self.delivered_retirement_for_lane(lane, manifest_path, retirement_intents=retirement_intents)
+        if retirement:
+            status.update(path=str(registered_path), moved_path=retirement['destination'], code='retirement_moved',
+                          remedy=f"original: {registered_path}; moved: {retirement['destination']}; preserve both locations; syncwheel worktree restore-retired {retirement['operation']} --apply, or gc --apply --delivered to continue")
+            return status
         if path_moved:
             status['registered_path'] = str(registered_path)
             status['path_moved'] = True
@@ -619,10 +640,19 @@ class GovernedWorktrees:
         registry, path = self.load_governed_worktree_registry()
         worktrees = self.repository.get_worktrees(repo_root)
         root = self.governed_worktree_root(manifest, worktrees=worktrees)
+        from syncwheel_delivered import DeliveredWorktrees
+        retirement_intents = DeliveredWorktrees.pending(self.ledger.load_ledger_events(repo_root, manifest_path))
         diagnostics = [self.governed_worktree_lane_status(
-            manifest, lane, manifest_path=manifest_path, worktrees=worktrees)
+            manifest, lane, manifest_path=manifest_path, worktrees=worktrees, retirement_intents=retirement_intents)
                        for lane in registry['lanes']]
+        from syncwheel_restored import kept_lane, release_remedy
+        keep_events = self.ledger.load_ledger_events(repo_root, manifest_path)
+        for lane, status in zip(registry['lanes'], diagnostics):
+            retained = kept_lane(keep_events, lane)
+            if retained:
+                status['restored_keep'] = release_remedy(retained)
         known_paths = {item['path'] for item in diagnostics if item.get('id')}
+        known_paths.update(item['moved_path'] for item in diagnostics if item.get('moved_path'))
         for worktree in worktrees:
             worktree_path = Path(worktree['path']).resolve(strict=False)
             if worktree_path == Path(repo_root).resolve(strict=False) or not path_is_relative_to(worktree_path, root):
@@ -635,6 +665,9 @@ class GovernedWorktrees:
                     'code': 'unregistered_worktree',
                     'remedy': 'inspect it manually; Syncwheel will not remove an unregistered worktree',
                 })
+        hints = getattr(self.observer, 'delivered_worktree_hints', None)
+        if hints:
+            hints(repo_root, manifest, manifest_path, diagnostics, worktrees, registry)
         return {'registry_path': str(path), 'lanes': diagnostics}
 
     def governed_worktree_warning_lines(self, manifest, manifest_path=None, lanes=None):
@@ -645,9 +678,10 @@ class GovernedWorktrees:
             if not lane['code']:
                 continue
             label = lane['id'] or lane['branch'] or lane['path']
-            lines.append(
+            lines.append(escape_diagnostic_text(
                 f"governed worktree {label}: {lane['code']}; {lane['remedy']}"
-            )
+                + (f"; delivery hint: {lane['delivery_hint']['remedy']}" if lane.get('delivery_hint') else '')
+            ))
         return lines
 
     def emit_governed_worktree_warnings(self, manifest, json_mode=False, manifest_path=None, *, lanes=None):
@@ -912,7 +946,7 @@ class GovernedWorktrees:
         for admin_dir in sorted(item for item in worktrees_dir.iterdir() if item.is_dir()):
             gitdir_path = admin_dir / 'gitdir'
             try:
-                raw_gitdir = gitdir_path.read_text(encoding='utf-8').strip()
+                raw_gitdir = gitdir_path.read_text(encoding='utf-8', errors='surrogateescape').strip()
             except OSError:
                 continue
             candidate = Path(raw_gitdir)
@@ -927,8 +961,8 @@ class GovernedWorktrees:
         path = Path(path).resolve(strict=False)
         admin_dir = Path(admin_dir).resolve(strict=False)
         try:
-            raw_gitdir = (admin_dir / 'gitdir').read_text(encoding='utf-8').strip()
-            head = (admin_dir / 'HEAD').read_text(encoding='utf-8').strip()
+            raw_gitdir = (admin_dir / 'gitdir').read_text(encoding='utf-8', errors='surrogateescape').strip()
+            head = (admin_dir / 'HEAD').read_text(encoding='utf-8', errors='surrogateescape').strip()
         except OSError:
             return False
         registered_gitdir = Path(raw_gitdir)
@@ -1185,6 +1219,9 @@ class GovernedWorktrees:
         candidates = []
         for lane in registry['lanes']:
             status = self.governed_worktree_lane_status(manifest, lane)
+            retained = self.restored_lane(lane)
+            if retained:
+                continue
             if lane['state'] == 'active' and status['code'] != 'expired':
                 continue
             if lane['state'] == 'reaped' and lane.get('pending_reason') != 'ledger_pending':
@@ -1206,10 +1243,16 @@ class GovernedWorktrees:
         existing_private_custody=None,
     ):
         repo_root = self.repository.root
+        retained = self.restored_lane(lane, manifest_path)
+        if retained and event_type != 'governed_worktree_released':
+            from syncwheel_restored import release_remedy
+            return False, {**self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path), 'code': 'restored_kept', 'remedy': release_remedy(retained)}
         if lane['state'] == 'reaped' and lane.get('pending_reason') == 'ledger_pending':
-            return True, self.governed_worktree_lane_status(manifest, lane)
+            return True, self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
 
-        status = self.governed_worktree_lane_status(manifest, lane)
+        status = self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
+        if status.get('code') == 'retirement_moved':
+            return False, status
         lock, lock_failure = self.lock_governed_worktree_for_cleanup(lane)
         if lock_failure:
             return False, {**status, **lock_failure}
@@ -1504,7 +1547,7 @@ class GovernedWorktrees:
         lane['pending_reason'] = 'ledger_pending'
         if persist:
             persist()
-        return True, self.governed_worktree_lane_status(manifest, lane)
+        return True, self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
 
     def append_governed_worktree_cleanup_event(self, lane, manifest_path=None):
         repo_root = self.repository.root
@@ -1530,7 +1573,11 @@ class GovernedWorktrees:
                 self.prune_governed_worktree_stale_locks(manifest_path)
             registry, _ = self.load_governed_worktree_registry()
             persist = self.governed_worktree_registry_cas_persister(registry)
-            protect_lane = self.automatic_cleanup_hold() if protect_foreign_lanes else None
+            foreign_hold = self.automatic_cleanup_hold() if protect_foreign_lanes else None
+            from syncwheel_restored import kept_lane
+            keep_events = self.ledger.load_ledger_events(repo_root, manifest_path)
+            protect_lane = lambda lane: (bool(kept_lane(keep_events, lane))
+                                         or (foreign_hold and foreign_hold(lane)))
             self.recover_governed_worktree_registry_from_ledger(
                 registry,
                 persist,
@@ -1549,7 +1596,7 @@ class GovernedWorktrees:
                     continue
                 if protect_lane and protect_lane(lane):
                     continue
-                status = self.governed_worktree_lane_status(manifest, lane)
+                status = self.governed_worktree_lane_status(manifest, lane, manifest_path=manifest_path)
                 if (
                     status.get('path_moved')
                     and (repair_all_paths or candidate_ids is None or lane['id'] in candidate_ids)

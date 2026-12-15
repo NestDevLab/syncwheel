@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.26`
+Current version: `0.54.0`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -553,6 +553,25 @@ control metadata, including authorization records, persistent caches and
 startup state. They do not start update maintenance or clean up stale authorization records. Delivery
 validation can still calculate projections using temporary Git objects and
 checkouts; explicit fetch remains a separate, requested operation.
+
+Delivered retirement frees no disk space. Preview `gc --delivered`; only
+`gc --apply --delivered` sets the complete folder and administration aside under
+an owned lock, retaining its branch. Restore with `worktree restore-retired <id>`
+(preview) and `--apply`. `worktree list` shows the original path, branch, date,
+size (computed with lstat only) and restore command, also as JSON.
+
+Set-aside and restored folders stay protected from ordinary cleanup, expiry,
+automatic preflights, branch pruning and bulk delivered gc, regardless of lease,
+head or files. Restored subjects require an explicitly named successful release
+or new set-aside. Suggested release commands preview first and warn that release
+removes ignored files too; the restored lane's preview lists them.
+
+To free space, restore and release the lane, or remove it manually after checking
+it. Deletion is future work. Main's ordinary expired-lane cleanup, named release,
+and coordination worktree/branch/backup gc remain unchanged, ignored files
+included, except for this protection. Plain gc and automatic steps never set
+folders aside. Missing delivered lanes/desks can close only their records.
+See the [retirement contract](docs/design/housekeeping-after-merge.md#delivered-worktree-retirement-054).
 
 To retire a known dead or abandoned lane deliberately, preview the operation
 first and provide a durable reason:
