@@ -34,6 +34,11 @@ sys.path.insert(0, str(Path(script).parent))
 import syncwheel_delivered as retirement
 retirement.require_no_visible_lane_users = lambda path: {{'code': None, 'unreadable_others': set()}}
 import syncwheel_worktrees as worktrees
+real_retirement = retirement.DeliveredWorktrees.retire_delivered_worktrees
+def observed_retirement(self, *args, **kwargs):
+    Path({str(marker)!r}).touch()
+    return real_retirement(self, *args, **kwargs)
+retirement.DeliveredWorktrees.retire_delivered_worktrees = observed_retirement
 for name in ('reconcile_governed_worktrees', 'governed_worktree_cleanup_candidates'):
     real = getattr(worktrees.GovernedWorktrees, name)
     def observed(self, *args, _real=real, **kwargs):
@@ -59,7 +64,7 @@ runpy.run_path(script, run_name='__main__')
                     c = fixtures.DeliveredTest(); c.setUp()
                     try:
                         c.cli('stack', 'create', 'other')
-                        c.g(c.repo, 'add', '.syncwheel/manifest.json'); c.g(c.repo, 'commit', '-qm', 'control')
+                        self.assertEqual(c.g(c.repo, 'status', '--porcelain'), '')
                         path = c.worktree(); c.merge(path); lane = c.lane(path)
                         operation = c.aside()
                         c.engine.restore_retired(operation['operation'], apply=True)
@@ -160,6 +165,6 @@ runpy.run_path(script, run_name='__main__')
         # A plain worktree is selected by its restored operation ID.
         plan = c.engine.plan(False, selected_lanes=[operation['operation']])
         result = c.engine.retire_delivered_worktrees(plan, lanes=[operation['operation']])
-        operation = result['newly_set_aside'][0]; shutil.rmtree(operation['admin'])
+        operation = result['retired'][0]; shutil.rmtree(operation['admin'])
         with self.assertRaisesRegex(api.SyncwheelError, 'git worktree repair'):
             c.engine.restore_retired(operation['operation'], apply=True)

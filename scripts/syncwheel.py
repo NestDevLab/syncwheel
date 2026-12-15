@@ -10777,7 +10777,12 @@ def delivered_branch_exclusions(repo_root, manifest_path=None):
     return kept
 
 
-def command_delivered_gc(args, repo_root, manifest, manifest_path):
+def print_path_safe(*values, **kwargs):
+    """Keep diagnostic text valid even on a strict UTF-8 output stream."""
+    print(*(escape_diagnostic_text(value) for value in values), **kwargs)
+
+
+def run_delivered_gc(args, repo_root, manifest, manifest_path):
     engine = _delivered_worktrees(repo_root, manifest, manifest_path)
     named = list(dict.fromkeys(args.lanes or []))
     if args.apply:
@@ -10815,7 +10820,7 @@ def command_gc(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
     if getattr(args, 'delivered', False):
-        return command_delivered_gc(args, repo_root, manifest, manifest_path)
+        return run_delivered_gc(args, repo_root, manifest, manifest_path)
     governed_candidates = governed_worktree_cleanup_candidates(repo_root, manifest)
     named_lanes = list(dict.fromkeys(getattr(args, 'lanes', None) or []))
     candidate_ids = None
@@ -17121,7 +17126,7 @@ def command_stack_archive(args):
 def command_stack_close(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
-    if args.delete_branch and require_stack(manifest, args.stack)['branch'] in delivered_branch_exclusions(repo_root, manifest_path):
+    if getattr(args, 'delete_branch', False) and require_stack(manifest, args.stack)['branch'] in delivered_branch_exclusions(repo_root, manifest_path):
         raise SyncwheelError('retirement protects this branch; restore and release its named lane first')
     return _stack_lifecycle(repo_root).command_stack_close(args, manifest, manifest_path)
 

@@ -170,7 +170,7 @@ class DeliveredTest(unittest.TestCase):
         plan = self.engine.plan(False, selected_lanes=selected)
         result = self.engine.retire_delivered_worktrees(plan, lanes=selected)
         self.assertEqual(result['failures'], [], result)
-        return result['newly_set_aside'][0]
+        return result['retired'][0]
 
     def test_phase_one_preserves_complete_folder_and_administration(self):
         path = self.worktree(); self.merge(path); lane = self.lane(path)
