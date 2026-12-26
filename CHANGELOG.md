@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.53.27 - 2026-12-26
 
 - Publish a new active-active channel and its newly declared, exactly pinned stack branches in one atomic push. Review all source refs in the digest-bound channel plan and reconcile interrupted publication using the recorded operation token.
 
