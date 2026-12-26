@@ -4915,6 +4915,26 @@ def finalize_channel_plan(plan, operation_id=None):
     return plan
 
 
+def new_channel_stack_refs(repo_root, channel, state):
+    """Only a new declaration needs its source in this channel's first publication."""
+    if not state or channel['id'] in channel_snapshot_map(state['manifest']):
+        return {}
+    published = stack_snapshot_map(state['manifest'])
+    refs = {}
+    for entry in channel['composition']:
+        stack_id = entry['stack']
+        if stack_id in published:
+            continue
+        ref = f"refs/heads/{entry['branch']}"
+        if ref_tip(repo_root, ref) != entry['branchRevision']:
+            raise SyncwheelError(
+                f'{stack_id}: new stack tip must match the channel pin; '
+                'review the stack and refresh the channel before publishing'
+            )
+        refs[ref] = entry['branchRevision']
+    return refs
+
+
 def build_channel_plan(repo_root, manifest, channel, operation='apply', operation_id=None):
     if operation not in {'apply', 'publish'}:
         raise SyncwheelError(f'unsupported channel plan operation: {operation}')
@@ -4941,12 +4961,27 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
     coordination_state_revision = None
     coordination_manifest_revision = None
     coordination_target = None
+    stack_refs = {}
+    leases = {}
     if coordination_active:
         config = coordination_config(manifest)
         coordination_target = coordination_state_ref(config)
-        coordination_state_revision = remote_ref_tips(
-            repo_root, config['remote'], [coordination_target]
-        )[coordination_target]
+        published = read_remote_coordination_state(
+            repo_root, config, local_manifest_version=manifest['version']
+        )
+        coordination_state_revision = published['tip']
+        stack_refs = new_channel_stack_refs(repo_root, channel, published['state'])
+        if stack_refs:
+            channel_ref = f"refs/heads/{channel['branch']}"
+            claims = [coordination_claim_ref(ref) for ref in [channel_ref, *stack_refs]]
+            leases = remote_ref_tips(
+                repo_root, config['remote'], [*managed_ref_names(manifest), *claims]
+            )
+            if leases[channel_ref] != observation['remoteRevision']:
+                raise SyncwheelError('channel remote changed while planning publication')
+            for ref in stack_refs:
+                if leases[ref] is not None:
+                    raise SyncwheelError(f'{ref} already exists; refusing to adopt a new stack')
         coordination_manifest_revision = coordination_manifest_digest(manifest, repo_root)
     actions = []
     if operation == 'apply':
@@ -4970,6 +5005,15 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
             **({'atomicGroup': 'coordinated-publication'} if coordination_active else {}),
         })
         if coordination_active:
+            for ref, revision in stack_refs.items():
+                actions.append({
+                    'id': f'publish-stack-ref:{ref}',
+                    'type': 'publish-stack-ref',
+                    'target': f"{config['remote']}:{ref}",
+                    'before': leases[ref],
+                    'intendedAfter': revision,
+                    'atomicGroup': 'coordinated-publication',
+                })
             actions.append({
                 'id': 'publish-coordination-state',
                 'type': 'publish-coordination-state',
@@ -5007,6 +5051,7 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
         'remoteRevision': observation['remoteRevision'],
         'coordinationStateRevision': coordination_state_revision,
         'coordinationManifestDigest': coordination_manifest_revision,
+        **({'stackRefs': stack_refs, 'observedRefs': leases} if stack_refs else {}),
         'composition': json.loads(json.dumps(channel.get('composition', []))),
         'actions': actions,
         'before': {
@@ -15173,6 +15218,29 @@ def command_channel_reconcile_outcome(args):
             status, detail = 'succeeded', 'local ref matches intended revision'
         elif observed == mutation.get('expectedRevision'):
             status, detail = 'failed', 'local ref remains at expected pre-operation revision'
+    elif kind == 'remote-ref' and mutation.get('publication'):
+        # Equal branch tips can belong to a racing clone. Prove the entire
+        # atomic group with the durable operation token and every source claim.
+        publication = mutation['publication']
+        config = coordination_config(manifest)
+        if (
+            not config or config['remote'] != mutation['coordinationRemote']
+            or coordination_state_ref(config) != mutation['coordinationStateRef']
+        ):
+            raise SyncwheelError('coordination target changed since channel publication')
+        observed = read_remote_coordination_state(
+            repo_root, config, local_manifest_version=manifest['version']
+        )
+        proof = coordinated_operation_landing_evidence(
+            repo_root, config, observed, publication, claims_fallback=True
+        )
+        observation.update({'coordinationState': observed['tip'], 'landingEvidence': proof})
+        if proof:
+            status, detail = 'succeeded', 'coordination operation proved by ' + proof
+        action_outcomes = [
+            channel_action_outcome(intent, action['id'], status, observation, detail)
+            for action in intent['actions']
+        ]
     elif kind == 'remote-ref':
         channel_observed = observe_remote_ref_outcome(
             repo_root, mutation.get('remote'), mutation.get('ref'),
@@ -15547,10 +15615,23 @@ def command_channel_publish(args):
         plan['coordinationOperationToken'] = channel_coordination_operation_token(
             repo_root, manifest_path, plan
         )
+        changed_refs = {ref: current, **plan.get('stackRefs', {})}
+        scope = f"channel:{channel['id']}"
+        projection_status = 'channel-pinned-composition'
+        publication = None
+        if plan.get('stackRefs'):
+            publication, _ = coordination_publication_identity(
+                repo_root, manifest, changed_refs, scope, projection_status
+            )
+            publication.update({
+                'expected_coordination_state_tip': plan['coordinationStateRevision'],
+                'operation_token': plan['coordinationOperationToken'],
+            })
         record_channel_operation_prepared(
             repo_root, manifest_path, plan, channel,
             {
                 'kind': 'remote-ref', 'remote': channel['remote'], 'ref': ref,
+                **({'publication': publication} if publication else {}),
                 'expectedRevision': plan['remoteRevision'], 'intendedRevision': current,
                 'coordinationActive': bool(coordination_is_active(manifest)),
                 'expectedCoordinationStateRevision': plan.get('coordinationStateRevision'),
@@ -15579,8 +15660,9 @@ def command_channel_publish(args):
             if coordination_is_active(manifest):
                 with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
                     result = coordinated_publish(
-                        repo_root, manifest, manifest_path, {ref: current},
-                        f"channel:{channel['id']}", 'channel-pinned-composition',
+                        repo_root, manifest, manifest_path, changed_refs, scope, projection_status,
+                        expected_coordination_state_tip=plan['coordinationStateRevision'],
+                        expected_observed_refs=plan.get('observedRefs'),
                         operation_token=plan['coordinationOperationToken'],
                     )
                 coordination_state = result.get('state_tip')

@@ -49,6 +49,7 @@ from syncwheel_ledger import (
 )
 from syncwheel_manifest import (
     MANIFEST_VERSION_CHANNELS,
+    MANIFEST_VERSION_COORDINATED,
     canonical_json_digest,
     canonical_manifest_json,
     channel_composition_digest,
@@ -1180,6 +1181,14 @@ class PublicationCoordinator:
         integration_ref = f"refs/heads/{manifest['integration']['branch']}"
         remote_integration = remote_snapshot.get('integration')
         local_integration = local_snapshot.get('integration')
+        # A first channel upgrades v2 to v3. Compare the v2 defaults explicitly
+        # so the partial adoption guard still rejects any nonempty projection.
+        if (
+            added_channels and added
+            and remote_snapshot.get('version') == MANIFEST_VERSION_COORDINATED
+            and local_snapshot.get('version') == MANIFEST_VERSION_CHANNELS
+        ):
+            remote_integration = {'derived_paths': [], 'derived_provenance': [], **remote_integration}
         if remote_integration != local_integration:
             partial_stack_adoption = self.integration_partial_stack_adoption_allowed(
                 remote_integration, local_integration, added, changed_stack_refs, tombstone

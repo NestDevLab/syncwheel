@@ -282,6 +282,22 @@ while its composition contains draft stacks; an `ephemeral` channel may publish
 draft stacks for temporary testing. With active-active coordination, the
 channel remote must equal the coordination remote.
 
+**First publication with a new stack**
+
+When active-active coordination already has a published state, use the same
+`channel plan` and `channel publish` commands above to introduce a channel and
+its new stacks together. Review each `publish-stack-ref` action alongside the
+channel ref. The plan includes only newly declared stacks in this composition.
+Their remote branches must be absent and their local tips must match the pins
+exactly. A historical pin on an already published stack stays valid and the
+push leaves that stack's branch and claim alone.
+
+The digest covers the proposed revisions and observed leases. One atomic push
+updates the listed branches, their claims and coordination state. If another
+clone wins a lease, inspect the remote and preview again. After an interruption,
+use `channel operation reconcile` as shown below. It checks the recorded operation
+token and complete ref set against state and claim history without pushing again.
+
 Close is also digest-bound. It never deletes the remote branch and records an
 active-active tombstone. `--delete-local` is allowed only with matching apply
 evidence and when the local ref is not checked out:

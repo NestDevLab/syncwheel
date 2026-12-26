@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Publish a new active-active channel and its newly declared, exactly pinned stack branches in one atomic push. Review all source refs in the digest-bound channel plan and reconcile interrupted publication using the recorded operation token.
+
 ## 0.53.26 - 2026-12-14
 
 - Clarify repair errors to claim certainty only with proof and give recovery steps. Refresh the startup update notice after an upgrade, and add guard and lease regression tests.
