@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.27 - 2026-12-26
+
+- Publish one new or existing active-active channel and its unpublished, exactly pinned stacks atomically. Leave unrelated declarations local and allow the first channel when all stacks are already published. Review refs in the digest-bound plan, reconcile interruptions by operation token and use a fresh operation ID after confirmed rejection.
+
 ## 0.53.26 - 2026-12-14
 
 - Clarify repair errors to claim certainty only with proof and give recovery steps. Refresh the startup update notice after an upgrade, and add guard and lease regression tests.

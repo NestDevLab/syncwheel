@@ -49,6 +49,7 @@ from syncwheel_ledger import (
 )
 from syncwheel_manifest import (
     MANIFEST_VERSION_CHANNELS,
+    MANIFEST_VERSION_COORDINATED,
     canonical_json_digest,
     canonical_manifest_json,
     channel_composition_digest,
@@ -1180,6 +1181,11 @@ class PublicationCoordinator:
         integration_ref = f"refs/heads/{manifest['integration']['branch']}"
         remote_integration = remote_snapshot.get('integration')
         local_integration = local_snapshot.get('integration')
+        # Version 2 omits the empty projection fields introduced in version 3.
+        if remote_snapshot.get('version') == MANIFEST_VERSION_COORDINATED:
+            remote_integration = {'derived_paths': [], 'derived_provenance': [], **remote_integration}
+        if local_snapshot.get('version') == MANIFEST_VERSION_COORDINATED:
+            local_integration = {'derived_paths': [], 'derived_provenance': [], **local_integration}
         if remote_integration != local_integration:
             partial_stack_adoption = self.integration_partial_stack_adoption_allowed(
                 remote_integration, local_integration, added, changed_stack_refs, tombstone
