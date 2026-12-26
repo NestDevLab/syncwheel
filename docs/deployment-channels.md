@@ -282,13 +282,16 @@ while its composition contains draft stacks; an `ephemeral` channel may publish
 draft stacks for temporary testing. With active-active coordination, the
 channel remote must equal the coordination remote.
 
-**First publication with a new stack**
+**Publishing channels and new stacks**
 
-When active-active coordination already has a published state, use the same
-`channel plan` and `channel publish` commands above to introduce a channel and
-its new stacks together. Review each `publish-stack-ref` action alongside the
-channel ref. The plan includes only newly declared stacks in this composition.
-Their remote branches must be absent and their local tips must match the pins
+With an existing active-active state, publish new channels in any order, one
+plan per channel. Publish edits to an existing channel before editing another.
+A new or existing channel carries only the unpublished stacks in its composition.
+Other new channels and stacks stay local. After publishing the channels, use
+`syncwheel stack push <id>` for an unrelated stack.
+
+Review each `publish-stack-ref` action alongside the channel ref. Each new
+stack's remote branch must be absent and its local tip must match the pin
 exactly. A historical pin on an already published stack stays valid and the
 push leaves that stack's branch and claim alone.
 
@@ -297,6 +300,12 @@ updates the listed branches, their claims and coordination state. If another
 clone wins a lease, inspect the remote and preview again. After an interruption,
 use `channel operation reconcile` as shown below. It checks the recorded operation
 token and complete ref set against state and claim history without pushing again.
+
+A rejected atomic push can leave reconciliation at `unknown`. Absence of the
+token alone cannot prove rejection. Once you confirm the push was rejected,
+preview again with a fresh `--operation-id` and use that same id and the new
+preview's digest for apply, even if the digest is unchanged. The original id
+stays bound to the first attempt.
 
 Close is also digest-bound. It never deletes the remote branch and records an
 active-active tombstone. `--delete-local` is allowed only with matching apply

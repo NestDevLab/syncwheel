@@ -2,7 +2,7 @@
 
 ## 0.53.27 - 2026-12-26
 
-- Publish a new active-active channel and its newly declared, exactly pinned stack branches in one atomic push. Review all source refs in the digest-bound channel plan and reconcile interrupted publication using the recorded operation token.
+- Publish one new or existing active-active channel and its unpublished, exactly pinned stacks atomically. Leave unrelated declarations local and allow the first channel when all stacks are already published. Review refs in the digest-bound plan, reconcile interruptions by operation token and use a fresh operation ID after confirmed rejection.
 
 ## 0.53.26 - 2026-12-14
 

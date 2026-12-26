@@ -4915,9 +4915,22 @@ def finalize_channel_plan(plan, operation_id=None):
     return plan
 
 
+def channel_publication_manifest(manifest, channel, state):
+    """Keep published declarations and introduce only this channel and its pins."""
+    if not state:
+        return manifest
+    snapshot = state['manifest']
+    channels = set(channel_snapshot_map(snapshot)) | {channel['id']}
+    stacks = set(stack_snapshot_map(snapshot)) | {entry['stack'] for entry in channel['composition']}
+    return _publication_policy.select_publication_stacks(
+        {**manifest, 'channels': [item for item in manifest['channels'] if item['id'] in channels]},
+        stacks,
+    )
+
+
 def new_channel_stack_refs(repo_root, channel, state):
-    """Only a new declaration needs its source in this channel's first publication."""
-    if not state or channel['id'] in channel_snapshot_map(state['manifest']):
+    """Only unpublished stacks need their source refs, even on an existing channel."""
+    if not state:
         return {}
     published = stack_snapshot_map(state['manifest'])
     refs = {}
@@ -4970,19 +4983,20 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
             repo_root, config, local_manifest_version=manifest['version']
         )
         coordination_state_revision = published['tip']
+        selected = channel_publication_manifest(manifest, channel, published['state'])
         stack_refs = new_channel_stack_refs(repo_root, channel, published['state'])
         if stack_refs:
             channel_ref = f"refs/heads/{channel['branch']}"
             claims = [coordination_claim_ref(ref) for ref in [channel_ref, *stack_refs]]
             leases = remote_ref_tips(
-                repo_root, config['remote'], [*managed_ref_names(manifest), *claims]
+                repo_root, config['remote'], [*managed_ref_names(selected), *claims]
             )
             if leases[channel_ref] != observation['remoteRevision']:
                 raise SyncwheelError('channel remote changed while planning publication')
             for ref in stack_refs:
                 if leases[ref] is not None:
                     raise SyncwheelError(f'{ref} already exists; refusing to adopt a new stack')
-        coordination_manifest_revision = coordination_manifest_digest(manifest, repo_root)
+        coordination_manifest_revision = coordination_manifest_digest(selected, repo_root)
     actions = []
     if operation == 'apply':
         actions.append({
@@ -15618,10 +15632,14 @@ def command_channel_publish(args):
         changed_refs = {ref: current, **plan.get('stackRefs', {})}
         scope = f"channel:{channel['id']}"
         projection_status = 'channel-pinned-composition'
+        selected = manifest
+        if plan['coordinationStateRevision']:
+            state = coordination_state_from_commit(repo_root, plan['coordinationStateRevision'])
+            selected = channel_publication_manifest(manifest, channel, state)
         publication = None
         if plan.get('stackRefs'):
             publication, _ = coordination_publication_identity(
-                repo_root, manifest, changed_refs, scope, projection_status
+                repo_root, selected, changed_refs, scope, projection_status
             )
             publication.update({
                 'expected_coordination_state_tip': plan['coordinationStateRevision'],
@@ -15661,6 +15679,7 @@ def command_channel_publish(args):
                 with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
                     result = coordinated_publish(
                         repo_root, manifest, manifest_path, changed_refs, scope, projection_status,
+                        publication_manifest=selected,
                         expected_coordination_state_tip=plan['coordinationStateRevision'],
                         expected_observed_refs=plan.get('observedRefs'),
                         operation_token=plan['coordinationOperationToken'],
