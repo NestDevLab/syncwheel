@@ -307,9 +307,18 @@ preview again with a fresh `--operation-id` and use that same id and the new
 preview's digest for apply, even if the digest is unchanged. The original id
 stays bound to the first attempt.
 
-Close is also digest-bound. It never deletes the remote branch and records an
-active-active tombstone. `--delete-local` is allowed only with matching apply
-evidence and when the local ref is not checked out:
+Close is also digest-bound. It never deletes the remote branch. A coordinated
+channel normally records a tombstone in the shared state. When an existing
+shared state and the remote both show that a channel has no published
+declaration, branch, or claim, close removes the local declaration without
+publishing coordination state or any pending stacks.
+
+`--delete-local` requires matching apply evidence and a branch that is not
+checked out. For that local-only close, Syncwheel pushes the channel's
+never-published commits to an archive ref outside `refs/heads` and verifies
+the exact tip before deleting the local branch. Anyone who can fetch the
+repository can read those commits. If the archive fails, the local branch
+and declaration are kept:
 
 ```bash
 channel_apply_preview close-preview-184 close feature-184 \

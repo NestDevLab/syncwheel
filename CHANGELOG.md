@@ -4,6 +4,10 @@
 
 - Explain whether a branch requested for stack publication is involved in a reported ownership conflict.
 
+## 0.53.28 - 2026-12-27
+
+- Close coordinated channels that exist only locally without publishing unrelated coordination changes. For these channels, verify a remote archive before deleting the local branch.
+
 ## 0.53.27 - 2026-12-26
 
 - Publish one new or existing active-active channel and its unpublished, exactly pinned stacks atomically. Leave unrelated declarations local and allow the first channel when all stacks are already published. Review refs in the digest-bound plan, reconcile interruptions by operation token and use a fresh operation ID after confirmed rejection.
