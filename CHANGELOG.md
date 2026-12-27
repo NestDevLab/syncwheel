@@ -1,8 +1,84 @@
 # Changelog
 
-## 0.53.9 - 2026-12-01
+## 0.53.29 - 2026-12-27
 
 - Explain whether a branch requested for stack publication is involved in a reported ownership conflict.
+
+## 0.53.27 - 2026-12-26
+
+- Publish one new or existing active-active channel and its unpublished, exactly pinned stacks atomically. Leave unrelated declarations local and allow the first channel when all stacks are already published. Review refs in the digest-bound plan, reconcile interruptions by operation token and use a fresh operation ID after confirmed rejection.
+
+## 0.53.26 - 2026-12-14
+
+- Clarify repair errors to claim certainty only with proof and give recovery steps. Refresh the startup update notice after an upgrade, and add guard and lease regression tests.
+
+## 0.53.25 - 2026-12-14
+
+- Repair an exact set of fast-forwarded managed refs through one reviewed coordination state update. Repeat `--ref` only with `fast-forward-state-cas`; bind every endpoint, tree and bounded commit interval, refuse partial or stale plans, and CAS only one append-only state child. Preserve schema 1 plans and evidence for single refs; use version 2 multi-ref plans and evidence with strict validation. Older executors cannot apply multi-ref plans, while older state readers treat their evidence as opaque. Strict version 2 evidence validation applies only in scope `repair-evidence-set:v2`; evidence inherited by an older writer under another scope remains readable as inert history and is never used as proof. Current writers remove or replace inherited set evidence, and backfill validates its child before publishing.
+
+## 0.53.24 - 2026-12-14
+
+- Add digest-bound, explicit per-commit acceptance of published superseded journal snapshots when exact historical blob proof is unavailable. Preview every unproven postimage, require the exact full-SHA set and a reason, preserve the recover route when nothing is published, exclude detectable self remotes, and reject local-only content and stale content plans. Report qualified remote refs without binding their list into the digest, show pending work archives in previews, recheck publication and backup reachability before accepted alignment, and retain private decision and recovery evidence including gitlinks and deletions. Exact blob/mode proof and non-forced publication remain unchanged.
+- Detect local self transports through gitfiles, Git's repository suffixes and `file://` paths containing URL delimiter characters. After backup, reject publication evidence from remotes advertising that exact fresh backup ref and object, including on the automatic path without another fetch. Servers hiding the ref can conceal opaque self aliases. Clean previews no longer claim work will be archived.
+
+## 0.53.23 - 2026-12-14
+
+- Add explicit journal realignment for snapshots published elsewhere whose exact content is already present or superseded in remote journal history. Refuse unique snapshots, save uncommitted files as private binary patches and a backup ref, then align under the managed ref guard without pushing.
+
+- Reconcile journal snapshots with an advanced remote before snapshotting or publishing. Replay unpublished snapshot diffs with the existing isolated recovery transaction, stop on conflicts without changing local state, and publish with a normal fast-forward push.
+
+## 0.53.22 - 2026-12-13
+
+- Read the Git worktree list once per governed-lane diagnosis and share that snapshot across policy, root and branch lookups. Cleanup and release continue to refresh live worktree registrations under their existing locks.
+
+## 0.53.21 - 2026-12-12
+
+- Evaluate the latest effective GitHub review per reviewer when planning a pull request merge. A later approval or dismissal clears a change request only when both reviews have the same stable GitHub user ID. Comments and pending reviews leave the request in effect. Missing or unrecognized review states block the plan.
+
+## 0.53.20 - 2026-12-08
+
+- Accept ordinary POSIX ACLs in recovery file and parent proofs, detect ACL drift, and preserve access ACLs when replacing manifests, lane files, and Git indexes. Continue refusing all other extended attributes.
+
+## 0.53.19 - 2026-12-04
+
+- Accept a CI receipt with a descriptive reference when its declared job matches an exact successful forge run, job, check name, and candidate head. Keep recorded receipts immutable.
+
+## 0.53.18 - 2026-12-03
+
+- Keep unrelated local-only stack proposals out of coordinated draft creation, promotion, and single-stack push. Preserve their local declarations and source refs.
+
+## 0.53.17 - 2026-12-02
+
+- Allow explicit retirement of a clean legacy replay desk with exact private branch custody. Verify empty submodules and preserve the original worktree administration before removal.
+
+## 0.53.16 - 2026-12-02
+
+- Allow explicit retirement of a clean registered replay desk after a storage device identity change, with exact private branch custody and an unchanged Git registration.
+
+## 0.53.15 - 2026-12-02
+
+- Release an explicitly selected completed detached integration desk held at its exact tip on the canonical private GitHub repository. Preserve its receipt and worktree Git records locally before removal.
+
+## 0.53.14 - 2026-12-02
+
+- Isolate worktree test fixtures from machine-wide Git filter settings. Continue testing explicit filter refusals in the fixture itself.
+
+## 0.53.13 - 2026-12-02
+
+- Preserve local files beneath uninitialized submodules when releasing a worktree using an existing private branch. Refuse submodule paths with local contents, symlinks, or mount boundaries.
+
+## 0.53.12 - 2026-12-02
+
+- Release a clean governed worktree using an existing branch at the exact lane tip on the canonical private GitHub remote. Verify custody and local worktree state before removal and during retries.
+
+## 0.53.11 - 2026-12-02
+
+- Authorize GitHub merge exceptions only when the authenticated destination branch grants them and the local profile selects them. Default to no exceptions and stop a PR from using an exception to change the shared policy. Refuse administrative merges because GitHub cannot atomically verify the destination base.
+
+## 0.53.10 - 2026-12-01
+
+- Let GitHub govern PR base alignment by default and retain explicit and strict alignment checks.
+- Allow a clean governed lane to plan and apply a PR merge with unrelated primary index changes, while keeping control-state and strict-policy refusals.
 
 ## 0.53.8 - 2026-11-29
 

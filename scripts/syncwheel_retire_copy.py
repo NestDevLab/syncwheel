@@ -41,9 +41,12 @@ def stat_key(info):
 
 
 def directory_key(path):
-    info = path.lstat()
+    info = os.fstat(path) if isinstance(path, int) else path.lstat()
     require(stat.S_ISDIR(info.st_mode), f'expected an original directory: {path}')
-    return stat_key(info)
+    acl = acl_metadata(path)
+    after = os.fstat(path) if isinstance(path, int) else path.lstat()
+    require(after == info, f'directory changed while reading permissions: {path}')
+    return stat_key(info) + ([acl] if acl else [])
 
 
 def observed_file(path, *, allow_link=False):
@@ -51,7 +54,7 @@ def observed_file(path, *, allow_link=False):
         before = path.lstat()
     except FileNotFoundError:
         return None, None
-    require(not set_metadata(path), f'unsupported extended attributes: {path}')
+    acl = acl_metadata(path)
     require(allow_link or before.st_nlink == 1, f'unsupported hardlinked file: {path}')
     if stat.S_ISLNK(before.st_mode):
         payload = os.fsencode(os.readlink(path))
@@ -68,12 +71,23 @@ def observed_file(path, *, allow_link=False):
             and before.st_ctime_ns == after.st_ctime_ns
             and before.st_size == after.st_size
             and before.st_nlink == after.st_nlink, f'file changed while reading: {path}')
-    return {'stat': stat_key(before), 'mtime': before.st_mtime_ns, 'ctime': before.st_ctime_ns,
-            'size': before.st_size, 'sha256': digest(payload)}, payload
+    entry = {'stat': stat_key(before), 'mtime': before.st_mtime_ns, 'ctime': before.st_ctime_ns,
+             'size': before.st_size, 'sha256': digest(payload)}
+    if acl:
+        entry['acl'] = acl
+    return entry, payload
 
 
-def set_metadata(path):
-    return os.listxattr(path, follow_symlinks=False) if hasattr(os, 'listxattr') else ()
+POSIX_ACL_XATTRS = frozenset({'system.posix_acl_access', 'system.posix_acl_default'})
+
+
+def acl_metadata(path):
+    options = {} if isinstance(path, int) else {'follow_symlinks': False}
+    names = os.listxattr(path, **options) if hasattr(os, 'listxattr') else ()
+    require(not (set(names) - POSIX_ACL_XATTRS), f'unsupported extended attributes: {path}')
+    # Raw bytes are reversible; omit empty ACL metadata to retain old receipt digests.
+    return {name: os.getxattr(path, name, **options).hex()
+            for name in sorted(names)}
 
 
 def moved_key(entry):
@@ -106,25 +120,33 @@ def checked_parent(root, name, keys=None):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(root, flags)
     try:
-        require(stat_key(os.fstat(fd)) == observed[0], f'checkout identity changed: {root}')
+        require(directory_key(fd) == observed[0], f'checkout identity changed: {root}')
         for part, key in zip(parts[:-1], observed[1:]):
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-            require(stat_key(os.fstat(fd)) == key, f'parent directory identity changed: {name!r}')
-        require(not set_metadata(Path(f'/proc/self/fd/{fd}/.')),
-                f'unsupported extended attributes on parent of {name!r}')
+            require(directory_key(fd) == key, f'parent directory identity changed: {name!r}')
         yield fd, parts[-1], observed
     finally:
         os.close(fd)
 
 
-def install_bytes(path, data, mode=0o600):
+def install_bytes(path, data, mode=0o600, *, acl=None):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     with os.fdopen(fd, 'wb') as file:
         file.write(data)
         file.flush()
         os.fchmod(file.fileno(), mode)
+        if acl and 'system.posix_acl_access' in acl:
+            os.setxattr(file.fileno(), 'system.posix_acl_access',
+                        bytes.fromhex(acl['system.posix_acl_access']))
+            require(bool(os.fstat(file.fileno()).st_mode & stat.S_IXUSR)
+                    == bool(mode & stat.S_IXUSR),
+                    'original access ACL conflicts with replacement executable mode')
+        elif acl is not None and hasattr(os, 'listxattr'):
+            # A default ACL on the staging parent must not grant new access.
+            if 'system.posix_acl_access' in os.listxattr(file.fileno()):
+                os.removexattr(file.fileno(), 'system.posix_acl_access')
         os.fsync(file.fileno())
 
 
@@ -220,8 +242,8 @@ class RetireCopy:
         require(Path('/proc/self/fd').is_dir()
                 and getattr(ctypes.CDLL(None), 'renameat2', None) is not None,
                 'retire-copy requires a platform with descriptor-relative no-replace file moves')
-        require(not set_metadata(path) and not set_metadata(admin),
-                'unsupported extended attributes on lane or Git administration')
+        directory_key(path)
+        directory_key(admin)
         for marker in ('HEAD.lock', 'MERGE_HEAD', 'MERGE_MSG', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
                        'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_LOG', 'AUTO_MERGE'):
             require(not os.path.lexists(admin / marker), f'interrupted Git operation ({marker})')
@@ -336,7 +358,7 @@ class RetireCopy:
                     'retire-copy needs same-filesystem recovery, worktree, and Git index paths')
             metadata, raw = observed_file(admin / 'index')
             require(metadata == plan['indexBefore'], 'Git index changed before recovery')
-            install_bytes(recovery / 'index', raw)
+            install_bytes(recovery / 'index', raw, acl=metadata.get('acl', {}))
             retire_copy_checkpoint('recovery-prepared')
             require((recovery / 'index').read_bytes() == raw, 'original index recovery bytes did not verify')
             staged = stage / 'staged'
@@ -386,7 +408,8 @@ class RetireCopy:
                             require(clean and b'\0' not in clean, f'unsupported symbolic link target: {name!r}')
                             output.symlink_to(os.fsdecode(clean))
                         else:
-                            install_bytes(output, clean, 0o755 if mode == '100755' else 0o644)
+                            install_bytes(output, clean, 0o755 if mode == '100755' else 0o644,
+                                          acl=current.get('acl', {}) if current else {})
                         prepared[name] = moved_key(observed_file(output)[0])
             if records:
                 self.git(path, 'update-index', '-z', '--index-info', data=b''.join(records), index=work_index)
@@ -427,7 +450,7 @@ class RetireCopy:
             require(self.git(path, 'write-tree', index=clean_index) == self.git(
                 path, 'rev-parse', f'{anchor}^{{tree}}'), 'clean index does not reproduce the frozen HEAD')
             install_bytes(recovery / 'index.clean', clean_index.read_bytes(),
-                          stat.S_IMODE(plan['indexBefore']['stat'][2]))
+                          stat.S_IMODE(plan['indexBefore']['stat'][2]), acl=plan['indexBefore'].get('acl', {}))
             clean_fingerprint, _ = observed_file(recovery / 'index.clean')
             intent = {'plan': plan, 'planDigest': token, 'cleanIndex': moved_key(clean_fingerprint),
                       'checksums': checksums, 'prepared': prepared}

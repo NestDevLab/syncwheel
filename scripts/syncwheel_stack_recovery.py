@@ -374,13 +374,14 @@ class StackRecovery:
             index_temp = sandbox / 'prepared-index'
             self.ports.build_index(control_commit, index_temp)
             install_bytes(ready / 'index.clean', index_temp.read_bytes(),
-                          stat.S_IMODE(old_index['stat'][2]))
-            install_bytes(ready / 'index.original', backup)
+                          stat.S_IMODE(old_index['stat'][2]), acl=old_index.get('acl', {}))
+            install_bytes(ready / 'index.original', backup, acl=old_index.get('acl', {}))
             payload = canonical_manifest_file_text(desired).encode()
             require(payload == self.ports.head_manifest(control_commit),
                     'prepared withdrawal manifest differs from the native control commit')
             install_bytes(ready / 'manifest.clean', payload,
-                          stat.S_IMODE(plan['observation']['manifest']['stat'][2]))
+                          stat.S_IMODE(plan['observation']['manifest']['stat'][2]),
+                          acl=plan['observation']['manifest'].get('acl', {}))
             expected_index, _ = observed_file(ready / 'index.clean')
             expected_manifest, _ = observed_file(ready / 'manifest.clean')
             record = {'planDigest': token, 'plan': plan, 'controlCommit': control_commit,
