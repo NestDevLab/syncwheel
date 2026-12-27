@@ -253,7 +253,7 @@ class CoordinationStateReader:
         config,
         managed_refs,
         expected_state_refs=None,
-        *, fetch=True,
+        *, fetch=True, requested_ref=None,
     ):
         repo_root = self.repository.root
         states = self.evidence.read_remote_coordination_states(repo_root, config, fetch=fetch)
@@ -269,9 +269,17 @@ class CoordinationStateReader:
             details = '; '.join(
                 f"{item['coordination_id']}: {', '.join(item['refs'])}" for item in conflicts
             )
-            raise SyncwheelError(
-                'managed refs are already owned by another coordination domain: ' + details
-            )
+            message = 'managed refs are already owned by another coordination domain: ' + details
+            if requested_ref is not None:
+                if any(requested_ref in item['refs'] for item in conflicts):
+                    message += f'\nRequested branch {requested_ref} is part of this ownership conflict.'
+                else:
+                    message += (
+                        f'\nRequested branch {requested_ref} is outside this ownership conflict. '
+                        'Publication also checks other managed branches. '
+                        'Check whether a selective coordination compose plan applies to this stack.'
+                    )
+            raise SyncwheelError(message)
         return observed_state_refs
 
     def remote_ref_tips(self, remote, refs):

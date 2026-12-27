@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.29 - 2026-12-27
+
+- Explain whether a branch requested for stack publication is involved in a reported ownership conflict.
+
 ## 0.53.28 - 2026-12-27
 
 - Close coordinated channels that exist only locally without publishing unrelated coordination changes. For these channels, verify a remote archive before deleting the local branch.
