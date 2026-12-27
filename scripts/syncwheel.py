@@ -15947,10 +15947,11 @@ def close_channel_action_outcomes(
 
 def channel_is_only_local(repo_root, config, state_tip, channel, ref):
     """Prove absence from the exact published state, including any claim."""
-    state = coordination_state_from_commit(
-        repo_root, state_tip, config['id'], config.get('claims', 'advisory'),
-    )
-    verify_coordination_state_manifest_digest(repo_root, state)
+    snapshot = read_remote_coordination_state(repo_root, config)
+    if snapshot['tip'] != state_tip:
+        raise SyncwheelError('coordination state changed during channel close; preview again')
+    state = snapshot['state']
+    verify_coordination_state_manifest_digest(repo_root, state, config['remote'])
     if ref in state['managed_refs'] or any(
         entry['id'] == channel['id'] or entry['branch'] == channel['branch']
         for entry in state['manifest'].get('channels', [])

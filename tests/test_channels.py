@@ -2154,6 +2154,48 @@ runpy.run_path(str(cli), run_name='__main__')
         self.assertEqual(self.manifest()['integration']['stacks'], ['a', 'b', 'pending'])
         self.assertEqual(self.git('show-ref', 'refs/heads/channel/dev', check=False), '')
 
+    def test_close_fetches_state_advanced_by_peer_before_preview(self):
+        state_ref, _, channel_tip, _ = self.setup_unpublished_channel_with_pending_stack()
+        peer = self.root / 'peer'
+        self.git('init', '-q', str(peer))
+        self.git('-C', str(peer), 'fetch', '-q', str(self.remote), state_ref)
+        tip = self.git(
+            '-C', str(peer), '-c', 'user.name=Peer', '-c', 'user.email=peer@example.invalid',
+            'commit-tree', 'FETCH_HEAD^{tree}', '-p', 'FETCH_HEAD', '-m', 'Advance shared state',
+        )
+        self.git('-C', str(peer), 'push', '-q', str(self.remote), f'{tip}:{state_ref}')
+        self.assertFalse(self.git('rev-parse', '--verify', '--quiet', tip + '^{commit}', check=False))
+
+        closed = self.mutate('channel', 'close', 'dev', '--delete-local', '--reason', 'expired')
+        self.assertTrue(closed['localRefDeleted'])
+        self.assertEqual(self.git('ls-remote', 'origin', closed['archiveRef']).split()[0], channel_tip)
+        self.assertEqual(self.git('ls-remote', 'origin', state_ref).split()[0], tip)
+
+    def test_close_resumes_after_archive_before_local_changes(self):
+        _, _, channel_tip, _ = self.setup_unpublished_channel_with_pending_stack()
+        arguments = ('channel', 'close', 'dev', '--delete-local', '--reason', 'expired')
+        preview = json.loads(self.cli(*arguments).stdout)
+        archive_ref = preview['actions'][0]['target']
+        self.git('push', '-q', 'origin', f'{channel_tip}:{archive_ref}')
+        remote_before = self.git('ls-remote', '--refs', 'origin')
+
+        closed = self.mutate(*arguments)
+        self.assertEqual(closed['archiveRef'], archive_ref)
+        self.assertTrue(closed['localRefDeleted'])
+        self.assertEqual(self.manifest()['channels'], [])
+        self.assertEqual(self.git('ls-remote', '--refs', 'origin'), remote_before)
+
+    def test_close_with_only_remote_claim_plans_coordinated_publication(self):
+        self.setup_unpublished_channel_with_pending_stack()
+        claim = self.load_module().coordination_claim_ref('refs/heads/channel/dev')
+        self.git('push', '-q', 'origin', f'{self.base}:{claim}')
+        preview = json.loads(self.cli('channel', 'close', 'dev', '--delete-local',
+                                      '--reason', 'expired').stdout)
+        self.assertEqual(
+            [action['id'] for action in preview['actions']],
+            ['publish-coordination-state', 'update-channel-manifest', 'delete-local-channel-ref'],
+        )
+
     def test_close_preserves_unpublished_channel_when_remote_archive_fails(self):
         _, remote_before, channel_tip, _ = self.setup_unpublished_channel_with_pending_stack()
         manifest_before = self.manifest()

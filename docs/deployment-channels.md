@@ -314,9 +314,11 @@ declaration, branch, or claim, close removes the local declaration without
 publishing coordination state or any pending stacks.
 
 `--delete-local` requires matching apply evidence and a branch that is not
-checked out. For that local-only close, it first saves the exact tip in a
-remote archive outside `refs/heads` and verifies the archived SHA. If the
-archive fails, the local branch and declaration are kept:
+checked out. For that local-only close, Syncwheel pushes the channel's
+never-published commits to an archive ref outside `refs/heads` and verifies
+the exact tip before deleting the local branch. Anyone who can fetch the
+repository can read those commits. If the archive fails, the local branch
+and declaration are kept:
 
 ```bash
 channel_apply_preview close-preview-184 close feature-184 \
