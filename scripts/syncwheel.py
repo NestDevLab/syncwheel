@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -51,7 +52,7 @@ from syncwheel_projection import (
 
 import syncwheel_manifest_store as _manifest_storage
 import syncwheel_update_policy as _update_policy
-from syncwheel_desks import DeskLifecycle
+from syncwheel_desks import DeskLifecycle, read_regular
 from syncwheel_stack_recovery import COMMIT_ID as RECOVERY_COMMIT_ID
 from syncwheel_stack_recovery import MANIFEST as STACK_RECOVERY_MANIFEST
 from syncwheel_stack_recovery import StackRecovery
@@ -485,7 +486,7 @@ MANIFEST_VERSION_LEGACY = 1
 COORDINATION_REPAIR_PLAN_SCHEMA_VERSION = 1
 COORDINATION_COMPOSE_PLAN_SCHEMA_VERSION = 1
 COORDINATION_REPAIR_TREE_EQUIVALENT_PROOF = 'exact-tree-equality'
-COORDINATION_REPAIR_FAST_FORWARD_PROOF = 'exact-fast-forward-ancestry'
+COORDINATION_REPAIR_FAST_FORWARD_PROOF = _coordination.COORDINATION_REPAIR_FAST_FORWARD_PROOF
 COORDINATION_REPAIR_MISSING_REF_PROOF = 'exact-missing-ref-create'
 COORDINATION_REPAIR_DIGEST_MIGRATION_PROOF = 'exact-control-manifest-digest'
 COORDINATION_REPAIR_DIGEST_MIGRATION_CLASS = 'legacy-digest-migration'
@@ -497,7 +498,7 @@ COORDINATION_REPAIR_DIGEST_HEAL_CLASS = 'digest-heal'
 COORDINATION_REPAIR_DIGEST_HEAL_PRECONDITION = (
     'exact-recomputed-control-manifest-digest-and-state-only-cas'
 )
-COORDINATION_REPAIR_MAX_ADVANCE_COMMITS = 1024
+COORDINATION_REPAIR_MAX_ADVANCE_COMMITS = _coordination.COORDINATION_REPAIR_MAX_ADVANCE_COMMITS
 CONTROL_MANIFEST_GIT_IDENTITY_ENV = {
     'GIT_AUTHOR_NAME': 'Syncwheel Control',
     'GIT_AUTHOR_EMAIL': 'control@syncwheel.invalid',
@@ -547,6 +548,7 @@ STACK_LAND_PLAN_SCHEMA_VERSION = 1
 GITHUB_PR_MERGE_PLAN_SCHEMA_VERSION = 1
 GITHUB_PR_MERGE_POLICY_KEY = 'github_pr_merge'
 GITHUB_PR_MERGE_BYPASSES = {'private_free_rules', 'required_reviews'}
+GITHUB_PR_MERGE_SHARED_POLICY_PATH = '.syncwheel/pr-merge-policy.json'
 GITHUB_PR_MERGE_ADAPTER_TIMEOUT_SECONDS = 60
 GITHUB_PR_MERGE_ADAPTER_MAX_OUTPUT = 1_048_576
 GOVERNED_WORKTREE_DEFAULT_LEASE_SECONDS = 120 * 60
@@ -664,7 +666,7 @@ def git_command_is_read_only(cmd):
         option = cmd[index]
         if option in GIT_GLOBAL_OPTIONS_WITH_VALUE:
             index += 2
-        elif option.startswith(('--git-dir=', '--work-tree=')) or option == '--no-pager':
+        elif option.startswith(('--git-dir=', '--work-tree=')) or option in {'--no-pager', '--no-replace-objects'}:
             index += 1
         else:
             return False
@@ -2838,6 +2840,7 @@ def refresh_cached_self_update_status(force=False, settings=None):
         cached
         and cached.get('install_root') == current_install_root
         and cached.get('install_kind') == current_install['kind']
+        and cached.get('current_version') == current_install_version(current_install)
     )
     stale = (
         force
@@ -4912,6 +4915,39 @@ def finalize_channel_plan(plan, operation_id=None):
     return plan
 
 
+def channel_publication_manifest(manifest, channel, state):
+    """Keep published declarations and introduce only this channel and its pins."""
+    if not state:
+        return manifest
+    snapshot = state['manifest']
+    channels = set(channel_snapshot_map(snapshot)) | {channel['id']}
+    stacks = set(stack_snapshot_map(snapshot)) | {entry['stack'] for entry in channel['composition']}
+    return _publication_policy.select_publication_stacks(
+        {**manifest, 'channels': [item for item in manifest['channels'] if item['id'] in channels]},
+        stacks,
+    )
+
+
+def new_channel_stack_refs(repo_root, channel, state):
+    """Only unpublished stacks need their source refs, even on an existing channel."""
+    if not state:
+        return {}
+    published = stack_snapshot_map(state['manifest'])
+    refs = {}
+    for entry in channel['composition']:
+        stack_id = entry['stack']
+        if stack_id in published:
+            continue
+        ref = f"refs/heads/{entry['branch']}"
+        if ref_tip(repo_root, ref) != entry['branchRevision']:
+            raise SyncwheelError(
+                f'{stack_id}: new stack tip must match the channel pin; '
+                'review the stack and refresh the channel before publishing'
+            )
+        refs[ref] = entry['branchRevision']
+    return refs
+
+
 def build_channel_plan(repo_root, manifest, channel, operation='apply', operation_id=None):
     if operation not in {'apply', 'publish'}:
         raise SyncwheelError(f'unsupported channel plan operation: {operation}')
@@ -4938,13 +4974,29 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
     coordination_state_revision = None
     coordination_manifest_revision = None
     coordination_target = None
+    stack_refs = {}
+    leases = {}
     if coordination_active:
         config = coordination_config(manifest)
         coordination_target = coordination_state_ref(config)
-        coordination_state_revision = remote_ref_tips(
-            repo_root, config['remote'], [coordination_target]
-        )[coordination_target]
-        coordination_manifest_revision = coordination_manifest_digest(manifest, repo_root)
+        published = read_remote_coordination_state(
+            repo_root, config, local_manifest_version=manifest['version']
+        )
+        coordination_state_revision = published['tip']
+        selected = channel_publication_manifest(manifest, channel, published['state'])
+        stack_refs = new_channel_stack_refs(repo_root, channel, published['state'])
+        if stack_refs:
+            channel_ref = f"refs/heads/{channel['branch']}"
+            claims = [coordination_claim_ref(ref) for ref in [channel_ref, *stack_refs]]
+            leases = remote_ref_tips(
+                repo_root, config['remote'], [*managed_ref_names(selected), *claims]
+            )
+            if leases[channel_ref] != observation['remoteRevision']:
+                raise SyncwheelError('channel remote changed while planning publication')
+            for ref in stack_refs:
+                if leases[ref] is not None:
+                    raise SyncwheelError(f'{ref} already exists; refusing to adopt a new stack')
+        coordination_manifest_revision = coordination_manifest_digest(selected, repo_root)
     actions = []
     if operation == 'apply':
         actions.append({
@@ -4967,6 +5019,15 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
             **({'atomicGroup': 'coordinated-publication'} if coordination_active else {}),
         })
         if coordination_active:
+            for ref, revision in stack_refs.items():
+                actions.append({
+                    'id': f'publish-stack-ref:{ref}',
+                    'type': 'publish-stack-ref',
+                    'target': f"{config['remote']}:{ref}",
+                    'before': leases[ref],
+                    'intendedAfter': revision,
+                    'atomicGroup': 'coordinated-publication',
+                })
             actions.append({
                 'id': 'publish-coordination-state',
                 'type': 'publish-coordination-state',
@@ -5004,6 +5065,7 @@ def build_channel_plan(repo_root, manifest, channel, operation='apply', operatio
         'remoteRevision': observation['remoteRevision'],
         'coordinationStateRevision': coordination_state_revision,
         'coordinationManifestDigest': coordination_manifest_revision,
+        **({'stackRefs': stack_refs, 'observedRefs': leases} if stack_refs else {}),
         'composition': json.loads(json.dumps(channel.get('composition', []))),
         'actions': actions,
         'before': {
@@ -5293,15 +5355,16 @@ def save_repo_profile(repo_root, profile, *, expected=None):
     return save_private_configuration(checked_repo_profile_path(repo_root), profile, expected=expected)
 
 
-def worktree_policy_root(repo_root):
-    worktrees = get_worktrees(repo_root)
+def worktree_policy_root(repo_root, *, worktrees=None):
+    if worktrees is None:
+        worktrees = get_worktrees(repo_root)
     return Path(worktrees[0]['path']).resolve() if worktrees else Path(repo_root).resolve()
 
 
-def effective_worktree_policy(repo_root, *, lane=None, current_context=True):
+def effective_worktree_policy(repo_root, *, lane=None, current_context=True, worktrees=None):
     return _worktree_policy.effective_for_context(
         load_json_file(get_settings_path(), {}),
-        load_repo_profile(worktree_policy_root(repo_root)),
+        load_repo_profile(worktree_policy_root(repo_root, worktrees=worktrees)),
         lane=lane, lane_generation=governed_worktree_generation_token, current_context=current_context,
         checkout_path=Path(repo_root).resolve(),
         load_lanes=lambda: load_governed_worktree_registry(repo_root)[0]['lanes'],
@@ -5564,6 +5627,7 @@ def github_pr_merge_policy_status(repo_root):
     tracked = git_path_is_tracked(repo_root, path)
     return {
         'path': str(path),
+        'sharedPolicyPath': GITHUB_PR_MERGE_SHARED_POLICY_PATH,
         'configured': policy is not None and error is None,
         'enabled': bool(policy and policy.get('enabled')),
         'policy': policy,
@@ -5847,6 +5911,23 @@ def github_required_checks(rules):
     return list(dict.fromkeys(required_checks))
 
 
+def github_rule_base_alignment_required(rules):
+    protection = rules.get('branchProtection') if isinstance(rules, dict) else None
+    checks = protection.get('required_status_checks') if isinstance(protection, dict) else None
+    if isinstance(checks, dict) and checks.get('strict') is True:
+        return True
+    rulesets = rules.get('rulesets') if isinstance(rules, dict) else None
+    if isinstance(rulesets, dict):
+        rulesets = rulesets.get('rules') or rulesets.get('nodes') or []
+    return any(
+        isinstance(rule, dict)
+        and str(rule.get('type') or rule.get('rule_type')).lower() == 'required_status_checks'
+        and isinstance(rule.get('parameters'), dict)
+        and rule['parameters'].get('strict_required_status_checks_policy') is True
+        for rule in rulesets or []
+    )
+
+
 def github_rule_review_required(rules):
     protection = rules.get('branchProtection') if isinstance(rules, dict) else None
     if isinstance(protection, dict) and protection.get('required_pull_request_reviews'):
@@ -6013,6 +6094,38 @@ def github_stack_git_preflight(repo_root, manifest, stack, blockers, warnings, i
     return source_revision, declared
 
 
+def shared_github_pr_merge_policy(repo_root, authority):
+    """Read the repository exception ceiling from the authenticated destination tree."""
+    base_sha = authority['base_sha']
+    tree = git(repo_root, '--no-replace-objects', 'rev-parse', base_sha + '^{tree}').stdout.strip()
+    if tree != authority['root_tree_sha']:
+        raise SyncwheelError('shared PR merge policy tree differs from the authenticated destination')
+    entry = git(repo_root, '--no-replace-objects', 'ls-tree', tree, '--',
+                GITHUB_PR_MERGE_SHARED_POLICY_PATH).stdout.strip()
+    result = {'path': GITHUB_PR_MERGE_SHARED_POLICY_PATH, 'baseSha': base_sha,
+              'blobSha': None, 'allowedBypasses': []}
+    if not entry:
+        return result
+    metadata, _, path = entry.partition('\t')
+    fields = metadata.split()
+    if path != GITHUB_PR_MERGE_SHARED_POLICY_PATH or len(fields) != 3 or fields[:2] != ['100644', 'blob']:
+        raise SyncwheelError('shared PR merge policy must be a regular JSON file')
+    blob = fields[2]
+    try:
+        value = json.loads(git(repo_root, '--no-replace-objects', 'cat-file', 'blob', blob).stdout)
+    except ValueError as exc:
+        raise SyncwheelError('invalid shared PR merge policy JSON') from exc
+    if (not isinstance(value, dict) or set(value) != {'version', 'allowed_bypasses'}
+            or type(value['version']) is not int or value['version'] != 1):
+        raise SyncwheelError('shared PR merge policy requires version 1 and allowed_bypasses')
+    allowed = value['allowed_bypasses']
+    if (not isinstance(allowed, list)
+            or any(not isinstance(item, str) or item not in GITHUB_PR_MERGE_BYPASSES for item in allowed)
+            or len(allowed) != len(set(allowed))):
+        raise SyncwheelError('invalid allowed_bypasses in shared PR merge policy')
+    return {**result, 'blobSha': blob, 'allowedBypasses': sorted(allowed)}
+
+
 def github_pr_merge_plan_digest(plan):
     unsigned = copy.deepcopy(plan)
     unsigned.pop('planDigest', None)
@@ -6093,9 +6206,121 @@ def resolve_repository_authority(repo_root, manifest, manifest_path):
     }
 
 
+def github_pr_merge_control_root(repo_root, manifest_path):
+    primary = worktree_policy_root(repo_root)
+    selected = Path(os.path.abspath(manifest_path))
+    if selected.is_relative_to(primary) and not selected.is_relative_to(repo_root):
+        return primary
+    return repo_root
+
+
+def require_github_pr_merge_ledger_paths(root, manifest_path, count):
+    events = _manifest_storage.ledger_events_dir(root, manifest_path)
+    require_private_tracking_path(root, events, directory=True)
+    paths = [*events.glob('*.jsonl'), _manifest_storage.ledger_root(root, manifest_path) / 'ledger.lock',
+             _manifest_storage.ledger_checkpoint_path(root, manifest_path)]
+    for path in paths:
+        require_private_tracking_path(root, path)
+    destinations = _manifest_storage.ledger_segments_for_appends(root, manifest_path, count)
+    for path in destinations:
+        require_private_tracking_path(root, path)
+    require_ignored_ledger_paths(root, list(dict.fromkeys([*paths, *destinations])))
+
+
+@contextlib.contextmanager
+def github_pr_merge_ledger_scope(root, manifest_path, *, isolated, count):
+    if not isolated:
+        yield
+        return
+    # Validate the lock path before opening it, then bind capacity for the
+    # entire effect. Other ledger writers cannot consume it before the receipt.
+    require_github_pr_merge_ledger_paths(root, manifest_path, count)
+    with _manifest_storage.ledger_write_lock(root, manifest_path):
+        require_github_pr_merge_ledger_paths(root, manifest_path, count)
+        transaction = _manifest_storage.active_manifest_write_transaction(manifest_path)
+        transaction['preserveGitignore'] = True
+        yield
+
+
+def github_pr_merge_primary_index(repo_root, manifest_path, stack_id, report, *, applying):
+    """Allow only an isolated merge command to leave a busy primary index alone."""
+    shared_path = primary_authority_manifest_path(repo_root)
+    primary = shared_path.parent.parent
+    selected = Path(os.path.abspath(manifest_path))
+    control_root = github_pr_merge_control_root(repo_root, selected)
+    no_index_write = {'GIT_OPTIONAL_LOCKS': '0'}
+    control_paths = [(primary, ('.syncwheel', '.gitignore'))]
+    if selected.is_relative_to(control_root) and selected != shared_path:
+        control_paths.append((control_root, (str(selected),)))
+    primary_preview = repo_root == primary and not applying
+    for root, paths in control_paths:
+        if primary_preview:
+            # Preview can diagnose a non-conflicted working manifest. Apply
+            # never uses that preview to authorize a dirty control checkout.
+            changed = git(root, 'ls-files', '-u', '--', *paths, env=no_index_write)
+        else:
+            changed = git(root, '-c', 'core.fsmonitor=false', 'status', '--porcelain',
+                          '--untracked-files=no', '--', *paths, env=no_index_write)
+        if changed.stdout:
+            raise SyncwheelError(dirty_primary_control_manifest_refusal(root))
+
+    indexed = git(primary, '-c', 'core.fsmonitor=false', 'diff', '--cached',
+                  '--name-only', '-z', '--', env=no_index_write)
+    requires_clean_index = report['effective']['pr_primary_index'] == 'required'
+    if not indexed.stdout or (primary_preview and not requires_clean_index):
+        if any(pending_control_manifest_intents(load_ledger_events(root, path))
+               for root, path in dict.fromkeys(((control_root, selected), (primary, shared_path)))):
+            raise SyncwheelError('control manifest recovery is pending; recover it before stack merge-pr')
+        return None
+    if repo_root == primary or requires_clean_index:
+        raise SyncwheelError('primary checkout has index changes or conflicts')
+
+    registry, _ = load_governed_worktree_registry(repo_root)
+    current_branch = get_current_branch(repo_root)
+    if not any(
+        lane['state'] == 'active' and lane.get('target') == stack_id
+        and Path(lane['path']).resolve() == repo_root and lane['branch'] == current_branch
+        for lane in registry['lanes']
+    ) or local_worktree_status(repo_root) != [] or interrupted_git_operation(repo_root):
+        raise SyncwheelError('primary checkout has index changes or conflicts; use a clean governed lane for this stack')
+    if not (selected.is_relative_to(repo_root) or selected.is_relative_to(shared_path.parent)):
+        raise SyncwheelError('cannot verify the selected manifest and ledger in a governed checkout')
+    require_private_tracking_path(control_root, selected)
+    require_private_tracking_path(primary, shared_path)
+    for root in {repo_root, primary}:
+        require_private_tracking_path(root, repo_profile_path(root))
+    for root, path in dict.fromkeys(((control_root, selected), (primary, shared_path))):
+        require_github_pr_merge_ledger_paths(root, path, 1)
+        if pending_control_manifest_intents(load_ledger_events(root, path)):
+            raise SyncwheelError('control manifest recovery is pending; recover it before stack merge-pr')
+
+    # Fetch can run a shared ref hook even though it never checks out a file.
+    # An unrecognized or chained hook has no bounded worktree contract.
+    for name in ('reference-transaction', 'pre-push'):
+        _, hook, _, _, _ = managed_hook_paths(repo_root, name)
+        if os.access(hook, os.X_OK):
+            status = managed_hook_status(repo_root, name)
+            if not status['ready'] or status['chained']:
+                raise SyncwheelError(f'cannot isolate stack merge-pr from the primary: unverified {name} hook')
+    return {'code': 'unrelated_primary_index',
+            'detail': 'primary checkout has unrelated index changes or conflicts; using the clean governed lane'}
+
+
+# Observe one base and post-verify its tracking ref, with no incidental fetch mappings.
+PR_MERGE_FETCH_OPTIONS = ('--quiet', '--refmap=', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance',
+                          '--no-prune', '--no-prune-tags')
+
+
+def github_pr_merge_local_profile(repo_root):
+    profile = load_repo_profile(repo_root)
+    if 'github_pr_merge' not in profile:
+        return load_repo_profile(worktree_policy_root(repo_root))
+    return profile
+
+
 def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, args):
     require_delivery_manifest(manifest)
-    local_profile = load_repo_profile(repo_root)
+    local_profile = github_pr_merge_local_profile(repo_root)
     policy = github_pr_merge_policy_from_profile(local_profile)
     execution_report = execution_policy_report(repo_root)
     operational_preferences = _execution_policy.operational_selected(execution_report)
@@ -6115,13 +6340,20 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
         policy['integration'] = selected_preferences['integration_validation']
     stack = require_stack(manifest, stack_id)
     blockers = []
-    warnings = []
+    primary_index_warning = github_pr_merge_primary_index(
+        repo_root, manifest_path, stack_id, execution_report, applying=getattr(args, 'apply', False),
+    )
+    warnings = [primary_index_warning] if primary_index_warning else []
     source_revision, declared = github_stack_git_preflight(
         repo_root, manifest, stack, blockers, warnings,
         integration_validation=policy.get('integration', 'required'),
     )
     acceptance_authority, acceptance_evidence = None, None
     base_branch = stack.get('target_branch') or manifest['defaults']['base_branch']
+    target_remote = stack.get('target_remote') or manifest['defaults']['publication_remote']
+    tracking_ref = f'refs/remotes/{target_remote}/{base_branch}'
+    if git(repo_root, 'symbolic-ref', '-q', tracking_ref, check=False).returncode != 1:
+        github_blocker(blockers, 'base_tracking_ref_unverified', 'delivery base tracking ref is symbolic or could not be verified')
     if not github_pr_merge_base_allowed(base_branch, policy['base_branches']):
         github_blocker(blockers, 'base_branch_not_allowed', f'base branch is not allowlisted: {base_branch}')
     pr_number = None
@@ -6179,6 +6411,11 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
     checks, superseded_checks, out_of_scope_checks = [], [], []
     candidate_evidence = {}
     if isinstance(pr, dict):
+        if github_rule_base_alignment_required(rules or {}):
+            execution_report = _execution_policy.apply_required_floor(
+                execution_report, {'pr_base_alignment': 'required'},
+                authority='observed forge branch alignment rules',
+            )
         if pr_number is not None and pr.get('number') != int(pr_number):
             github_blocker(blockers, 'pull_request_number_mismatch', 'observed PR number differs from the stack declaration')
         if pr.get('state') != 'OPEN':
@@ -6224,7 +6461,7 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
             github_blocker(blockers, 'unknown_review_state', f'unrecognized review decision: {decision}')
         if pr.get('mergeable') != 'MERGEABLE':
             github_blocker(blockers, 'not_mergeable', f"mergeable={pr.get('mergeable')}")
-        if pr.get('mergeStateStatus') in {'BEHIND', 'DIRTY', 'UNKNOWN', 'UNSTABLE'}:
+        if pr.get('mergeStateStatus') in {'DIRTY', 'UNKNOWN', 'UNSTABLE'}:
             github_blocker(blockers, 'base_obsolete_or_dirty', f"mergeStateStatus={pr.get('mergeStateStatus')}")
         head = pr.get('headRefOid')
         observed_checks = pr.get('checks') or []
@@ -6291,27 +6528,14 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
                         'required_check_failed_or_pending',
                         f'required check did not conclude SUCCESS/SKIPPED: {required_check}',
                     )
-        if decision == 'REVIEW_REQUIRED' and 'required_reviews' not in policy['allowed_bypasses']:
-            github_blocker(blockers, 'required_reviews_not_authorized', 'review bypass is not allowed by the merge policy')
-            path = 'normal'
-        elif decision == 'REVIEW_REQUIRED':
-            path = 'admin-review-bypass'
-        else:
-            path = 'normal'
         if pr.get('mergeStateStatus') == 'BLOCKED' and decision != 'REVIEW_REQUIRED':
             github_blocker(blockers, 'blocked_for_unknown_reason', 'GitHub reports BLOCKED for a reason other than proven required review')
-    else:
-        path = 'normal'
     allow_methods = repository_info.get('allowMergeMethods') if isinstance(repository_info, dict) else {}
     if isinstance(allow_methods, dict) and allow_methods.get(policy['merge_method']) is not True:
         github_blocker(blockers, 'merge_method_disabled', f"merge method is disabled: {policy['merge_method']}")
-    rules_fallback = github_rules_blockers(
-        rules,
-        blockers,
-        repository_info=repository_info,
-        allowed_bypasses=policy['allowed_bypasses'],
-        warnings=warnings,
-    )
+    require_base_alignment = execution_report['effective']['pr_base_alignment'] == 'required'
+    if require_base_alignment and (pr or {}).get('mergeStateStatus') == 'BEHIND':
+        github_blocker(blockers, 'base_obsolete_or_dirty', 'mergeStateStatus=BEHIND')
     fetched_base_sha = None
     try:
         target_base_sha = remote_ref_tips(
@@ -6325,8 +6549,7 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
     if target_base_sha is None:
         github_blocker(blockers, 'base_remote_missing', 'delivery base branch is absent on the target remote')
     if pr and target_base_sha:
-        target_remote = stack.get('target_remote') or manifest['defaults']['publication_remote']
-        fetched = git(repo_root, 'fetch', '--quiet', target_remote, f'refs/heads/{base_branch}', check=False)
+        fetched = git(repo_root, 'fetch', *PR_MERGE_FETCH_OPTIONS, target_remote, f'refs/heads/{base_branch}', check=False)
         fetched_base_sha = ref_tip(repo_root, 'FETCH_HEAD') if fetched.returncode == 0 else None
         if fetched_base_sha != target_base_sha:
             github_blocker(blockers, 'base_fetch_failed', 'delivery base changed or could not be fetched at its observed revision', observed=target_base_sha, fetched=fetched_base_sha)
@@ -6334,7 +6557,7 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
             historical_base_sha = pr.get('baseRefOid')
             if historical_base_sha and not branch_contains(repo_root, target_base_sha, historical_base_sha):
                 github_blocker(blockers, 'base_changed', 'PR base is not an ancestor of the live delivery base', pr=historical_base_sha, observed=target_base_sha)
-            if source_revision and not branch_contains(repo_root, source_revision, target_base_sha):
+            if require_base_alignment and source_revision and not branch_contains(repo_root, source_revision, target_base_sha):
                 github_blocker(blockers, 'base_not_in_head', 'PR head does not contain the live delivery base', head=source_revision, observed=target_base_sha)
     # Immutable target policy alone authorizes an absent projection layout.
     primary = primary_checkout_state(repo_root, manifest)
@@ -6404,14 +6627,47 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
                 github_blocker(blockers, 'acceptance_merge_repository_mismatch', 'merge policy differs from authoritative acceptance repository')
             for blocker in acceptance_evidence['blockers']:
                 github_blocker(blockers, blocker['code'], 'authoritative scenario acceptance is not applicable', evidence=blocker)
+    shared_merge_policy = None
+    if acceptance_authority is not None:
+        try:
+            shared_merge_policy = shared_github_pr_merge_policy(repo_root, acceptance_authority)
+        except SyncwheelError as exc:
+            github_blocker(blockers, 'shared_merge_policy_invalid', str(exc))
+    requested_bypasses = policy['allowed_bypasses']
+    shared_bypasses = set(shared_merge_policy['allowedBypasses'] if shared_merge_policy else ())
+    excess_bypasses = sorted(set(requested_bypasses) - shared_bypasses)
+    policy['allowed_bypasses'] = sorted(set(requested_bypasses) & shared_bypasses)
+    if excess_bypasses:
+        github_blocker(blockers, 'merge_bypass_not_authorized_by_repository',
+                       f'local exceptions exceed {GITHUB_PR_MERGE_SHARED_POLICY_PATH} on the delivery base',
+                       bypasses=excess_bypasses)
+    requested_review_exception = (
+        isinstance(pr, dict)
+        and (pr.get('review') or {}).get('decision') == 'REVIEW_REQUIRED'
+        and 'required_reviews' in policy['allowed_bypasses']
+    )
+    if isinstance(pr, dict) and (pr.get('review') or {}).get('decision') == 'REVIEW_REQUIRED':
+        if requested_review_exception:
+            github_blocker(blockers, 'review_bypass_base_pin_unsupported',
+                           'GitHub merge cannot atomically match the destination base; required review remains enforced')
+        else:
+            github_blocker(blockers, 'required_reviews_not_authorized', 'review bypass is not allowed by the merge policy')
+    rules_fallback = github_rules_blockers(
+        rules, blockers, repository_info=repository_info,
+        allowed_bypasses=policy['allowed_bypasses'], warnings=warnings,
+    )
+    if (requested_review_exception or rules_fallback) and source_revision:
+        changed = git(repo_root, '--no-replace-objects', 'diff', '--no-ext-diff', '--name-only', target_base_sha,
+                      source_revision, '--', GITHUB_PR_MERGE_SHARED_POLICY_PATH).stdout
+        if changed:
+            github_blocker(blockers, 'shared_merge_policy_changed_by_candidate',
+                           'a candidate changing the shared PR merge policy cannot use merge exceptions')
     if not isinstance(pr, dict):
         pr = {}
     number = pr.get('number') or (int(pr_number) if pr_number is not None else None)
     command = None
     if number and source_revision:
         command = ['gh', 'pr', 'merge', str(number), '--repo', policy['repository'], f"--{policy['merge_method']}"]
-        if path == 'admin-review-bypass':
-            command.append('--admin')
         command.extend(['--match-head-commit', source_revision])
     plan = {
         'schemaVersion': GITHUB_PR_MERGE_PLAN_SCHEMA_VERSION,
@@ -6445,10 +6701,12 @@ def build_github_pr_merge_plan(repo_root, manifest, manifest_path, stack_id, arg
         'rules': rules,
         'rulesFallback': rules_fallback,
         'mergeMethod': policy['merge_method'],
-        'path': path,
+        'path': 'normal',
         'command': command,
         'adapterRequest': request,
         'policy': policy,
+        'sharedMergePolicy': shared_merge_policy,
+        'requestedMergeBypasses': requested_bypasses,
         'executionPolicy': execution_report,
         'operationalPreferencesActive': operational_preferences,
         'candidateEvidence': candidate_evidence,
@@ -6510,8 +6768,10 @@ def github_pr_merge_postverify(repo_root, plan):
     try:
         target_remote = plan.get('targetRemote') or 'origin'
         base_ref = f"{target_remote}/{plan['baseBranch']}"
+        if git(repo_root, 'symbolic-ref', '-q', f'refs/remotes/{base_ref}', check=False).returncode != 1:
+            return {'status': 'unavailable', 'detail': 'delivery tracking ref is symbolic or could not be verified'}
         fetched = git(
-            repo_root, 'fetch', '--quiet', target_remote,
+            repo_root, 'fetch', *PR_MERGE_FETCH_OPTIONS, target_remote,
             f"refs/heads/{plan['baseBranch']}:refs/remotes/{target_remote}/{plan['baseBranch']}",
             check=False,
         )
@@ -6538,7 +6798,7 @@ def github_pr_merge_classify(plan, observation, command_ok):
     return 'unknown'
 
 
-def github_pr_merge_receipt(repo_root, manifest_path, plan, status, observation, command_result=None, detail=None):
+def github_pr_merge_receipt(repo_root, manifest_path, plan, status, observation, command_result=None, detail=None, *, control_root=None):
     pr = (observation or {}).get('pr') if isinstance(observation, dict) else {}
     receipt = {
         'schemaVersion': GITHUB_PR_MERGE_PLAN_SCHEMA_VERSION,
@@ -6559,12 +6819,13 @@ def github_pr_merge_receipt(repo_root, manifest_path, plan, status, observation,
         'detail': detail,
         'recordedAt': iso_utc_now(),
     }
-    append_ledger_event(repo_root, 'github_pr_merge_receipt', receipt, manifest_path)
+    append_ledger_event(control_root or repo_root, 'github_pr_merge_receipt', receipt, manifest_path)
     return receipt
 
 
-def reconcile_github_pr_merge_operation(repo_root, manifest_path, operation_id, plan_digest):
-    events = github_pr_merge_events(repo_root, manifest_path, operation_id)
+def reconcile_github_pr_merge_operation(repo_root, control_root, manifest_path, operation_id, plan_digest,
+                                        *, isolated):
+    events = github_pr_merge_events(control_root, manifest_path, operation_id)
     if not events:
         return None
     if any((event.get('payload') or {}).get('planDigest') != plan_digest for event in events):
@@ -6576,94 +6837,131 @@ def reconcile_github_pr_merge_operation(repo_root, manifest_path, operation_id, 
     if not prepared:
         raise SyncwheelError(f'GitHub PR merge operation {operation_id} is incomplete without prepared evidence')
     plan = prepared.get('plan') or {}
-    observation = github_adapter_request(repo_root, {**(plan.get('adapterRequest') or {}), 'pullRequestNumber': (plan.get('pullRequest') or {}).get('number')})
-    status = github_pr_merge_classify(plan, observation, False)
-    return github_pr_merge_receipt(
-        repo_root, manifest_path, plan, status, observation,
-        detail='reconciled without retrying gh pr merge',
-    )
+    isolated = isolated or any(warning.get('code') == 'unrelated_primary_index'
+                               for warning in plan.get('warnings', []))
+    with github_pr_merge_ledger_scope(control_root, manifest_path, isolated=isolated, count=1):
+        observation = github_adapter_request(
+            repo_root, {**(plan.get('adapterRequest') or {}),
+                        'pullRequestNumber': (plan.get('pullRequest') or {}).get('number')},
+        )
+        status = github_pr_merge_classify(plan, observation, False)
+        return github_pr_merge_receipt(
+            repo_root, manifest_path, plan, status, observation,
+            detail='reconciled without retrying gh pr merge', control_root=control_root,
+        )
 
 
 def command_stack_merge_pr(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
-    if args.apply:
-        if not args.operation_id or not args.plan_digest:
-            raise SyncwheelError('stack merge-pr --apply requires --operation-id and --plan-digest')
-        existing = reconcile_github_pr_merge_operation(
-            repo_root, manifest_path, args.operation_id, args.plan_digest,
-        )
-        if existing:
-            profile = load_repo_profile(worktree_policy_root(repo_root))
-            prepared = next((event['payload']['plan'] for event in reversed(
-                    github_pr_merge_events(repo_root, manifest_path, args.operation_id))
-                    if event['type'] == 'github_pr_merge_prepared'), None)
-            if prepared is not None and prepared.get('actorRecovery') is not None:
-                if prepared is None:
-                    raise SyncwheelError('actor recovery requires original prepared PR evidence')
-                observed = github_adapter_request(repo_root, {
-                    **prepared['adapterRequest'], 'pullRequestNumber': prepared['pullRequest']['number'],
-                })
-                _actor_recovery.reconcile_merge(
-                    repo_root, profile, prepared, reference=getattr(args, 'actor_publication', None),
-                    observation=observed)
-            print(json.dumps(existing, indent=2, sort_keys=True))
-            return 0 if existing.get('status', '').startswith('succeeded') else 2
-    plan = build_github_pr_merge_plan(repo_root, manifest, manifest_path, args.stack, args)
     if not args.apply:
-        print(json.dumps(plan, indent=2, sort_keys=True))
+        print(json.dumps(build_github_pr_merge_plan(
+            repo_root, manifest, manifest_path, args.stack, args,
+        ), indent=2, sort_keys=True))
         return 0
+    control_root = github_pr_merge_control_root(repo_root, manifest_path)
+    with manifest_write_transaction(control_root, manifest_path, 'github-pr-merge', commit_tracked_changes=False):
+        return apply_github_pr_merge(args, repo_root, control_root, manifest_path)
+
+
+def apply_github_pr_merge(args, repo_root, control_root, manifest_path):
+    manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+    if manifest is None:
+        raise SyncwheelError('GitHub PR merge selected manifest disappeared; preview again')
+    isolated = github_pr_merge_primary_index(
+        repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True,
+    ) is not None
+    if not args.operation_id or not args.plan_digest:
+        raise SyncwheelError('stack merge-pr --apply requires --operation-id and --plan-digest')
+    existing = reconcile_github_pr_merge_operation(
+        repo_root, control_root, manifest_path, args.operation_id, args.plan_digest, isolated=isolated,
+    )
+    if existing:
+        profile = load_repo_profile(worktree_policy_root(repo_root))
+        prepared = next((event['payload']['plan'] for event in reversed(
+                github_pr_merge_events(control_root, manifest_path, args.operation_id))
+                if event['type'] == 'github_pr_merge_prepared'), None)
+        if prepared is not None and prepared.get('actorRecovery') is not None:
+            observed = github_adapter_request(repo_root, {
+                **prepared['adapterRequest'], 'pullRequestNumber': prepared['pullRequest']['number'],
+            })
+            _actor_recovery.reconcile_merge(
+                repo_root, profile, prepared, reference=getattr(args, 'actor_publication', None),
+                observation=observed)
+        print(json.dumps(existing, indent=2, sort_keys=True))
+        return 0 if existing.get('status', '').startswith('succeeded') else 2
+    plan = build_github_pr_merge_plan(repo_root, manifest, manifest_path, args.stack, args)
     if args.plan_digest != plan['planDigest']:
         raise SyncwheelError('GitHub PR merge plan is stale; generate a new preview and use its exact planDigest')
     if plan['status'] != 'ready':
         raise SyncwheelError('GitHub PR merge STOP: plan is blocked; resolve blockers and preview again')
     shared_path = Path(plan['authorityProvenance']['shared_manifest_path'])
-    with channel_mutation_lock(shared_path.parent.parent, shared_path, 'github-pr-merge-authority'):
-        current_manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
-        if current_manifest is None:
-            raise SyncwheelError('GitHub PR merge selected manifest disappeared; preview again')
-        current_authority = resolve_repository_authority(repo_root, current_manifest, manifest_path)
-        if current_authority != (plan['authority'], plan['authorityProvenance']):
-            raise SyncwheelError('GitHub PR merge authority changed during observation; preview again')
-        if plan.get('acceptanceEvidence') is not None:
+    with contextlib.ExitStack() as ledger_scope:
+        with channel_mutation_lock(shared_path.parent.parent, shared_path, 'github-pr-merge-authority'):
+            current_manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+            if current_manifest != manifest:
+                raise SyncwheelError('GitHub PR merge selected manifest changed during observation; preview again')
+            isolated = github_pr_merge_primary_index(
+                repo_root, manifest_path, args.stack, execution_policy_report(repo_root), applying=True,
+            ) is not None
+            isolated = isolated or any(warning.get('code') == 'unrelated_primary_index'
+                                       for warning in plan['warnings'])
+            current_authority = resolve_repository_authority(repo_root, current_manifest, manifest_path)
+            if current_authority != (plan['authority'], plan['authorityProvenance']):
+                raise SyncwheelError('GitHub PR merge authority changed during observation; preview again')
             if ref_tip(repo_root, plan['branch']) != plan['source']['revision']:
-                raise SyncwheelError('acceptance candidate changed before merge; preview again')
-        live_authority = github_adapter_request(repo_root, {
-            'operation': 'observe_acceptance_authority', 'repository': plan['repository'],
-            'baseBranch': plan['baseBranch']})
-        current_acceptance_authority, current_acceptance = acceptance_merge_evidence(
-            repo_root, plan['source']['revision'], repository=plan['repository'], branch=plan['baseBranch'],
-            observation=live_authority, repository_id=plan['acceptanceAuthority']['repository']['id'],
-            base_sha=plan['baseSha'])
-        if (current_acceptance != plan.get('acceptanceEvidence')
-                or current_acceptance_authority != plan.get('acceptanceAuthority')):
-            raise SyncwheelError('scenario acceptance changed before merge; preview again')
-        _actor_recovery.reserve_merge(
-            repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
-            reference=getattr(args, 'actor_publication', None), review=getattr(args, 'actor_review', None))
-        record_github_pr_merge_event(repo_root, manifest_path, 'github_pr_merge_started', plan, status='started')
-        record_github_pr_merge_event(repo_root, manifest_path, 'github_pr_merge_prepared', plan, status='prepared')
-        _actor_recovery.start_merge(repo_root, plan, getattr(args, 'actor_publication', None))
-        merge_result = github_adapter_request(repo_root, {
-            'operation': 'merge',
-            'repository': plan['repository'],
+                raise SyncwheelError('local source candidate changed before merge; preview again')
+            live_authority = github_adapter_request(repo_root, {
+                'operation': 'observe_acceptance_authority', 'repository': plan['repository'],
+                'baseBranch': plan['baseBranch']})
+            current_acceptance_authority, current_acceptance = acceptance_merge_evidence(
+                repo_root, plan['source']['revision'], repository=plan['repository'], branch=plan['baseBranch'],
+                observation=live_authority, repository_id=plan['acceptanceAuthority']['repository']['id'],
+                base_sha=plan['baseSha'])
+            if (current_acceptance != plan.get('acceptanceEvidence')
+                    or current_acceptance_authority != plan.get('acceptanceAuthority')):
+                raise SyncwheelError('scenario acceptance changed before merge; preview again')
+            if shared_github_pr_merge_policy(repo_root, current_acceptance_authority) != plan['sharedMergePolicy']:
+                raise SyncwheelError('shared PR merge policy changed before merge; preview again')
+            current_policy = github_pr_merge_policy_from_profile(github_pr_merge_local_profile(repo_root))
+            if current_policy is None or not current_policy['enabled']:
+                raise SyncwheelError('local PR merge policy changed before merge; preview again')
+            current_preferences = _execution_policy.operational_selected(execution_policy_report(repo_root))
+            current_policy = _execution_policy.optional_merge_policy(current_policy, operational=current_preferences)
+            if current_policy['allowed_bypasses'] != plan['requestedMergeBypasses']:
+                raise SyncwheelError('local PR merge exceptions changed before merge; preview again')
+            # Started, prepared and terminal receipt must all fit before the
+            # first external effect. Recheck each write through the ledger writer.
+            ledger_scope.enter_context(
+                github_pr_merge_ledger_scope(control_root, manifest_path, isolated=isolated, count=3),
+            )
+            _actor_recovery.reserve_merge(
+                repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
+                reference=getattr(args, 'actor_publication', None), review=getattr(args, 'actor_review', None))
+            record_github_pr_merge_event(control_root, manifest_path, 'github_pr_merge_started', plan, status='started')
+            record_github_pr_merge_event(control_root, manifest_path, 'github_pr_merge_prepared', plan, status='prepared')
+            _actor_recovery.start_merge(repo_root, plan, getattr(args, 'actor_publication', None))
+            merge_result = github_adapter_request(repo_root, {
+                'operation': 'merge',
+                'repository': plan['repository'],
+                'pullRequestNumber': plan['pullRequest']['number'],
+                'method': plan['mergeMethod'],
+                'admin': False,
+                'headSha': plan['headSha'],
+            })
+        observed = github_adapter_request(repo_root, {
+            **plan['adapterRequest'],
             'pullRequestNumber': plan['pullRequest']['number'],
-            'method': plan['mergeMethod'],
-            'admin': plan['path'] == 'admin-review-bypass',
-            'headSha': plan['headSha'],
         })
-    observed = github_adapter_request(repo_root, {
-        **plan['adapterRequest'],
-        'pullRequestNumber': plan['pullRequest']['number'],
-    })
-    status = github_pr_merge_classify(plan, observed, bool(merge_result.get('ok')))
-    _actor_recovery.reconcile_merge(
-        repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
-        reference=getattr(args, 'actor_publication', None), observation=observed)
-    receipt = github_pr_merge_receipt(
-        repo_root, manifest_path, plan, status, observed, merge_result,
-        detail=(merge_result.get('stderr') or merge_result.get('stdout')) if status in {'failed', 'unknown'} else None,
-    )
+        status = github_pr_merge_classify(plan, observed, bool(merge_result.get('ok')))
+        _actor_recovery.reconcile_merge(
+            repo_root, load_repo_profile(worktree_policy_root(repo_root)), plan,
+            reference=getattr(args, 'actor_publication', None), observation=observed)
+        receipt = github_pr_merge_receipt(
+            repo_root, manifest_path, plan, status, observed, merge_result,
+            detail=(merge_result.get('stderr') or merge_result.get('stdout')) if status in {'failed', 'unknown'} else None,
+            control_root=control_root,
+        )
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0 if status.startswith('succeeded') else 2
 
@@ -7119,12 +7417,83 @@ def remote_ref_tip(repo_root, remote, ref):
     return True, None
 
 
+def observe_governed_private_branch(repo_root, manifest, branch, tip, *, via_forge=False,
+                                    shared_digest=None):
+    shared = read_primary_authority_manifest(primary_authority_manifest_path(repo_root))
+    if shared_digest is not None and (not shared or manifest_digest(shared) != shared_digest):
+        raise SyncwheelError('canonical manifest changed during private branch verification')
+    defaults = ((shared or manifest) or {}).get('defaults') or {}
+    remote = defaults.get('canonical_remote', 'origin')
+    ref = f'refs/heads/{branch}'
+    if (not branch or branch.startswith(('refs/', '-'))
+            or git(repo_root, 'check-ref-format', ref, check=False).returncode):
+        raise SyncwheelError('existing private branch custody requires an unqualified branch name')
+    urls = git(repo_root, 'remote', 'get-url', '--all', remote, check=False)
+    effective = urls.stdout.splitlines() if urls.returncode == 0 else []
+    repository = _acceptance.repository_from_remote(effective[0]) if len(effective) == 1 else None
+    if not repository:
+        raise SyncwheelError('could not verify the canonical remote as an unambiguous GitHub repository')
+    def read_github(endpoint):
+        try:
+            result = subprocess.run(
+                ['gh', 'api', '--hostname', 'github.com', endpoint],
+                cwd=repo_root, capture_output=True, text=True, timeout=20, check=False,
+            )
+            return json.loads(result.stdout) if result.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise SyncwheelError('could not verify canonical GitHub custody or repository privacy') from exc
+
+    info = read_github(f'repos/{repository}')
+    if (not isinstance(info, dict) or info.get('private') is not True
+            or info.get('visibility') != 'private'
+            or str(info.get('full_name', '')).casefold() != repository.casefold()
+            or type(info.get('id')) is not int or info['id'] <= 0):
+        raise SyncwheelError('the canonical GitHub repository is not verified private')
+    if via_forge:
+        name = urllib.parse.quote(ref.removeprefix('refs/'), safe='/')
+        observed = read_github(f'repos/{repository}/git/ref/{name}')
+        target = observed.get('object') if isinstance(observed, dict) and observed.get('ref') == ref else None
+        readable = isinstance(target, dict) and target.get('type') == 'commit'
+        observed_tip = target.get('sha') if readable else None
+    else:
+        readable, observed_tip = remote_ref_tip(repo_root, remote, ref)
+    if not readable:
+        raise SyncwheelError('could not read the existing branch on the canonical private remote')
+    if not tip or observed_tip != tip:
+        raise SyncwheelError('the existing private branch does not match the exact lane tip')
+    final_urls = git(repo_root, 'remote', 'get-url', '--all', remote, check=False)
+    if final_urls.returncode or final_urls.stdout.splitlines() != effective:
+        raise SyncwheelError('the canonical remote changed while verifying custody')
+    return {
+        'remote': remote, 'repository': repository.casefold(), 'repository_id': info['id'],
+        'branch': branch, 'ref': ref, 'tip': tip,
+    }
+
+
 def archive_governed_worktree_tip(repo_root, manifest, lane, tip):
     """Push a lane's tip to a hidden ref on the remote before its folder goes.
 
     Returns None when the tip is on the remote (or there is no remote to push
     to), or a failure detail; on failure the caller keeps the lane.
     """
+    custody = lane.get('existing_private_custody')
+    if custody is not None:
+        try:
+            if not isinstance(custody, dict) or not isinstance(custody.get('branch'), str):
+                raise SyncwheelError('invalid recorded private branch custody')
+            if observe_governed_private_branch(repo_root, manifest, custody['branch'], tip) != custody:
+                raise SyncwheelError('existing private branch custody differs from the recorded proof')
+        except SyncwheelError as exc:
+            return {
+                'code': 'archive_push_failed',
+                'remedy': f'{exc}; the lane was kept. Restore exact private branch custody and retry',
+            }
+        lane['archive_ref'] = custody['ref']
+        lane['archive_remote'] = custody['remote']
+        lane['archive_confirmed_tip'] = tip
+        lane.pop('archive_skipped', None)
+        return None
+
     remote, missing = governed_worktree_archive_remote(repo_root, manifest)
     if missing == 'no_remotes':
         # Nothing exists to push to: only the local recovery ref can keep the tip.
@@ -7315,9 +7684,12 @@ def reap_governed_worktree_lane(
     manifest_path=None,
     event_type='governed_worktree_reaped',
     event_reason='expired',
+    *,
+    existing_private_custody=None,
 ):
     return _governed_worktrees(repo_root).reap_governed_worktree_lane(
         manifest, lane, persist, manifest_path, event_type, event_reason,
+        existing_private_custody=existing_private_custody,
     )
 
 
@@ -7582,6 +7954,9 @@ def build_coordination_repair_state(
     child['managed_refs'][repaired_ref] = repaired_tip
     child['changed_refs'] = {repaired_ref: repaired_tip}
     child['publication_scope'] = f'repair:{repaired_ref}'
+    prior_evidence = child.get('repair_evidence')
+    if isinstance(prior_evidence, dict) and prior_evidence.get('schemaVersion') == _coordination.COORDINATION_REPAIR_MULTI_SCHEMA:
+        child.pop('repair_evidence')
     if operation_token is not None:
         child['operation_token'] = operation_token
     if claim_commit is not None:
@@ -7707,7 +8082,100 @@ def build_digest_heal_coordination_repair_state(
     return validate_coordination_state(child, previous_state['coordination_id'])
 
 
+def coordination_fast_forward_ref_proof(repo_root, config, state, repaired_ref, recorded, observed):
+    active_refs = coordination_snapshot_managed_ref_names(state['manifest'])
+    if repaired_ref not in active_refs:
+        raise SyncwheelError(
+            'coordination repair fast-forward proof requires an active managed ref'
+        )
+    fetch_coordination_ref_tip(repo_root, config, repaired_ref, observed)
+    if not commit_exists(repo_root, recorded):
+        raise SyncwheelError(
+            'coordination repair fast-forward proof requires the recorded commit object'
+        )
+    ancestry = git(
+        repo_root,
+        'merge-base',
+        '--is-ancestor',
+        recorded,
+        observed,
+        check=False,
+    )
+    if ancestry.returncode != 0:
+        raise SyncwheelError(
+            'coordination repair fast-forward proof failed: observed tip is not a descendant'
+        )
+    commits = [
+        item for item in git(
+            repo_root,
+            'rev-list',
+            '--reverse',
+            f'{recorded}..{observed}',
+        ).stdout.splitlines()
+        if item
+    ]
+    if not commits or len(commits) > COORDINATION_REPAIR_MAX_ADVANCE_COMMITS:
+        raise SyncwheelError(
+            'coordination repair fast-forward proof exceeds the bounded commit interval'
+        )
+    recorded_tree = ref_tree(repo_root, recorded)
+    observed_tree = ref_tree(repo_root, observed)
+    return {
+        'repairClass': 'fast-forward-state-evidence',
+        'expectedRecordedTree': recorded_tree,
+        'expectedRemoteTree': observed_tree,
+        'expectedAdvanceCommits': commits,
+        'expectedAdvanceCommitCount': len(commits),
+        'expectedAdvanceCommitsDigest': canonical_json_digest(commits),
+        'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
+        'precondition': 'exact-fast-forward-ancestry-and-state-only-cas',
+    }
+
+
+def coordination_multi_repair_plan(repo_root, manifest, config, previous, refs, observed, drifted, backend):
+    aligned = set(refs) - drifted
+    if aligned:
+        raise SyncwheelError('coordination repair named refs have not drifted: ' + ', '.join(sorted(aligned)))
+    if any(observed[ref] is None for ref in refs):
+        raise SyncwheelError('coordination repair missing-ref restore remains single-ref')
+    # Verify the committed control input, but preserve even a legacy/orphaned
+    # digest: digest migration/heal is a separate scalar operation after alignment.
+    coordination_state_manifest_digest_classification(repo_root, previous['state'], config['remote'])
+    proofs = {}
+    for ref in refs:
+        recorded = previous['state']['managed_refs'][ref]
+        proofs[ref] = {
+            'expectedRecordedTip': recorded,
+            'expectedRemoteTip': observed[ref],
+            **coordination_fast_forward_ref_proof(repo_root, config, previous['state'], ref, recorded, observed[ref]),
+        }
+    payload = {
+        'schemaVersion': _coordination.COORDINATION_REPAIR_MULTI_SCHEMA, 'operation': 'coordination-repair',
+        'coordinationId': config['id'], 'remote': config['remote'],
+        'stateRef': coordination_state_ref(config), 'expectedStateTip': previous['tip'],
+        'repairedRefs': refs, 'refProofs': proofs,
+        'guardedRefs': dict(sorted(observed.items())),
+        'localManifestDigest': coordination_manifest_digest(manifest, repo_root),
+        'status': 'repair-required', 'freezeBackend': backend,
+        'repairClass': 'multi-fast-forward-state-evidence',
+        'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
+        'precondition': 'exact-fast-forward-ancestry-and-state-only-cas',
+    }
+    payload['planDigest'] = canonical_json_digest(payload)
+    return payload, previous
+
+
 def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='github-lock'):
+    refs = [repaired_ref] if isinstance(repaired_ref, str) else repaired_ref
+    if not isinstance(refs, (list, tuple)) or not refs or any(not isinstance(ref, str) for ref in refs):
+        raise SyncwheelError('coordination repair requires named managed refs')
+    if len(set(refs)) != len(refs):
+        raise SyncwheelError('coordination repair refuses duplicate refs')
+    refs = sorted(refs)
+    multi = len(refs) > 1
+    if multi and freeze_backend != COORDINATION_REPAIR_FAST_FORWARD_BACKEND:
+        raise SyncwheelError('coordination repair multiple refs require fast-forward-state-cas')
+    repaired_ref = refs[0]
     require_sha1_repository(repo_root, 'coordination repair')
     config = coordination_config(manifest)
     if not config or config.get('mode') != 'active-active':
@@ -7726,7 +8194,7 @@ def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='
             raise SyncwheelError(f'coordination repair state has an invalid managed ref: {owned_ref!r}')
         # Partial publications record declared but unpublished peers as null.
         # Only the selected repair target must already have an exact tip.
-        if owned_tip is None and owned_ref != repaired_ref:
+        if owned_tip is None and owned_ref not in refs:
             continue
         if not isinstance(owned_tip, str) or not re.fullmatch(r'[0-9a-f]{40}', owned_tip):
             raise SyncwheelError(
@@ -7735,21 +8203,23 @@ def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='
     require_exclusive_coordination_ownership(
         repo_root, config, previous['state']['managed_refs']
     )
-    if repaired_ref not in previous['state']['managed_refs']:
-        raise SyncwheelError(f'coordination repair refuses unowned ref: {repaired_ref}')
+    for ref in refs:
+        if ref not in previous['state']['managed_refs']:
+            raise SyncwheelError(f'coordination repair refuses unowned ref: {ref}')
     observed_refs = remote_ref_tips(
         repo_root, config['remote'], list(previous['state']['managed_refs'])
     )
-    drifted_peers = {
-        ref: (tip, observed_refs[ref])
-        for ref, tip in previous['state']['managed_refs'].items()
-        if ref != repaired_ref and observed_refs[ref] != tip
-    }
+    drifted = {ref for ref, tip in previous['state']['managed_refs'].items()
+               if observed_refs[ref] != tip}
+    drifted_peers = drifted - set(refs)
     if drifted_peers:
         raise SyncwheelError(
-            'coordination repair STOP: non-target managed refs differ from recorded state: '
-            + ', '.join(sorted(drifted_peers))
+            'coordination repair STOP: drifted managed refs: '
+            + ', '.join(sorted(drifted)) + '; name all of them with --ref'
         )
+    if multi:
+        return coordination_multi_repair_plan(repo_root, manifest, config, previous,
+                                               refs, observed_refs, drifted, freeze_backend)
     expected_recorded = previous['state']['managed_refs'][repaired_ref]
     observed = observed_refs[repaired_ref]
     missing_ref_restore_required = observed is None
@@ -7874,53 +8344,9 @@ def coordination_repair_plan(repo_root, manifest, repaired_ref, freeze_backend='
             'precondition': 'exact-tree-equivalence-and-state-only-cas',
         })
     if freeze_backend == COORDINATION_REPAIR_FAST_FORWARD_BACKEND and ref_repair_required:
-        active_refs = coordination_snapshot_managed_ref_names(previous['state']['manifest'])
-        if repaired_ref not in active_refs:
-            raise SyncwheelError(
-                'coordination repair fast-forward proof requires an active managed ref'
-            )
-        fetch_coordination_ref_tip(repo_root, config, repaired_ref, observed)
-        if not commit_exists(repo_root, expected_recorded):
-            raise SyncwheelError(
-                'coordination repair fast-forward proof requires the recorded commit object'
-            )
-        ancestry = git(
-            repo_root,
-            'merge-base',
-            '--is-ancestor',
-            expected_recorded,
-            observed,
-            check=False,
-        )
-        if ancestry.returncode != 0:
-            raise SyncwheelError(
-                'coordination repair fast-forward proof failed: observed tip is not a descendant'
-            )
-        commits = [
-            item for item in git(
-                repo_root,
-                'rev-list',
-                '--reverse',
-                f'{expected_recorded}..{observed}',
-            ).stdout.splitlines()
-            if item
-        ]
-        if not commits or len(commits) > COORDINATION_REPAIR_MAX_ADVANCE_COMMITS:
-            raise SyncwheelError(
-                'coordination repair fast-forward proof exceeds the bounded commit interval'
-            )
-        recorded_tree = ref_tree(repo_root, expected_recorded)
-        observed_tree = ref_tree(repo_root, observed)
-        payload.update({
-            'repairClass': 'fast-forward-state-evidence',
-            'expectedRecordedTree': recorded_tree,
-            'expectedRemoteTree': observed_tree,
-            'expectedAdvanceCommits': commits,
-            'expectedAdvanceCommitCount': len(commits),
-            'expectedAdvanceCommitsDigest': canonical_json_digest(commits),
-            'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
-            'precondition': 'exact-fast-forward-ancestry-and-state-only-cas',
-        })
+        payload.update(coordination_fast_forward_ref_proof(
+            repo_root, config, previous['state'], repaired_ref, expected_recorded, observed,
+        ))
     payload['planDigest'] = canonical_json_digest(payload)
     return payload, previous
 
@@ -7955,6 +8381,272 @@ class GitHubLockCoordinationRepairBackend(CoordinationRepairBackend):
         )
 
 
+class CoordinationRepairRecoveryError(SyncwheelError):
+    """A repair failure already carrying its exact recovery instructions."""
+
+
+def coordination_repair_safe_text(value):
+    """Keep remote diagnostics printable and omit complete URLs, including credentials."""
+    value = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', str(value))
+    value = value.replace('\t', ' ').replace('\r', ' ')
+    value = ''.join(char for char in value if char.isprintable() or char == '\n')
+    value = re.sub(r'[a-zA-Z][a-zA-Z0-9+.-]*://\S+', '[remote URL]', value)
+    return re.sub(r'[^\s/@:]+:[^\s/@]*@[^\s/]+', '[remote address]', value)
+
+
+def coordination_repair_reason(error):
+    text = coordination_repair_safe_text(error)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    errors = [line for line in lines if re.search(r'fatal:|error:|denied', line, re.I)]
+    return ' | '.join((errors or lines)[-3:])[:300] or 'verification failed'
+
+
+def coordination_repair_ownership_states(repo_root, coordination, verification):
+    try:
+        listing = git(repo_root, 'ls-remote', '--heads', verification.remote,
+                      f'refs/heads/{COORDINATION_STATE_PREFIX}*').stdout.splitlines()
+    except SyncwheelError as exc:
+        raise verification.unavailable(cause=exc, ownership=True) from exc
+    states = []
+    for line in listing:
+        tip, separator, ref = line.partition('\t')
+        if not separator:
+            continue
+        try:
+            coordination_repair_fetch_state_object(repo_root, verification.remote, tip, ref=ref)
+            state = coordination_state_from_commit(repo_root, tip)
+            expected_ref = f"refs/heads/{default_coordination_state_branch(state['coordination_id'])}"
+            if ref != expected_ref:
+                raise SyncwheelError(f'coordination state branch mismatch: {ref}')
+        except SyncwheelError as exc:
+            raise verification.unavailable(tip, cause=exc, ownership=True) from exc
+        if ref == verification.state_ref:
+            verification.check_state(tip, fetched=True, ownership=True)
+        states.append({'ref': ref, 'tip': tip, 'state': state})
+    if not any(item['ref'] == verification.state_ref for item in states):
+        verification.check_state(None, ownership=True)
+    return states
+
+
+def coordination_repair_fetch_state_object(repo_root, remote, tip, *, ref=None):
+    git(repo_root, 'fetch', '--quiet', '--no-write-fetch-head', '--no-tags',
+        '--no-recurse-submodules', '--refmap=', remote, ref or tip)
+
+
+class CoordinationRepairVerification:
+    """Evidence collected for one child, shared by every post-push state reading."""
+
+    def __init__(self, repo_root, remote, state_ref, child_tip, coordination, *, missing=False):
+        self.repo_root = repo_root
+        self.remote = remote
+        self.state_ref = state_ref
+        self.child_tip = child_tip
+        self.coordination = coordination
+        self.recorded = False
+        self.fetch_recorded = False
+        self.push_accepted = False
+        self.recovery = ('run syncwheel handoff, then re-apply the same reviewed plan'
+                         if missing else 'run syncwheel handoff, then plan again')
+
+    def error(self, message):
+        return coordination_repair_recovery_error(message, self.child_tip, recovery=self.recovery)
+
+    def push_destination_is_separate(self):
+        if not self.push_accepted or self.fetch_recorded:
+            return False
+        try:
+            fetch = git(self.repo_root, 'remote', 'get-url', self.remote, check=False)
+            push = git(self.repo_root, 'remote', 'get-url', '--push', '--all', self.remote, check=False)
+            if fetch.returncode or push.returncode:
+                return False
+            fetch_urls = {normalized_remote_url(self.repo_root, url) for url in fetch.stdout.splitlines()}
+            push_urls = {normalized_remote_url(self.repo_root, url) for url in push.stdout.splitlines()}
+            return bool(fetch_urls and push_urls and fetch_urls.isdisjoint(push_urls))
+        except SyncwheelError:
+            return False
+
+    def unavailable(self, observed_tip=None, *, cause=None, ownership=False, state_absent=False):
+        subject = 'ownership' if ownership else 'current state'
+        if self.push_destination_is_separate():
+            fetch_status = ('fetch remote does not show it' if state_absent
+                            else 'fetch remote could not be checked')
+            message = ('coordination repair: the push destination accepted the repair; '
+                       f'{fetch_status}; {subject} could not be verified')
+        elif self.recorded:
+            message = f'coordination repair was recorded; {subject} could not be verified'
+        else:
+            message = f'coordination repair outcome is unknown: {subject} could not be verified'
+        reason = ': ' + coordination_repair_reason(cause) if cause is not None else ''
+        return self.error(f'{message} at {observed_tip or "(unavailable)"}{reason}')
+
+    def check_state(self, observed_tip, *, fetched=False, ownership=False):
+        if observed_tip == self.child_tip:
+            self.recorded = True
+            self.fetch_recorded = True
+            return
+        try:
+            if not observed_tip:
+                raise SyncwheelError('state ref is absent')
+            if not fetched:
+                coordination_repair_fetch_state_object(self.repo_root, self.remote, observed_tip, ref=self.state_ref)
+            coordination_state_from_commit(self.repo_root, observed_tip, self.coordination.get('id'))
+            ancestry = git(self.repo_root, 'merge-base', '--is-ancestor', self.child_tip, observed_tip, check=False)
+            if ancestry.returncode not in (0, 1):
+                raise SyncwheelError('state ancestry is unavailable')
+        except SyncwheelError as exc:
+            raise self.unavailable(observed_tip, cause=exc, ownership=ownership,
+                                   state_absent=observed_tip is None) from exc
+        if ancestry.returncode == 0:
+            self.recorded = True
+            self.fetch_recorded = True
+            raise self.error(
+                f'coordination repair was recorded; current state {observed_tip} builds on our child'
+            )
+        if self.push_destination_is_separate():
+            raise self.error(f'coordination repair: the push destination accepted the repair; fetch remote does not show it in current state {observed_tip}')
+        message = ('coordination repair was recorded; current state'
+                   if self.recorded else 'coordination repair outcome is unknown: current state')
+        raise self.error(f'{message} {observed_tip} does not contain our child')
+
+    @contextlib.contextmanager
+    def observation(self):
+        try:
+            yield
+        except CoordinationRepairRecoveryError:
+            raise
+        except SyncwheelError as exc:
+            raise self.unavailable(cause=exc) from exc
+
+    def verification_difference(self, detail):
+        return self.error(f'coordination repair was recorded; post-push verification found {detail}')
+
+    def guarded_refs_differ(self):
+        return self.verification_difference('guarded refs differing from the reviewed tips')
+
+
+def coordination_repair_verify_observations(
+    repo_root, coordination, remote, state_ref, expected_state_tip, guarded_refs,
+    *, phase, label, claim_ref=None, expected_claim_tip=None, verification=None,
+):
+    refs = [state_ref, *guarded_refs]
+    if claim_ref:
+        refs.append(claim_ref)
+    if phase == 'postflight':
+        verification = verification or CoordinationRepairVerification(
+            repo_root, remote, state_ref, expected_state_tip, coordination, missing=label == 'missing-ref')
+        with verification.observation():
+            observed = remote_ref_tips(repo_root, remote, refs)
+        verification.check_state(observed.get(state_ref))
+        states = coordination_repair_ownership_states(repo_root, coordination, verification)
+        conflicts = coordination_ownership_conflicts(repo_root, coordination, guarded_refs, states=states)
+        if conflicts:
+            details = '; '.join(f"{item['coordination_id']}: {', '.join(item['refs'])}" for item in conflicts)
+            raise verification.verification_difference('managed refs owned by another coordination domain: ' + details)
+    else:
+        require_exclusive_coordination_ownership(repo_root, coordination, guarded_refs)
+        observed = remote_ref_tips(repo_root, remote, refs)
+        if observed.get(state_ref) != expected_state_tip:
+            raise SyncwheelError(f'coordination repair STOP: state lease was lost before {label} CAS')
+    if any(observed.get(ref) != tip for ref, tip in guarded_refs.items()):
+        if phase == 'postflight':
+            raise verification.guarded_refs_differ()
+        raise SyncwheelError(f'coordination repair STOP: guarded refs drifted before {label} CAS')
+    if claim_ref and observed.get(claim_ref) != expected_claim_tip:
+        if phase == 'postflight':
+            raise verification.verification_difference('the claim differing from the expected tip')
+        raise SyncwheelError(f'coordination repair STOP: claim lease was lost before {label} CAS')
+    return observed
+
+
+def coordination_repair_recovery_error(
+    message, child_tip=None, recovery='run syncwheel handoff, then plan again',
+):
+    message = coordination_repair_safe_text(message)
+    outcome = f'child state tip: {child_tip}' if child_tip else 'nothing was recorded by this repair'
+    return CoordinationRepairRecoveryError(
+        f'{message}; {outcome}; {recovery}'
+    )
+
+
+@contextlib.contextmanager
+def coordination_repair_with_recovery(
+    child_tip, *, recovery='run syncwheel handoff, then plan again',
+):
+    """Keep the prepared child and recovery step visible after an uncertain push."""
+    try:
+        yield
+    except CoordinationRepairRecoveryError:
+        raise
+    except SyncwheelError as exc:
+        raise coordination_repair_recovery_error(str(exc), child_tip, recovery=recovery) from exc
+
+
+def coordination_repair_push(
+    repo_root, manifest, command, remote, expected_refs, new_refs, state_ref, label,
+    *, verification=None, coordination=None,
+):
+    """Verify landed writes after failed pushes; require complete proof of rejection."""
+    child_tip = new_refs[state_ref]
+    verification = verification or CoordinationRepairVerification(
+        repo_root, remote, state_ref, child_tip, coordination or {}, missing=label == 'missing-ref')
+    try:
+        result = run_authorized_push(
+            repo_root, command, remote, list(expected_refs), check=False, manifest=manifest,
+        )
+    except SyncwheelError as exc:
+        # Authorization failures occur before the transport starts.
+        raise coordination_repair_recovery_error(str(exc)) from exc
+    if result.returncode == 0:
+        verification.recorded = True
+        verification.push_accepted = True
+        return
+
+    try:
+        destinations = git(repo_root, 'remote', 'get-url', '--push', '--all', remote, check=False)
+        single_destination = destinations.returncode == 0 and len(destinations.stdout.splitlines()) == 1
+    except SyncwheelError:
+        single_destination = False
+    rows = {ref: [] for ref in expected_refs}
+    unexpected = False
+    for line in (result.stdout or '').splitlines():
+        fields = line.split('\t')
+        if len(fields) != 3:
+            continue
+        ref = fields[1].partition(':')[2]
+        if ref not in rows:
+            unexpected = True
+        else:
+            rows[ref].append((fields[0], fields[2]))
+    complete = single_destination and not unexpected and all(len(entries) == 1 for entries in rows.values())
+    if complete and all(
+        entries[0][0] == '!' and entries[0][1].startswith(('[rejected]', '[remote rejected]'))
+        for entries in rows.values()
+    ):
+        lease_rejected = any(
+            entries[0][1] == '[rejected] (stale info)' for entries in rows.values()
+        )
+        if lease_rejected:
+            try:
+                observed = remote_ref_tips(repo_root, remote, list(expected_refs))
+            except SyncwheelError:
+                observed = {}
+            for ref, expected in expected_refs.items():
+                rival = observed.get(ref)
+                if rival is not None and rival != expected:
+                    raise coordination_repair_recovery_error(
+                        f'coordination repair {label} lease lost: another writer won at {ref} {rival}'
+                    )
+        raise coordination_repair_recovery_error(
+            f'coordination repair {label} CAS was rejected without mutation'
+        )
+    with verification.observation():
+        observed = remote_ref_tips(repo_root, remote, list(new_refs))
+    verification.check_state(observed.get(state_ref))
+    if all(observed.get(ref) == tip for ref, tip in new_refs.items()):
+        return
+    raise verification.verification_difference('written refs differing from the pushed tips')
+
+
 class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend):
     """CAS only the state ref after exact proof; never claim a lease on code refs."""
 
@@ -7962,19 +8654,13 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
     proof = COORDINATION_REPAIR_TREE_EQUIVALENT_PROOF
 
     def _verify_observations(
-        self, repo_root, coordination, remote, state_ref, expected_state_tip, guarded_refs
+        self, repo_root, coordination, remote, state_ref, expected_state_tip,
+        guarded_refs, *, phase, verification=None,
     ):
-        require_exclusive_coordination_ownership(repo_root, coordination, guarded_refs)
-        observed = remote_ref_tips(repo_root, remote, [state_ref, *guarded_refs])
-        if observed.get(state_ref) != expected_state_tip:
-            raise SyncwheelError('coordination repair STOP: state lease was lost before state CAS')
-        drifted = {
-            ref: (tip, observed.get(ref)) for ref, tip in guarded_refs.items()
-            if observed.get(ref) != tip
-        }
-        if drifted:
-            raise SyncwheelError('coordination repair STOP: guarded refs drifted before state CAS')
-        return observed
+        return coordination_repair_verify_observations(
+            repo_root, coordination, remote, state_ref, expected_state_tip, guarded_refs,
+            phase=phase, label='state', verification=verification,
+        )
 
     def preflight(self, **kwargs):
         self._verify_observations(
@@ -7983,7 +8669,7 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
             kwargs['remote'],
             kwargs['state_ref'],
             kwargs['expected_state_tip'],
-            kwargs['guarded_refs'],
+            kwargs['guarded_refs'], phase='preflight',
         )
         return {'proof': self.proof}
 
@@ -7994,31 +8680,22 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
             kwargs['remote'],
             kwargs['state_ref'],
             kwargs['expected_state_tip'],
-            kwargs['guarded_refs'],
+            kwargs['guarded_refs'], phase='preflight',
         )
         command = [
             'git',
             'push',
+            '--porcelain',
             f"--force-with-lease={kwargs['state_ref']}:{kwargs['expected_state_tip']}",
             kwargs['remote'],
             f"{kwargs['new_state_tip']}:{kwargs['state_ref']}",
         ]
-        result = run_authorized_push(
-            kwargs['repo_root'],
-            command,
-            kwargs['remote'],
-            [kwargs['state_ref']],
-            check=False,
-            manifest=kwargs['manifest'],
+        coordination_repair_push(
+            kwargs['repo_root'], kwargs['manifest'], command, kwargs['remote'],
+            {kwargs['state_ref']: kwargs['expected_state_tip']},
+            {kwargs['state_ref']: kwargs['new_state_tip']}, kwargs['state_ref'], 'state',
+            verification=kwargs.get('verification'), coordination=kwargs.get('coordination'),
         )
-        if result.returncode != 0:
-            observed = remote_ref_tips(
-                kwargs['repo_root'], kwargs['remote'], [kwargs['state_ref']]
-            )[kwargs['state_ref']]
-            if observed == kwargs['expected_state_tip']:
-                raise SyncwheelError('coordination repair state CAS was rejected without mutation')
-            if observed != kwargs['new_state_tip']:
-                raise SyncwheelError('coordination repair outcome is unknown after state CAS rejection')
         return {'proof': self.proof, 'stateOnly': True}
 
     def postflight(self, **kwargs):
@@ -8028,7 +8705,7 @@ class TreeEquivalentStateCasCoordinationRepairBackend(CoordinationRepairBackend)
             kwargs['remote'],
             kwargs['state_ref'],
             kwargs['expected_state_tip'],
-            kwargs['guarded_refs'],
+            kwargs['guarded_refs'], phase='postflight', verification=kwargs.get('verification'),
         )
         return {'proof': self.proof}
 
@@ -8050,30 +8727,13 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
 
     def _verify_observations(
         self, repo_root, coordination, remote, state_ref, expected_state_tip,
-        guarded_refs, claim_ref=None, expected_claim_tip=None,
+        guarded_refs, claim_ref=None, expected_claim_tip=None, *, phase, verification=None,
     ):
-        require_exclusive_coordination_ownership(repo_root, coordination, guarded_refs)
-        refs = [state_ref, *guarded_refs]
-        if claim_ref:
-            refs.append(claim_ref)
-        observed = remote_ref_tips(repo_root, remote, refs)
-        if observed.get(state_ref) != expected_state_tip:
-            raise SyncwheelError(
-                'coordination repair STOP: state lease was lost before missing-ref CAS'
-            )
-        drifted = {
-            ref: (tip, observed.get(ref)) for ref, tip in guarded_refs.items()
-            if observed.get(ref) != tip
-        }
-        if drifted:
-            raise SyncwheelError(
-                'coordination repair STOP: guarded refs drifted before missing-ref CAS'
-            )
-        if claim_ref and observed.get(claim_ref) != expected_claim_tip:
-            raise SyncwheelError(
-                'coordination repair STOP: claim lease was lost before missing-ref CAS'
-            )
-        return observed
+        return coordination_repair_verify_observations(
+            repo_root, coordination, remote, state_ref, expected_state_tip, guarded_refs,
+            phase=phase, label='missing-ref', verification=verification,
+            claim_ref=claim_ref, expected_claim_tip=expected_claim_tip,
+        )
 
     def preflight(self, **kwargs):
         self._verify_observations(
@@ -8084,7 +8744,7 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
             kwargs['expected_state_tip'],
             kwargs['guarded_refs'],
             kwargs.get('claim_ref'),
-            kwargs.get('expected_claim_tip'),
+            kwargs.get('expected_claim_tip'), phase='preflight',
         )
         if kwargs['guarded_refs'].get(kwargs['repaired_ref']) is not None:
             raise SyncwheelError('coordination repair missing-ref target is no longer absent')
@@ -8100,6 +8760,7 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
             'git',
             'push',
             '--atomic',
+            '--porcelain',
             f'--force-with-lease={repaired_ref}:',
             f"--force-with-lease={claim_ref}:{kwargs['expected_claim_tip'] or ''}",
             f"--force-with-lease={kwargs['state_ref']}:{kwargs['expected_state_tip']}",
@@ -8108,36 +8769,15 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
             f'{new_claim_tip}:{claim_ref}',
             f"{kwargs['new_state_tip']}:{kwargs['state_ref']}",
         ]
-        result = run_authorized_push(
-            kwargs['repo_root'],
-            command,
-            kwargs['remote'],
-            [repaired_ref, claim_ref, kwargs['state_ref']],
-            check=False,
-            manifest=kwargs['manifest'],
+        coordination_repair_push(
+            kwargs['repo_root'], kwargs['manifest'], command, kwargs['remote'],
+            {repaired_ref: None, claim_ref: kwargs['expected_claim_tip'],
+             kwargs['state_ref']: kwargs['expected_state_tip']},
+            {kwargs['state_ref']: kwargs['new_state_tip'],
+             repaired_ref: repaired_tip, claim_ref: new_claim_tip},
+            kwargs['state_ref'], 'missing-ref',
+            verification=kwargs.get('verification'), coordination=kwargs.get('coordination'),
         )
-        if result.returncode != 0:
-            observed = remote_ref_tips(
-                kwargs['repo_root'],
-                kwargs['remote'],
-                [repaired_ref, claim_ref, kwargs['state_ref']],
-            )
-            if (
-                observed.get(repaired_ref) is None
-                and observed.get(claim_ref) == kwargs['expected_claim_tip']
-                and observed.get(kwargs['state_ref']) == kwargs['expected_state_tip']
-            ):
-                raise SyncwheelError(
-                    'coordination repair missing-ref CAS was rejected without mutation'
-                )
-            if (
-                observed.get(repaired_ref) != repaired_tip
-                or observed.get(claim_ref) != new_claim_tip
-                or observed.get(kwargs['state_ref']) != kwargs['new_state_tip']
-            ):
-                raise SyncwheelError(
-                    'coordination repair outcome is unknown after missing-ref CAS rejection'
-                )
         return {'proof': self.proof, 'atomicCreate': True}
 
     def postflight(self, **kwargs):
@@ -8149,7 +8789,7 @@ class MissingRefCreateCasCoordinationRepairBackend(CoordinationRepairBackend):
             kwargs['expected_state_tip'],
             kwargs['guarded_refs'],
             kwargs.get('claim_ref'),
-            kwargs.get('expected_claim_tip'),
+            kwargs.get('expected_claim_tip'), phase='postflight', verification=kwargs.get('verification'),
         )
         return {'proof': self.proof}
 
@@ -8262,9 +8902,78 @@ def recover_landed_coordination_missing_ref_repair(
     }
 
 
+def coordination_multi_repair_evidence(plan):
+    return {
+        'schemaVersion': _coordination.COORDINATION_REPAIR_MULTI_SCHEMA, 'planDigest': plan['planDigest'],
+        'proof': COORDINATION_REPAIR_FAST_FORWARD_PROOF,
+        'refs': {ref: {
+            'recordedTip': proof['expectedRecordedTip'], 'observedTip': proof['expectedRemoteTip'],
+            'recordedTree': proof['expectedRecordedTree'], 'observedTree': proof['expectedRemoteTree'],
+            'advanceCommitCount': proof['expectedAdvanceCommitCount'],
+            'advanceCommitsDigest': proof['expectedAdvanceCommitsDigest'],
+        } for ref, proof in plan['refProofs'].items()},
+    }
+
+
+def apply_coordination_multi_repair_plan(repo_root, manifest, plan, backend=None):
+    required = {'operation', 'coordinationId', 'remote', 'stateRef', 'expectedStateTip',
+                'repairedRefs', 'refProofs', 'guardedRefs', 'localManifestDigest', 'status',
+                'precondition', 'freezeBackend', 'planDigest', 'repairClass', 'proof'}
+    if required - set(plan):
+        raise SyncwheelError('coordination multi-ref repair plan is missing: ' + ', '.join(sorted(required - set(plan))))
+    unsigned = {key: value for key, value in plan.items() if key != 'planDigest'}
+    if plan['planDigest'] != canonical_json_digest(unsigned):
+        raise SyncwheelError('coordination repair plan digest is invalid')
+    if plan['freezeBackend'] != COORDINATION_REPAIR_FAST_FORWARD_BACKEND:
+        raise SyncwheelError('coordination repair multiple refs require fast-forward-state-cas')
+    refs = plan['repairedRefs']
+    if not isinstance(refs, list) or len(refs) < 2:
+        raise SyncwheelError('coordination multi-ref repair requires at least two refs')
+    current, previous = coordination_repair_plan(repo_root, manifest, refs, plan['freezeBackend'])
+    for key in sorted(set(current) | set(plan)):
+        if current.get(key) != plan.get(key):
+            raise SyncwheelError(f'coordination repair STOP: reviewed plan drifted at {key}')
+    backend = backend or FastForwardStateCasCoordinationRepairBackend()
+    if backend.name != COORDINATION_REPAIR_FAST_FORWARD_BACKEND:
+        raise SyncwheelError('coordination repair backend does not match the reviewed plan')
+    config = coordination_config(manifest)
+    arguments = dict(repo_root=repo_root, coordination=config, remote=config['remote'],
+                     state_ref=plan['stateRef'], expected_state_tip=previous['tip'],
+                     guarded_refs=plan['guardedRefs'])
+    backend.preflight(**arguments)
+    child = copy.deepcopy(previous['state'])
+    child.update(publication_id=str(uuid.uuid4()), parent_state=previous['tip'],
+                 created_at=iso_utc_now(), syncwheel_version=VERSION,
+                 installation_id=installation_id(create=True), changed_refs={},
+                 publication_scope=_coordination.COORDINATION_REPAIR_MULTI_SCOPE,
+                 repair_evidence=coordination_multi_repair_evidence(plan))
+    for ref, proof in plan['refProofs'].items():
+        child['managed_refs'][ref] = proof['expectedRemoteTip']
+    validate_coordination_state(child, config['id'])
+    child_tip = create_coordination_state_commit(repo_root, child, previous['tip'])
+    verification = CoordinationRepairVerification(repo_root, config['remote'], plan['stateRef'], child_tip, config)
+    result = backend.apply(**arguments, manifest=manifest, new_state_tip=child_tip, verification=verification)
+    with verification.observation():
+        observed = backend.observe(repo_root, config['remote'], [plan['stateRef'], *plan['guardedRefs']])
+    verification.check_state(observed.get(plan['stateRef']))
+    if any(observed.get(ref) != tip for ref, tip in plan['guardedRefs'].items()):
+        raise verification.guarded_refs_differ()
+    with coordination_repair_with_recovery(child_tip):
+        backend.postflight(**{**arguments, 'expected_state_tip': child_tip, 'verification': verification})
+        verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
+        parents = git(repo_root, 'rev-list', '--parents', '-n', '1', child_tip).stdout.split()
+    if verified != child or parents[1:] != [previous['tip']]:
+        raise coordination_repair_recovery_error('coordination repair post-verification failed: invalid multi-ref child state', child_tip)
+    return {'status': 'repaired', 'state_tip': child_tip, 'parent_state': previous['tip'],
+            'plan_digest': plan['planDigest'], 'backend': backend.name,
+            'backend_result': result, 'proof': plan['proof']}
+
+
 def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, manifest_path=None):
     if not isinstance(plan, dict):
         raise SyncwheelError('coordination repair plan must be a JSON object')
+    if plan.get('schemaVersion') == 2:
+        return apply_coordination_multi_repair_plan(repo_root, manifest, plan, backend)
     required_plan_keys = {
         'schemaVersion', 'operation', 'coordinationId', 'remote', 'stateRef',
         'expectedStateTip', 'repairedRef', 'expectedRecordedTip',
@@ -8570,7 +9279,10 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
             previous['state'], previous['tip'], plan['repairedRef'], plan['expectedRemoteTip'], installation
         )
     child_tip = create_coordination_state_commit(repo_root, child, previous['tip'])
+    verification = CoordinationRepairVerification(
+        repo_root, config['remote'], plan['stateRef'], child_tip, config, missing=missing_ref_repair)
     result = backend.apply(
+        verification=verification,
         repo_root=repo_root,
         manifest=manifest,
         coordination=config,
@@ -8585,34 +9297,37 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
         expected_claim_tip=plan.get('expectedClaimTip'),
         new_claim_tip=(child.get('claims') or {}).get(plan['repairedRef']),
     )
+    recovery = ('run syncwheel handoff, then re-apply the same reviewed plan'
+                if missing_ref_repair else 'run syncwheel handoff, then plan again')
+    post_error = functools.partial(coordination_repair_recovery_error, child_tip=child_tip, recovery=recovery)
     expected_post_refs = dict(plan['guardedRefs'])
     if missing_ref_repair:
         expected_post_refs[plan['repairedRef']] = plan['expectedRecordedTip']
-    observed = backend.observe(
-        repo_root, config['remote'], [plan['stateRef'], *expected_post_refs]
-    )
-    if observed.get(plan['stateRef']) != child_tip:
-        raise SyncwheelError('coordination repair outcome is unknown: state CAS was not observed')
+    with verification.observation():
+        observed = backend.observe(repo_root, config['remote'], [plan['stateRef'], *expected_post_refs])
+    verification.check_state(observed.get(plan['stateRef']))
     drifted = {
         ref: (tip, observed.get(ref)) for ref, tip in expected_post_refs.items()
         if observed.get(ref) != tip
     }
     if drifted:
-        raise SyncwheelError('coordination repair post-verification failed: guarded refs drifted')
-    backend.postflight(
-        repo_root=repo_root,
-        coordination=config,
-        remote=config['remote'],
-        state_ref=plan['stateRef'],
-        expected_state_tip=child_tip,
-        guarded_refs=expected_post_refs,
-        repaired_ref=plan['repairedRef'],
-        repaired_tip=plan['expectedRecordedTip'],
-        claim_ref=plan.get('expectedClaimRef'),
-        expected_claim_tip=(child.get('claims') or {}).get(plan['repairedRef']),
-    )
-    verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
-    git_parent = git(repo_root, 'rev-parse', f'{child_tip}^').stdout.strip()
+        raise verification.guarded_refs_differ()
+    with coordination_repair_with_recovery(child_tip, recovery=recovery):
+        backend.postflight(
+            verification=verification,
+            repo_root=repo_root,
+            coordination=config,
+            remote=config['remote'],
+            state_ref=plan['stateRef'],
+            expected_state_tip=child_tip,
+            guarded_refs=expected_post_refs,
+            repaired_ref=plan['repairedRef'],
+            repaired_tip=plan['expectedRecordedTip'],
+            claim_ref=plan.get('expectedClaimRef'),
+            expected_claim_tip=(child.get('claims') or {}).get(plan['repairedRef']),
+        )
+        verified = coordination_state_from_commit(repo_root, child_tip, config['id'])
+        git_parent = git(repo_root, 'rev-parse', f'{child_tip}^').stdout.strip()
     if (
         git_parent != previous['tip']
         or verified['parent_state'] != previous['tip']
@@ -8621,7 +9336,7 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
             else plan['expectedRemoteTip']
         )
     ):
-        raise SyncwheelError('coordination repair post-verification failed: invalid child state')
+        raise post_error('coordination repair post-verification failed: invalid child state')
     if state_only_repair:
         evidence = verified.get('repair_evidence')
         if (
@@ -8630,40 +9345,30 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
             or evidence.get('planDigest') != supplied_digest
             or evidence.get('proof') != plan.get('proof')
         ):
-            raise SyncwheelError(
-                'coordination repair post-verification failed: invalid state-only evidence'
-            )
+            raise post_error('coordination repair post-verification failed: invalid state-only evidence')
         if tree_equivalent_repair and evidence.get('tree') != plan['expectedRemoteTree']:
-            raise SyncwheelError(
-                'coordination repair post-verification failed: invalid tree-equivalent evidence'
-            )
+            raise post_error('coordination repair post-verification failed: invalid tree-equivalent evidence')
         if fast_forward_repair and (
             evidence.get('recordedTree') != plan['expectedRecordedTree']
             or evidence.get('observedTree') != plan['expectedRemoteTree']
             or evidence.get('advanceCommitCount') != plan['expectedAdvanceCommitCount']
             or evidence.get('advanceCommitsDigest') != plan['expectedAdvanceCommitsDigest']
         ):
-            raise SyncwheelError(
-                'coordination repair post-verification failed: invalid fast-forward evidence'
-            )
+            raise post_error('coordination repair post-verification failed: invalid fast-forward evidence')
         if digest_migration_repair and (
             verified.get('manifest_digest') != plan['expectedManifestDigest']
             or verified.get('manifest') != previous['state']['manifest']
             or evidence.get('recordedManifestDigest') != plan['recordedManifestDigest']
             or evidence.get('manifestDigest') != plan['expectedManifestDigest']
         ):
-            raise SyncwheelError(
-                'coordination repair post-verification failed: invalid digest-migration evidence'
-            )
+            raise post_error('coordination repair post-verification failed: invalid digest-migration evidence')
         if digest_heal_repair and (
             verified.get('manifest_digest') != plan['expectedManifestDigest']
             or verified.get('manifest') != previous['state']['manifest']
             or evidence.get('recordedManifestDigest') != plan['recordedManifestDigest']
             or evidence.get('manifestDigest') != plan['expectedManifestDigest']
         ):
-            raise SyncwheelError(
-                'coordination repair post-verification failed: invalid digest-heal evidence'
-            )
+            raise post_error('coordination repair post-verification failed: invalid digest-heal evidence')
     if missing_ref_repair:
         evidence = verified.get('repair_evidence')
         claim_tip = (verified.get('claims') or {}).get(plan['repairedRef'])
@@ -8675,15 +9380,14 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
             or evidence.get('proof') != plan.get('proof')
             or evidence.get('claimCommit') != claim_tip
         ):
-            raise SyncwheelError(
-                'coordination repair post-verification failed: invalid missing-ref evidence'
+            raise post_error('coordination repair post-verification failed: invalid missing-ref evidence')
+        with coordination_repair_with_recovery(child_tip, recovery=recovery):
+            complete_coordination_publication(
+                repo_root,
+                resolved_manifest_path,
+                operation,
+                {'state_tip': child_tip, 'status': 'published'},
             )
-        complete_coordination_publication(
-            repo_root,
-            resolved_manifest_path,
-            operation,
-            {'state_tip': child_tip, 'status': 'published'},
-        )
     repaired = {
         'status': 'repaired',
         'state_tip': child_tip,
@@ -8704,9 +9408,10 @@ def apply_coordination_repair_plan(repo_root, manifest, plan, backend=None, mani
         resolved_manifest_path = (
             Path(manifest_path) if manifest_path else repo_root / '.syncwheel' / 'manifest.json'
         )
-        record_coordination_state_digest_heal(
-            repo_root, resolved_manifest_path, config, plan, child_tip
-        )
+        with coordination_repair_with_recovery(child_tip, recovery=recovery):
+            record_coordination_state_digest_heal(
+                repo_root, resolved_manifest_path, config, plan, child_tip
+            )
     return repaired
 
 
@@ -10151,8 +10856,10 @@ def configured_worktree_path(repo_root, branch, worktree_root):
     return default_worktree_path(repo_root, branch)
 
 
-def find_worktree_record_for_branch(repo_root, branch):
-    for worktree in get_worktrees(repo_root):
+def find_worktree_record_for_branch(repo_root, branch, *, worktrees=None):
+    if worktrees is None:
+        worktrees = get_worktrees(repo_root)
+    for worktree in worktrees:
         if worktree.get('branch') == branch:
             return worktree
     return None
@@ -10422,6 +11129,27 @@ def command_journal_recover(args):
                               manifest_path=manifest_path)
     print(json.dumps(payload, indent=2))
     return 0
+
+
+
+def journal_realign(repo_root, manifest, apply=False, accept_superseded=None, reason=None, plan_digest=None):
+    return JournalWorkflow(_JournalRepository(repo_root)).realign(
+        manifest, apply=apply, accept_superseded=accept_superseded, reason=reason, plan_digest=plan_digest)
+
+
+def command_journal_realign(args):
+    repo_root, manifest, _ = require_journal_manifest(args)
+    result = journal_realign(repo_root, manifest, apply=args.apply,
+                             accept_superseded=args.accept_superseded, reason=args.reason,
+                             plan_digest=args.plan_digest)
+    print(json.dumps(result, indent=2))
+    if result.get('backup_ref'):
+        print('Read original head: ' + result['read_original_head'], file=sys.stderr)
+        print('Read saved worktree: ' + result['read_saved_worktree'], file=sys.stderr)
+        print(result['submodule_recovery'], file=sys.stderr)
+        for command in result['read_accepted_content']:
+            print('Read accepted content: ' + command, file=sys.stderr)
+    return 2 if result.get('status') == 'acceptance-required' else 0
 
 
 def journal_unit_id(repo_root):
@@ -12284,6 +13012,10 @@ def command_coordination_claims_backfill(args):
         child['publication_scope'] = 'claims-backfill'
         child['operation_token'] = operation_token
         child['projection_status'] = state.get('projection_status')
+        evidence = child.get('repair_evidence')
+        if isinstance(evidence, dict) and evidence.get('schemaVersion') == _coordination.COORDINATION_REPAIR_MULTI_SCHEMA:
+            child.pop('repair_evidence')
+        validate_coordination_state(child, config['id'])
         state_commit = create_coordination_state_commit(repo_root, child, published['tip'])
         state_ref = coordination_state_ref(config)
         lease_args = [f'--force-with-lease={state_ref}:{published["tip"]}']
@@ -12340,7 +13072,8 @@ def command_coordination_repair(args):
         raise SyncwheelError(f'cannot read coordination repair plan: {exc}') from exc
     if not isinstance(plan, dict):
         raise SyncwheelError('coordination repair plan must be a JSON object')
-    if args.ref and args.ref != plan.get('repairedRef'):
+    planned_refs = plan.get('repairedRefs') if plan.get('schemaVersion') == 2 else [plan.get('repairedRef')]
+    if args.ref and (len(set(args.ref)) != len(args.ref) or sorted(args.ref) != planned_refs):
         raise SyncwheelError('--ref does not match the reviewed repair plan')
     if args.freeze_backend != plan.get('freezeBackend'):
         raise SyncwheelError('--freeze-backend does not match the reviewed repair plan')
@@ -12764,6 +13497,7 @@ def command_worktree_release(args):
     repo_root = resolve_repo_root(args.repo)
     manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
     lane_id = safe_ref_segment(args.lane)
+    existing_branch = getattr(args, 'existing_private_branch', None)
     reason = args.reason.strip() if isinstance(args.reason, str) else ''
     if not reason:
         raise SyncwheelError('worktree release requires a non-empty --reason')
@@ -12782,6 +13516,10 @@ def command_worktree_release(args):
             if terminal is None:
                 raise SyncwheelError(f'unknown governed worktree lane: {lane_id}')
             payload = terminal.get('payload') or {}
+            custody = payload.get('existing_private_custody')
+            if existing_branch is not None and (
+                    not isinstance(custody, dict) or custody.get('branch') != existing_branch):
+                raise SyncwheelError('the terminal receipt does not attest the requested private branch')
             terminal_type = terminal.get('type')
             terminal_reason = payload.get('reason')
             note = None
@@ -12804,6 +13542,8 @@ def command_worktree_release(args):
                 'recovery_ref': payload.get('recovery_ref'),
                 'generation_token': payload.get('generation_token'),
             }
+            if custody is not None:
+                terminal_lane['existing_private_custody'] = custody
             output = {
                 'lane': terminal_lane,
                 'reason': reason,
@@ -12889,6 +13629,23 @@ def command_worktree_release(args):
             raise SyncwheelError(
                 f"cannot release governed worktree lane {lane_id!r}: {status['code']}; {status['remedy']}"
             )
+        recorded_custody = lane.get('existing_private_custody')
+        custody = None
+        if existing_branch is not None or recorded_custody is not None:
+            if recorded_custody is not None and (
+                    not isinstance(recorded_custody, dict) or not isinstance(recorded_custody.get('branch'), str)
+                    or (existing_branch is not None and recorded_custody['branch'] != existing_branch)):
+                raise SyncwheelError('retry with the originally selected private branch')
+            if existing_branch is None:
+                existing_branch = recorded_custody['branch']
+            if recorded_custody is None and lane['state'] != 'active' and (
+                    lane.get('pending_reason') != 'archive_push_failed'
+                    or ref_tip(repo_root, lane['branch']) != lane.get('cleanup_tip')):
+                raise SyncwheelError('cannot select private branch custody after local cleanup has started')
+            tip = governed_worktree_cleanup_tip(repo_root, lane)
+            custody = observe_governed_private_branch(repo_root, manifest, existing_branch, tip)
+            if recorded_custody is not None and custody != recorded_custody:
+                raise SyncwheelError('existing private branch custody differs from the recorded proof')
         if not args.apply:
             output = {
                 'lane': lane,
@@ -12896,6 +13653,8 @@ def command_worktree_release(args):
                 'registry_path': str(registry_path),
                 'applied': False,
             }
+            if custody is not None:
+                output['existing_private_custody'] = custody
             if args.json:
                 print(json.dumps(output, indent=2, sort_keys=True))
             else:
@@ -12915,6 +13674,7 @@ def command_worktree_release(args):
             event_reason=(
                 (pending_event_reason or 'expired') if completing_pending_reap else reason
             ),
+            existing_private_custody=custody,
         )
         if not released:
             raise SyncwheelError(
@@ -14481,6 +15241,29 @@ def command_channel_reconcile_outcome(args):
             status, detail = 'succeeded', 'local ref matches intended revision'
         elif observed == mutation.get('expectedRevision'):
             status, detail = 'failed', 'local ref remains at expected pre-operation revision'
+    elif kind == 'remote-ref' and mutation.get('publication'):
+        # Equal branch tips can belong to a racing clone. Prove the entire
+        # atomic group with the durable operation token and every source claim.
+        publication = mutation['publication']
+        config = coordination_config(manifest)
+        if (
+            not config or config['remote'] != mutation['coordinationRemote']
+            or coordination_state_ref(config) != mutation['coordinationStateRef']
+        ):
+            raise SyncwheelError('coordination target changed since channel publication')
+        observed = read_remote_coordination_state(
+            repo_root, config, local_manifest_version=manifest['version']
+        )
+        proof = coordinated_operation_landing_evidence(
+            repo_root, config, observed, publication, claims_fallback=True
+        )
+        observation.update({'coordinationState': observed['tip'], 'landingEvidence': proof})
+        if proof:
+            status, detail = 'succeeded', 'coordination operation proved by ' + proof
+        action_outcomes = [
+            channel_action_outcome(intent, action['id'], status, observation, detail)
+            for action in intent['actions']
+        ]
     elif kind == 'remote-ref':
         channel_observed = observe_remote_ref_outcome(
             repo_root, mutation.get('remote'), mutation.get('ref'),
@@ -14868,10 +15651,27 @@ def command_channel_publish(args):
         plan['coordinationOperationToken'] = channel_coordination_operation_token(
             repo_root, manifest_path, plan
         )
+        changed_refs = {ref: current, **plan.get('stackRefs', {})}
+        scope = f"channel:{channel['id']}"
+        projection_status = 'channel-pinned-composition'
+        selected = manifest
+        if plan['coordinationStateRevision']:
+            state = coordination_state_from_commit(repo_root, plan['coordinationStateRevision'])
+            selected = channel_publication_manifest(manifest, channel, state)
+        publication = None
+        if plan.get('stackRefs'):
+            publication, _ = coordination_publication_identity(
+                repo_root, selected, changed_refs, scope, projection_status
+            )
+            publication.update({
+                'expected_coordination_state_tip': plan['coordinationStateRevision'],
+                'operation_token': plan['coordinationOperationToken'],
+            })
         record_channel_operation_prepared(
             repo_root, manifest_path, plan, channel,
             {
                 'kind': 'remote-ref', 'remote': channel['remote'], 'ref': ref,
+                **({'publication': publication} if publication else {}),
                 'expectedRevision': plan['remoteRevision'], 'intendedRevision': current,
                 'coordinationActive': bool(coordination_is_active(manifest)),
                 'expectedCoordinationStateRevision': plan.get('coordinationStateRevision'),
@@ -14900,8 +15700,10 @@ def command_channel_publish(args):
             if coordination_is_active(manifest):
                 with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
                     result = coordinated_publish(
-                        repo_root, manifest, manifest_path, {ref: current},
-                        f"channel:{channel['id']}", 'channel-pinned-composition',
+                        repo_root, manifest, manifest_path, changed_refs, scope, projection_status,
+                        publication_manifest=selected,
+                        expected_coordination_state_tip=plan['coordinationStateRevision'],
+                        expected_observed_refs=plan.get('observedRefs'),
                         operation_token=plan['coordinationOperationToken'],
                     )
                 coordination_state = result.get('state_tip')
@@ -16234,22 +17036,68 @@ def command_stack_release_desk(args):
     if not manifest:
         raise SyncwheelError(f'manifest not found: {manifest_path}')
     require_delivery_manifest(manifest)
-    stack = require_stack(manifest, args.stack)
+    private = args.existing_private_branch is not None
+    legacy = private and args.legacy_worktree is not None
+    primary_manifest = primary_authority_manifest_path(repo_root)
+    canonical_digest = None
+    if private and manifest_path != primary_manifest:
+        personal = (legacy and manifest_path.resolve() == manifest_path
+                    and manifest_path.name.endswith('.local.json')
+                    and manifest_path.parent == primary_manifest.parent / 'manifests')
+        if not personal:
+            raise SyncwheelError('private desk release requires the canonical manifest or a legacy desk personal manifest')
+    if legacy:
+        canonical = read_primary_authority_manifest(primary_manifest)
+        if not canonical:
+            raise SyncwheelError('legacy desk release requires an existing canonical manifest')
+        require_delivery_manifest(canonical)
+        canonical_digest = manifest_digest(canonical)
+    if not private and args.attest_device is not None:
+        raise SyncwheelError('--attest-device requires --existing-private-branch')
+    stack = require_stack(manifest, args.stack) if not private or legacy else None
 
     def require_no_writer():
         current, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
         if not current or manifest_digest(current) != manifest_digest(manifest):
             raise SyncwheelError('selected manifest changed during desk release')
-        roots = {repo_root, primary_authority_manifest_path(repo_root).parent.parent}
+        if legacy:
+            canonical = read_primary_authority_manifest(primary_manifest)
+            if not canonical or manifest_digest(canonical) != canonical_digest:
+                raise SyncwheelError('canonical manifest changed during legacy desk release')
+        roots = {repo_root, primary_manifest.parent.parent}
         for root in roots:
             _, coordination = coordination_profile(root)
-            if stack['id'] in (coordination.get('locks') or {}) or local_lease_is_active(coordination):
+            if args.stack in (coordination.get('locks') or {}) or local_lease_is_active(coordination):
                 raise SyncwheelError('desk release refuses an active worktree lock or coordination lease')
 
     require_no_writer()
     try:
-        result = _desk_lifecycle(repo_root).release(args, manifest, manifest_path, stack, require_no_writer)
-    except OSError as error:
+        lifecycle = _desk_lifecycle(repo_root)
+        if private:
+            def verify_custody(tip):
+                if legacy:
+                    observed = observe_governed_private_branch(
+                        repo_root, manifest, args.existing_private_branch, tip,
+                        via_forge=True, shared_digest=canonical_digest,
+                    )
+                    require_no_writer()
+                    return observed
+                return observe_governed_private_branch(
+                    repo_root, manifest, args.existing_private_branch, tip, via_forge=True,
+                )
+
+            def stopped(path):
+                require_no_writer()
+                require_no_visible_lane_users(path)
+
+            result = lifecycle.release_private_attached(
+                args, manifest, manifest_path, stack, verify_custody, stopped,
+                canonical_digest=canonical_digest,
+                receipts=integration_desk_receipt_path(repo_root, manifest_path).parent if legacy else None,
+            )
+        else:
+            result = lifecycle.release(args, manifest, manifest_path, stack, require_no_writer)
+    except (OSError, KeyError, ValueError, TypeError) as error:
         raise SyncwheelError(f'desk release could not complete: {error}') from error
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
@@ -18001,6 +18849,53 @@ def integration_desk_receipt_path(repo_root, manifest_path):
     return git_common_dir(repo_root) / 'syncwheel' / 'integration-desks' / (key + '.json')
 
 
+def integration_desk_receipt_lock(repo_root, receipt_path):
+    # The receipt is owned by a manifest path even if its integration branch changes.
+    return control_manifest_branch_lock(repo_root, '\0integration-desk:' + receipt_path.stem)
+
+
+def command_int_release_desk(args):
+    repo_root, manifest_path = resolve_command_manifest_selection(args)
+    manifest_path = Path(os.path.abspath(manifest_path))
+    require_stack_sync_metadata_paths(repo_root, manifest_path)
+    manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+    if not manifest:
+        raise SyncwheelError(f'manifest not found: {manifest_path}')
+    require_delivery_manifest(manifest)
+    common = git_common_dir(repo_root)
+    receipt = integration_desk_receipt_path(repo_root, manifest_path)
+    require_private_tracking_path(common, receipt)
+    control_branch = manifest['integration']['branch']
+    binding = {'branch': control_branch, 'manifestDigest': manifest_digest(manifest)}
+
+    def verify_custody(tip):
+        return observe_governed_private_branch(
+            repo_root, manifest, args.existing_private_branch, tip, via_forge=True,
+        )
+
+    def stopped(path):
+        current, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
+        if current != manifest:
+            raise SyncwheelError('selected manifest changed during integration desk release')
+        for root in {repo_root, primary_authority_manifest_path(repo_root).parent.parent}:
+            _, coordination = coordination_profile(root)
+            if coordination.get('locks') or local_lease_is_active(coordination):
+                raise SyncwheelError('integration desk release refuses active coordination')
+        require_no_visible_lane_users(path)
+
+    try:
+        if args.apply:
+            with (control_manifest_branch_lock(repo_root, control_branch),
+                  integration_desk_receipt_lock(repo_root, receipt)):
+                result = _desk_lifecycle(repo_root).release_detached(args, receipt, binding, verify_custody, stopped)
+        else:
+            result = _desk_lifecycle(repo_root).release_detached(args, receipt, binding, verify_custody, stopped)
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        raise SyncwheelError(f'integration desk release could not complete: {error}') from error
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def integration_desk_inputs(repo_root, manifest, manifest_path):
     inputs = {
         'manifest': manifest_digest(manifest),
@@ -18104,7 +18999,9 @@ def finish_integration_desk_capture(repo_root, manifest, manifest_path, receipt_
 def capture_integration_desk(repo_root, manifest, manifest_path, stack, args):
     if args.specs or args.empty:
         raise SyncwheelError('--worktree cannot be combined with commit specs or --empty')
-    with control_manifest_branch_lock(repo_root, manifest['integration']['branch']):
+    receipt_path = integration_desk_receipt_path(repo_root, manifest_path)
+    with (control_manifest_branch_lock(repo_root, manifest['integration']['branch']),
+          integration_desk_receipt_lock(repo_root, receipt_path)):
         receipt_path, receipt, desk = read_integration_desk(
             repo_root, manifest, manifest_path, args.worktree,
         )
@@ -18228,8 +19125,10 @@ def rebuild_integration_desk(repo_root, manifest, manifest_path, args):
     and the final integration update after the reviewed resolutions are recorded.
     """
     receipt_path = integration_desk_receipt_path(repo_root, manifest_path)
+    control_branch = manifest['integration']['branch']
     git(repo_root, 'fetch', '--all', '--prune')
-    with control_manifest_branch_lock(repo_root, manifest['integration']['branch']):
+    with (control_manifest_branch_lock(repo_root, control_branch),
+          integration_desk_receipt_lock(repo_root, receipt_path)):
         saved = json.loads(receipt_path.read_text()) if receipt_path.exists() else None
         reuse = saved is not None and (not args.worktree or str(Path(args.worktree).resolve()) == saved['worktree'])
         if reuse:
@@ -18321,13 +19220,19 @@ def rebuild_integration_desk(repo_root, manifest, manifest_path, args):
             receipt.update(head=ref_tip(desk, 'HEAD'), next=receipt['next'] + 1)
             atomic_write_private_json(receipt_path, receipt, indent=2)
         # Release the branch lock before the normal guarded ancestry transaction.
+        before_rebuild = read_regular(receipt_path)
     normal = copy.copy(args)
     normal.replay_mode, normal.worktree, normal.in_place = 'ephemeral', None, False
     result = command_int_rebuild(normal)
     # Keep the desk and its receipt for audit/retry. Never delete operator files.
-    manifest, manifest_path = require_manifest(repo_root, args.repo, args.manifest, args.personal)
-    receipt['inputs'] = integration_desk_inputs(repo_root, manifest, manifest_path)
-    atomic_write_private_json(receipt_path, receipt, indent=2)
+    with (control_manifest_branch_lock(repo_root, control_branch),
+          integration_desk_receipt_lock(repo_root, receipt_path)):
+        manifest, selected = require_manifest(repo_root, args.repo, args.manifest, args.personal)
+        if (manifest['integration']['branch'] == control_branch
+                and integration_desk_receipt_path(repo_root, selected) == receipt_path
+                and receipt_path.is_file() and read_regular(receipt_path) == before_rebuild):
+            receipt['inputs'] = integration_desk_inputs(repo_root, manifest, selected)
+            atomic_write_private_json(receipt_path, receipt, indent=2)
     return result
 
 
@@ -20996,6 +21901,11 @@ def primary_checkout_preflight(args):
             )
         )
     manifest, _ = _manifest_storage.load_manifest(primary_root, manifest_path)
+    if args.func == command_stack_merge_pr:
+        args._isolated_pr_merge = github_pr_merge_primary_index(
+            repo_root, selected_path, args.stack, execution_policy_report(repo_root), applying=args.apply,
+        ) is not None
+        return
     metadata_scope = False
     if command_behavior(args)['primaryScope'] == 'metadata' and syncwheel_mutation_requested(args):
         selected, _ = _manifest_storage.load_manifest(repo_root, selected_path)
@@ -21048,7 +21958,6 @@ def primary_checkout_preflight(args):
             command_stack_rebuild,
             command_int_push,
             command_coordination_compose,
-            command_stack_merge_pr,
         }
         if args.func in bounded_publication_commands:
             if git(primary_root, 'ls-files', '-u').stdout.strip() or git(
@@ -21478,6 +22387,10 @@ def recover_control_manifest_before_command(args):
     """Run FC4 recovery before an entrypoint can require its manifest source."""
     if not hasattr(args, 'repo') or bool(getattr(args, 'dry_run', False)):
         return None
+    if args.func == command_stack_merge_pr:
+        # The merge receipt transaction refuses pending recovery and does
+        # not reconcile the selected manifest or integration checkout.
+        return None
     if args.func == command_manifest_recover_control:
         # Only this command's fresh exact plan may authorize a quarantined
         # continuation. A preview remains read-only, including its ledger.
@@ -21547,7 +22460,7 @@ def execute_parsed_command(args):
             )
     guarded_publishers = {
         command_stack_push, command_int_push, command_journal_publish,
-        command_journal_pull, command_journal_recover, command_channel_publish, command_reconcile, command_resume,
+        command_journal_pull, command_journal_recover, command_journal_realign, command_channel_publish, command_reconcile, command_resume,
         command_sync, command_publish, command_stack_land,
     }
     if args.func in guarded_publishers and hasattr(args, 'repo'):
@@ -21670,7 +22583,7 @@ def main():
         command_hooks_ref_guard,
     }
     global SYNCWHEEL_OWNS_REF_MOVES, SYNCWHEEL_REF_AUTH_REPO
-    desk_release = args.func == command_stack_release_desk
+    desk_release = args.func in {command_stack_release_desk, command_int_release_desk}
     retire_copy = args.func == command_worktree_retire_copy
     recover_stack = args.func == command_manifest_recover_stack
     adopted_metadata = False
@@ -21727,7 +22640,7 @@ def main():
             args._stack_absorb_selection = resolve_command_manifest_selection(args)
             stack_absorb_preflight(args)
         if not guard_callback and args.func != command_stack_sync:
-            SYNCWHEEL_OWNS_REF_MOVES = True
+            SYNCWHEEL_OWNS_REF_MOVES = args.func != command_stack_merge_pr
             if hasattr(args, 'repo'):
                 SYNCWHEEL_REF_AUTH_REPO = resolve_repo_root(args.repo)
         if args.func in {
@@ -21755,12 +22668,17 @@ def main():
                     primary_checkout_preflight(args)
             else:
                 primary_checkout_preflight(args)
-            if args.func not in {command_stack_sync, command_stack_capture_integration}:
+            if (args.func not in {command_stack_sync, command_stack_capture_integration}
+                    and not getattr(args, '_isolated_pr_merge', False)):
                 maybe_handle_startup_update_policy(args)
             governed_worktree_preflight(args)
             if args.func != command_stack_capture_integration:
                 converge_default_repository_hooks(args)
         with coordination_publication_lock_for_command(args) as publication_owner:
+            if args.func == command_stack_merge_pr:
+                # The command locks the manifest at its owning checkout, even
+                # when the forge and post-verification run from a linked lane.
+                return execute_parsed_command(args)
             if manifest_mutation_requested(args) and hasattr(args, 'repo'):
                 repo_root, manifest_path = resolve_command_manifest_selection(args)
                 if args.func not in {command_init, command_stack_capture_integration} and manifest_path.exists():
@@ -21896,6 +22814,7 @@ def command_handlers():
         'command_journal_publish': command_journal_publish,
         'command_journal_pull': command_journal_pull,
         'command_journal_recover': command_journal_recover,
+        'command_journal_realign': command_journal_realign,
         'command_journal_schedule': command_journal_schedule,
         'command_journal_snapshot': command_journal_snapshot,
         'command_journal_status': command_journal_status,
@@ -21935,6 +22854,7 @@ def command_handlers():
         'command_stack_add': command_stack_add,
         'command_stack_archive': command_stack_archive,
         'command_stack_release_desk': command_stack_release_desk,
+        'command_int_release_desk': command_int_release_desk,
         'command_stack_capture_integration': command_stack_capture_integration,
         'command_stack_classify_integration': command_stack_classify_integration,
         'command_stack_close': command_stack_close,
@@ -22058,6 +22978,9 @@ class _GovernedWorktreeRepository:
     def run(self, *args, **kwargs):
         return run(*args, **kwargs)
 
+    def output_bytes(self, repo_root, *args, ok_codes=(0,)):
+        return git_bytes(repo_root, *args, ok_codes=ok_codes)
+
     def git_common_dir(self, *args, **kwargs):
         return git_common_dir(*args, **kwargs)
 
@@ -22112,8 +23035,9 @@ class _GovernedWorktreeRepository:
     def coordination_publication_lock_path(self, *args, **kwargs):
         return coordination_publication_lock_path(*args, **kwargs)
 
-    def effective_worktree_policy(self, repo_root, *, lane=None):
-        return effective_worktree_policy(repo_root, lane=lane)
+    def effective_worktree_policy(self, repo_root, *, lane=None, worktrees=None):
+        options = {} if worktrees is None else {'worktrees': worktrees}
+        return effective_worktree_policy(repo_root, lane=lane, **options)
 
     def governed_lane_remedy(self, *args, **kwargs):
         return governed_lane_remedy(*args, **kwargs)
@@ -22710,9 +23634,11 @@ class _StackRepository:
         fsync_directory_path(path.parent)
         fsync_directory_path(path.parent.parent)
 
-    def publish_desk_recovery_refs(self, operations):
+    def publish_desk_recovery_refs(self, operations, *, fsync_refs=False):
         with ref_move_authorization(self.root) as nonce:
-            self.capture_ref_transaction(operations, {MANAGED_REF_MOVE_AUTH_ENV: nonce})
+            self.capture_ref_transaction(
+                operations, {MANAGED_REF_MOVE_AUTH_ENV: nonce}, fsync_refs=fsync_refs,
+            )
 
     def capture_ref_transaction(self, operations, authorization=None, *, checked_out_ref=None,
                                 check_prepared=None, fsync_refs=False):
@@ -22728,7 +23654,7 @@ class _StackRepository:
             commands.extend(('option no-deref', operation))
         # Old-OID checks on some Git versions accept symbolic references to
         # that same OID. Inspect ref kinds after Git has acquired its locks.
-        options = ['-c', 'core.fsync=reference'] if fsync_refs else []
+        options = ['-c', 'core.fsync=reference', '-c', 'core.fsyncMethod=fsync'] if fsync_refs else []
         with tempfile.TemporaryFile(mode='w+t') as errors, subprocess.Popen(
             ['git', *options, 'update-ref', '--stdin'],
             cwd=self.root, env=managed_process_env(authorization),

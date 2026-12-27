@@ -35,10 +35,37 @@ syncwheel handoff
 For `repository_mode: "journal"`, do not use stack or integration commands.
 Use `check --no-fetch` for local journal validation and `journal status` for the
 remote tip. Then plan with `journal snapshot` or `journal publish`;
-add `--apply` only for an authorized commit or exact-lease push. To catch up
+add `--apply` only for an authorized commit or fast-forward push. To catch up
 with other writers, use `journal pull` (plan) and `journal pull --apply`, never
-a raw `git merge` or `git pull`; `journal publish --apply` pulls first. Resolve
-journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
+a raw `git merge` or `git pull`. Snapshot and publish fetch first and automatically
+replay unpublished diverged snapshots using isolated recovery. Conflicts stop
+with exit code 2 and preserve local state; publish never force-pushes. For snapshots
+published elsewhere and superseded remotely, preview `journal realign`, then use
+`journal realign --apply` only when authorized. It proves historical content
+equivalence and archives uncommitted files before aligning. An unproven preview
+returns `acceptance-required` and exit 2, listing full SHAs, subjects, publishing
+refs as `{remote, ref}`, per-path blob/mode pairs and `saved_paths` to be archived,
+not reapplied. Both previews perform the same obstruction/index checks. If no
+snapshot is published, use `journal recover`. Local path detection excludes
+known self remotes; after backup, any remote advertising the exact new backup
+ref and object ID is also excluded. Servers hiding that ref can conceal opaque
+self aliases from this observation.
+To accept superseded snapshots already published elsewhere, use `--apply`, repeat `--accept-superseded <full-40-hex-SHA>`
+for exactly the unproven set, and supply a non-empty `--reason` and the preview's
+`--plan-digest`. In a mixed set, keep local-only work unless you judge it
+superseded; only then publish it elsewhere before acceptance. Changed heads,
+tips or unproven path/blob/mode entries require a new preview. Publishing ref
+lists are excluded from the digest, but every accepted commit must remain
+published at each recheck. The automatic path keeps its original fetch sequence
+and probes only the new backup ref on publication providers after backup.
+Acceptance flags are refused for fully proven snapshots. Accepted realignment
+rechecks publication; backup reachability is verified before the branch moves.
+The private receipt records the decision and
+exact recovery commands: `git show` for blobs and root-anchored deletions,
+`git ls-tree` for gitlinks, and `git diff <backup-ref>^1 <backup-ref>` for saved
+working edits. Backups cannot hold submodule commits; retain those repositories
+separately. Successful receipts omit `remedy`. Patches are not reapplied and
+nothing is pushed. Resolve journal conflicts yourself: run `journal pull --apply --park-conflicts`, merge
 each parked `conflict` entry into the working tree keeping both sides' intent,
 then `journal publish --apply`. Ask a human only when the sides contradict. Scheduler
 install/remove is also plan-first and Linux-only.
@@ -109,6 +136,22 @@ provider journal is prepared. The provider never publishes the resulting draft.
   investigation. `gc --apply` never deletes remote branches.
 - After rebuilds, diff the result against the expected post-fix state so stale manifest projections
   do not silently revert work.
+
+For several fast-forwarded managed refs, preview `coordination repair` with
+`--freeze-backend fast-forward-state-cas` and one `--ref` per drifted ref. Name
+exactly the drifted set; omitted, aligned extra or duplicate refs are refused.
+Review every proof in the version 2 `refProofs` map, then apply that exact plan.
+One state-only CAS repairs the entire set; missing refs and digest migration/heal
+remain single-ref. Single-ref schema 1 plans remain compatible. Joint plan/apply
+requires 0.53.25. Reading repaired state and publishing stacks afterwards are
+tested down to 0.47.10; claims backfill and scalar repair on it with 0.53.22.
+These older readers do not validate version 2 evidence; versions before 0.47.10
+are unverified. Older executors cannot apply multi-ref plans. Validate version 2 evidence strictly only in scope
+`repair-evidence-set:v2`; under any other scope inherited evidence is inert
+history, never an authorization proof. Children written by older backfill
+writers remain readable. Current writers remove or replace inherited set
+evidence; backfill validates its child before publication. The proof remains
+in the repair parent.
 
 ## Install The Skill
 

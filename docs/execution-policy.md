@@ -8,7 +8,7 @@ not authorize bypassing a required forge check or review.
 Operational preferences discard clone-local historical author/merge-actor filters
 and review-bypass permissions. The observed current principal still needs live
 repository write permission and must satisfy published authority and forge rules.
-An unavailable predecessor does not block an authorized writer. Legacy behavior
+An unavailable predecessor does not block an authorized writer. Legacy identity and evidence behavior
 remains unchanged when no operational preference is selected.
 
 | Gate | disabled | minimal | standard | strict |
@@ -17,6 +17,8 @@ remains unchanged when no operational preference is selected.
 | Logical writer exclusivity | Off | Warn | Warn | Warn |
 | Optional CI | None | Required checks | All candidate checks | All candidate checks |
 | Integration validation | Advisory | Advisory | Advisory | Required |
+| PR base alignment | GitHub rules | GitHub rules | GitHub rules | Required |
+| Unrelated primary index changes in a clean merge lane | Warn | Warn | Warn | Block |
 | Candidate test evidence | Off | Targeted | Targeted | Extended |
 | Independent candidate review | Off | Sensitive | All changes | All changes |
 | Installed package smoke | Off | Release completion | Release completion | Release completion |
@@ -30,9 +32,10 @@ Strict integration validation checks this stack's declared integration commits;
 it does not validate unrelated stack histories. Real dependency absorption and
 published integration membership remain mandatory for every preset.
 
-Unset preferences preserve legacy behavior. Pre-existing clone-local `checks` and `integration` values are private fallbacks,
+With these two PR guards unset, GitHub governs base alignment and a qualified merge lane
+treats unrelated primary index changes as advisory. Pre-existing clone-local `checks` and `integration` values are private fallbacks,
 not mandatory authority. An explicitly selected operational value replaces them.
-Without opt-in, legacy merge behavior remains unchanged. Status reports each
+Status reports each
 field's preference provenance and any overridden legacy fallback; the merge plan
 also reports live forge requirements and their mandatory provenance. Required
 manifest integration membership and real dependency absorption still apply.
@@ -57,7 +60,9 @@ all execution preferences at that level and preserves unrelated data and evidenc
 
 Individual options are `--expiry`, `--writer-exclusivity`, `--checks`,
 `--integration-validation`, `--tests`, `--independent-review` and
-`--installation-smoke`. Lane settings remain bound to the current stable lane
+`--installation-smoke`, `--pr-base-alignment forge|required` and
+`--pr-primary-index advisory|required`. Selecting either PR guard on its own
+preserves the other merge preferences. Lane settings remain bound to the current stable lane
 generation. Stale bindings inherit without reactivating old settings; explicit
 `--bind-generation TOKEN` is required to rebind. No owner wait, renewal or lease
 is introduced by any preset. Physical collisions still fail closed.
@@ -120,12 +125,16 @@ For example, a targeted test receipt is:
 ```
 
 Use `source: "ci"` for an existing CI test job and its exact check name in
-`reference`. The merge planner also requires a live `SUCCESS` for that check on
-the same candidate SHA; `SKIPPED`, a prior head or a missing observation does not
-satisfy targeted tests. Internal test and review receipts retain their verified
-references without imposing a new check name or a GitHub approver. Non-document changes and role/skill instruction files are conservatively sensitive. A conflicting receipt for the same head
-and kind fails without overwriting the original. Private writes retain exact-byte
-CAS and unrelated configuration.
+`reference`. A descriptive reference can also be validated when the receipt
+includes `ci_run_id`, `verified_job`, and exactly one entry for that job in
+`required_checks` with its exact name and `conclusion: "success"`. The planner
+matches those fields against the live forge observation. Both forms require
+live `SUCCESS` on the same candidate SHA. Internal test and review receipts
+retain their verified references without requiring a check name or a GitHub
+approver. Non-document changes and role/skill instruction files are
+conservatively sensitive. A conflicting receipt for the same head and kind
+fails without overwriting the original. Private writes retain exact-byte CAS
+and unrelated configuration.
 
 The merge plan binds the effective preference provenance and consumed candidate
 evidence into its existing digest. Required forge checks, changes requested,

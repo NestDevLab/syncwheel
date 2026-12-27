@@ -24,6 +24,11 @@ from syncwheel_manifest import (
     stack_base_owner_id,
 )
 
+COORDINATION_REPAIR_FAST_FORWARD_PROOF = 'exact-fast-forward-ancestry'
+COORDINATION_REPAIR_MAX_ADVANCE_COMMITS = 1024
+COORDINATION_REPAIR_MULTI_SCOPE = 'repair-evidence-set:v2'
+COORDINATION_REPAIR_MULTI_SCHEMA = 2
+
 COORDINATION_STATE_SCHEMA_VERSION = 2
 
 COORDINATION_STATE_SCHEMA_VERSION_CHANNELS = 3
@@ -244,6 +249,37 @@ def coordination_snapshot_schema(snapshot):
             else COORDINATION_STATE_SCHEMA_VERSION)
 
 
+def validate_multi_ref_repair_evidence(state, *, branch_is_valid):
+    # Older writers can carry an earlier repair's evidence into another scope.
+    # There it is inert history, never a proof for the current publication.
+    if state.get('publication_scope') != COORDINATION_REPAIR_MULTI_SCOPE:
+        return
+    evidence = state.get('repair_evidence')
+    if (not isinstance(evidence, dict)
+            or evidence.get('schemaVersion') != COORDINATION_REPAIR_MULTI_SCHEMA
+            or evidence.get('proof') != COORDINATION_REPAIR_FAST_FORWARD_PROOF
+            or not isinstance(evidence.get('planDigest'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', evidence['planDigest'])
+            or state.get('changed_refs') != {}):
+        raise SyncwheelError('invalid multi-ref coordination repair evidence')
+    refs = evidence.get('refs')
+    if not isinstance(refs, dict) or len(refs) < 2:
+        raise SyncwheelError('multi-ref coordination repair evidence requires at least two refs')
+    for ref, proof in refs.items():
+        if not isinstance(ref, str) or not branch_is_valid(ref) or not isinstance(proof, dict):
+            raise SyncwheelError('invalid multi-ref coordination repair proof')
+        for field in ('recordedTip', 'observedTip', 'recordedTree', 'observedTree'):
+            if not isinstance(proof.get(field), str) or not re.fullmatch(r'[0-9a-f]{40}', proof[field]):
+                raise SyncwheelError('invalid multi-ref coordination repair ' + field)
+        count = proof.get('advanceCommitCount')
+        if (type(count) is not int or not 1 <= count <= COORDINATION_REPAIR_MAX_ADVANCE_COMMITS
+                or not isinstance(proof.get('advanceCommitsDigest'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', proof['advanceCommitsDigest'])
+                or proof['observedTip'] == proof['recordedTip']
+                or state['managed_refs'].get(ref) != proof['observedTip']):
+            raise SyncwheelError('invalid multi-ref coordination repair interval or managed tip')
+
+
 def validate_coordination_state(state, expected_id=None, claims_mode='advisory', *, branch_is_valid):
     if not isinstance(state, dict):
         raise SyncwheelError('coordination state must be an object')
@@ -310,6 +346,7 @@ def validate_coordination_state(state, expected_id=None, claims_mode='advisory',
         raise SyncwheelError('coordination state operation_token must be a non-empty string')
     if not isinstance(state.get('tombstones', []), list):
         raise SyncwheelError('coordination state tombstones must be an array')
+    validate_multi_ref_repair_evidence(state, branch_is_valid=branch_is_valid)
     return state
 
 

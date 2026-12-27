@@ -13,15 +13,24 @@ same repositories**. Branch ownership, PR stacks, and the integration branch are
 described in a manifest; Syncwheel reconciles Git to match it. Follow the
 documented recovery procedure for managed state.
 
-Use native Git for ordinary reads. An explicit maintenance mandate for Syncwheel
-or its installation resources uses an independent native Git/forge checkout,
+Use native Git for ordinary reads, edits, commits and tests in the assigned source
+surface, subject to shared-primary and managed-ref rules. An explicit maintenance
+mandate for Syncwheel or its installation resources uses an independent native
+Git/forge checkout,
 without the installed CLI, revision provider or transitive hooks. Preserve the
 managed lanes and follow [native maintenance delivery](references/native-maintenance.md).
 This exception does not change application authority or server rules.
 
+## External integrations
+
+Use the target repository's declared review and installation capabilities.
+Examples of role routing or artifact managers apply only where those integrations
+are configured; they are not dependencies installed by this skill. No external
+role catalog, fixed role-to-harness mapping or launcher is assumed.
+
 ## Independent review and merge
 
-Follow the [agent instructions](https://github.com/NestDevLab/syncwheel/blob/main/docs/ai-agents.md#independent-review-and-merge) for authority preflight, independent reviewer assignment and exact-head delivery. The [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/main/docs/github-pr-merge.md#review-evidence-and-formal-review-gates) defines the narrowly authorized formal-review exception; it is not a default permission.
+Follow the [agent instructions](https://github.com/NestDevLab/syncwheel/blob/main/docs/ai-agents.md#independent-review-and-merge) for authority preflight, independent reviewer assignment and exact-head delivery. The [GitHub merge contract](https://github.com/NestDevLab/syncwheel/blob/main/docs/github-pr-merge.md#review-evidence-and-formal-review-gates) describes the shared policy and its default of no exceptions.
 
 ## Optional execution preferences
 
@@ -185,7 +194,18 @@ repair` is the family of named remedies, always plan-first then `--apply --plan-
 | The ref is otherwise correct, only the recorded tip is wrong (ref repair) | default — `syncwheel coordination repair --ref <ref> > plan.json` |
 | Recorded and observed commits differ only in shape, same tree | `--freeze-backend tree-equivalent-state-cas` |
 | The ref advanced through an exact, reviewed fast-forward | `--freeze-backend fast-forward-state-cas` |
+| Several owned refs advanced by reviewed fast-forwards | Repeat `--ref` for exactly the drifted set with `--freeze-backend fast-forward-state-cas` |
 | A state was published before 0.42.2 and carries the legacy manifest-digest form | `--freeze-backend state-digest-migration` (or let the next publish/push/compose migrate it automatically) |
+
+Multi-ref plans and evidence use schema 2; single-ref schema 1 remains unchanged.
+Joint plan/apply needs 0.53.25. Reading repaired state and publishing stacks
+afterwards are tested down to 0.47.10; claims backfill and scalar repair on it
+with 0.53.22. These older readers do not validate set evidence; versions before
+0.47.10 are unverified. Older executors cannot apply set plans. Strict evidence validation applies only in scope
+`repair-evidence-set:v2`. Under another scope, evidence inherited from an older
+writer is inert history: it neither invalidates the state nor authorizes the
+publication. Current writers remove or replace inherited set evidence. Backfill
+validates its child before publishing; the proof stays in the repair parent.
 
 Each backend proves ancestry/tree/ownership before writing and only ever appends
 coordination state — none of them touch the managed branch itself.
@@ -223,6 +243,33 @@ parked `conflict` entry (`ours/`, `base/`, `theirs/`, `conflict/` under the
 reported directory) into the working tree keeping both sides' intent, run
 `journal publish --apply`, and delete the parked directory. Ask only when the two
 sides contradict each other.
+
+For snapshots already published elsewhere and superseded remotely, preview
+`journal realign`. Exact historical blob/mode matches need no acceptance flags.
+An `acceptance-required` preview exits 2 and lists every unproven SHA and path,
+`{remote, ref}` publication evidence and `saved_paths` to archive without reapplying
+when nonempty; a clean preview reports no uncommitted changes.
+Both previews check obstructions and index flags. If nothing is published, use
+`journal recover`. Local detection excludes addresses sharing this Git common
+directory. After backup, a remote advertising the exact new backup ref and
+object ID is excluded regardless of address. A server hiding that ref can conceal
+an opaque self alias from this observation.
+Apply only after reviewing that list: repeat `--accept-superseded <full-40-hex-SHA>`
+for exactly those commits, with a non-empty `--reason` and the preview's
+`--plan-digest`. In a mixed set, keep local-only work unless judged superseded;
+only then publish it elsewhere before accepting it. Digest inputs exclude the
+publishing ref list, but every accepted commit must remain published. Stale
+content plans and acceptance flags for fully proven snapshots are refused.
+The proven path keeps its original fetch sequence and queries just the new
+backup ref on remotes providing publication evidence.
+Accepted realignment rechecks remote publication and verifies the backup contains
+every accepted commit. Realignment archives dirty/untracked files privately and
+never pushes.
+Use the receipt's recovery commands: `git show` for blobs and root-anchored
+deletions, `git ls-tree` for gitlinks, and `git diff` from the saved head to the
+backup for working edits. The backup stores gitlinks, not submodule commits;
+retain submodule repositories separately. Successful receipts omit `remedy`.
+Archived changes are not reapplied.
 
 A deployment channel pins an exact base revision plus an ordered branch
 composition of exact stack revisions, commit lists, base provenance, and
@@ -719,17 +766,23 @@ worktree — retain and report it unless that exact destructive scope is approve
 
 ## Decision: Syncwheel tracking policy
 
-This is a repo-local Syncwheel policy, not a social guess. Before editing in,
-branching, pushing, opening a PR for, recovering, or handing off a shared or
-Syncwheel-managed Git repo, run:
+This is a repo-local Syncwheel policy, not a social guess. When selecting a
+managed stack, lane, composition, publication or recovery operation, inspect the
+repo-local policy before changing coordination state:
 
 ```bash
 syncwheel repo tracking status
 ```
 
-If `syncwheel_tracking` is missing, stop before branch, push, PR, stack,
-worktree, recovery work, or final handoff. Do not guess, do not default
-silently, and do not continue with a provisional policy. Ask the maintainer/user
+Ordinary Git reads, edits, commits and tests in the assigned source surface do
+not select this workflow; shared-primary and managed-ref rules still apply.
+Explicitly authorized native maintenance follows the
+[native maintenance procedure](references/native-maintenance.md) without invoking
+this discovery command or the installed revision provider.
+
+For managed operations, if `syncwheel_tracking` is missing, stop before branch,
+push, PR, stack, worktree, recovery work or final handoff. Do not guess, default
+silently or continue with a provisional policy. Ask the maintainer/user
 whether this repo should be `git-tracked` or `local-only`, then persist the
 answer:
 
@@ -851,7 +904,7 @@ path:
 ```bash
 syncwheel repo pr-merge-policy status --json
 syncwheel repo pr-merge-policy set github --repository OWNER/REPO --base main \
-  --method squash --allow-bypass required_reviews --merge-actor LOGIN \
+  --method squash --checks all --merge-actor LOGIN \
   --pr-author LOGIN --commit-author LOGIN --head-repository OWNER/REPO
 ```
 
@@ -871,9 +924,10 @@ The fixed `syncwheel-github` adapter is the only component that calls `gh`.
 It observes the exact PR, actor permissions, commit identities, repository
 rules, review threads, and checks. The core fails closed on drift, conflicts,
 CI states other than `SUCCESS`/`SKIPPED`, changes requested, unresolved
-threads, merge queues, unknown rules, or an unproven review-only block. It
-uses `--admin` only for a proven required-review bypass and always includes
-`--match-head-commit`; it never deletes the remote branch. An interrupted
+threads, merge queues, unknown rules, or missing required reviews. See
+`syncwheel stack merge-pr --help` and the merge preview for effective
+exceptions. The adapter pins the head with `--match-head-commit` and refuses
+administrative merges. An interrupted
 operation is reconciled by observation with the same operation id and digest,
 never by automatically retrying the merge.
 
@@ -885,3 +939,11 @@ See `docs/deployment-channels.md` for the channel lifecycle,
 and `docs/agent-procedure.md` for the agent contract, and `docs/core-procedure.md`
 for the canonical recovery procedure. An automated post-merge cleanup path is
 specified in `docs/design/housekeeping-after-merge.md`.
+
+## Repository delivery reference
+
+Read [Repository delivery policy](references/repository-delivery-policy.md) for
+separate Dev/production sign-off, exact-artifact custody, Dev realignment,
+complete source delivery, unsupported-recovery stops and agent-resource drift.
+It preserves repository approval and managed-state controls; the native-maintenance
+exception remains in its existing reference.

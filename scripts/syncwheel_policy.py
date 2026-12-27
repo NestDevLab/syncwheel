@@ -10,6 +10,7 @@ from syncwheel_errors import SyncwheelError
 
 POLICY_KEY = 'worktree_policy'
 WORKTREE_FIELDS = ('expiry', 'writer_exclusivity')
+PR_GUARD_DEFAULTS = {'pr_base_alignment': 'forge', 'pr_primary_index': 'advisory'}
 FIELD_VALUES = {
     'expiry': ('off', 'enforced'),
     'writer_exclusivity': ('off', 'warn', 'block'),
@@ -18,15 +19,19 @@ FIELD_VALUES = {
     'tests': ('off', 'targeted', 'extended'),
     'independent_review': ('off', 'sensitive', 'required'),
     'installation_smoke': ('off', 'required'),
+    'pr_base_alignment': ('forge', 'required'),
+    'pr_primary_index': ('advisory', 'required'),
 }
 DEFAULT_PREFERENCES = {
     'expiry': 'enforced',
     'writer_exclusivity': 'legacy',
     **{field: 'legacy' for field in FIELD_VALUES if field not in WORKTREE_FIELDS},
+    **PR_GUARD_DEFAULTS,
 }
 # A preset selects optional requirements. It is never a receipt that they ran.
 PRESETS = {
     'disabled': {
+        **PR_GUARD_DEFAULTS,
         'expiry': 'off',
         'writer_exclusivity': 'off',
         'checks': 'none',
@@ -36,6 +41,7 @@ PRESETS = {
         'installation_smoke': 'off',
     },
     'minimal': {
+        **PR_GUARD_DEFAULTS,
         'expiry': 'off',
         'writer_exclusivity': 'warn',
         'checks': 'required',
@@ -45,6 +51,7 @@ PRESETS = {
         'installation_smoke': 'required',
     },
     'standard': {
+        **PR_GUARD_DEFAULTS,
         'expiry': 'off',
         'writer_exclusivity': 'warn',
         'checks': 'all',
@@ -54,6 +61,8 @@ PRESETS = {
         'installation_smoke': 'required',
     },
     'strict': {
+        'pr_base_alignment': 'required',
+        'pr_primary_index': 'required',
         'expiry': 'off',
         'writer_exclusivity': 'warn',
         'checks': 'all',

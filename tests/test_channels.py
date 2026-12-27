@@ -2284,6 +2284,224 @@ runpy.run_path(str(cli), run_name='__main__')
         self.assertEqual(state_v2['schema_version'], 2)
         module.validate_coordination_state(state_v2)
 
+    def prepare_new_channel(self, stacks=('a',), *, published=None, composition=None):
+        self.enable_active_coordination()
+        path = self.repo / '.syncwheel' / 'manifest.json'
+        data = self.manifest()
+        initial = {**data, 'stacks': [], 'integration': {**data['integration'], 'stacks': []}}
+        path.write_text(json.dumps(initial, indent=2) + '\n')
+        self.cli('int', 'push')
+        peer = self.root / 'peer'
+        seed = self.repo
+        publisher = self.root / 'publisher'
+        for clone in (publisher, peer):
+            self.git('clone', '-q', '-b', 'main-integration', str(self.remote), str(clone))
+        self.repo = publisher
+        self.git('config', 'user.name', 'Channel Test')
+        self.git('config', 'user.email', 'channel@example.invalid')
+        self.git('fetch', '-q', str(seed), *(f'pr/{name}:pr/{name}' for name in stacks))
+        path = self.repo / '.syncwheel' / 'manifest.json'
+        data['stacks'] = [item for item in data['stacks'] if item['id'] in stacks]
+        data['integration']['stacks'] = list(stacks)
+        path.write_text(json.dumps(data, indent=2) + '\n')
+        self.load_module().ensure_syncwheel_metadata_excluded(self.repo, 'git-tracked')
+        self.git('add', '-f', '.syncwheel/manifest.json', '.gitignore')
+        self.git('commit', '-q', '-m', 'declare stacks')
+        if published is None:
+            published = stacks[:-1]
+        for stack in published:
+            self.cli('stack', 'push', stack)
+        self.create(stacks=composition or stacks)
+        self.apply_channel()
+        return peer
+
+    def test_first_channel_with_only_published_stacks(self):
+        self.prepare_new_channel(published=('a',))
+        data = self.manifest()
+        data['integration']['derived_paths'] = ['locks/']
+        path = self.repo / '.syncwheel' / 'manifest.json'
+        path.write_text(json.dumps(data))
+        plan = self.plan(operation='publish')
+        error = self.cli('channel', 'publish', 'dev', '--plan-digest', plan['planDigest'],
+                         '--apply', expected=2)
+        self.assertIn('integration configuration differs', error.stderr)
+        data['integration']['derived_paths'] = []
+        path.write_text(json.dumps(data))
+        self.assertNotIn('stackRefs', self.plan(operation='publish'))
+        self.mutate('channel', 'publish', 'dev')
+
+    def test_publish_defers_unrelated_new_stack(self):
+        self.prepare_new_channel(('a', 'b'), published=(), composition=('a',))
+        self.assertEqual(self.plan(operation='publish')['stackRefs'], {'refs/heads/pr/a': self.a})
+        receipt = self.mutate('channel', 'publish', 'dev')
+        state = self.load_module().coordination_state_from_commit(self.repo, receipt['coordinationState'])
+        self.assertEqual(state['manifest']['integration']['stacks'], ['a'])
+        self.assertEqual([stack['id'] for stack in state['manifest']['stacks']], ['a'])
+        self.assertFalse(self.git('ls-remote', 'origin', 'refs/heads/pr/b'))
+        self.cli('stack', 'push', 'b')
+
+    def test_publish_two_new_channels_separately(self):
+        self.prepare_new_channel(('a', 'b'), published=(), composition=('a',))
+        self.create('test', stacks=('b',))
+        self.apply_channel('test')
+        receipt = self.mutate('channel', 'publish', 'test')
+        state = self.load_module().coordination_state_from_commit(self.repo, receipt['coordinationState'])
+        self.assertEqual([item['id'] for item in state['manifest']['channels']], ['test'])
+        self.assertFalse(self.git('ls-remote', 'origin', 'refs/heads/channel/dev', 'refs/heads/pr/a'))
+        self.mutate('channel', 'publish', 'dev')
+
+    def test_existing_channel_carries_new_stack(self):
+        self.prepare_new_channel(('a', 'b'), composition=('a',))
+        self.mutate('channel', 'publish', 'dev')
+        self.mutate('channel', 'add', 'dev', 'b')
+        self.apply_channel()
+        self.mutate('channel', 'publish', 'dev')
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/pr/b').split()[0], self.b)
+
+    def test_publish_new_channel_with_new_stack(self):
+        peer = self.prepare_new_channel()
+        before = self.git('ls-remote', 'origin')
+        for args in (('stack', 'push', 'a'), ('publish', '--stack', 'a')):
+            self.assertIn('new channel', self.cli(*args, expected=2).stderr)
+        plan = self.plan(operation='publish')
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+        receipt = json.loads(self.cli(
+            'channel', 'publish', 'dev', '--plan-digest', plan['planDigest'], '--apply'
+        ).stdout)
+        self.assertEqual(
+            [action['target'] for action in plan['actions']],
+            ['origin:refs/heads/channel/dev', 'origin:refs/heads/pr/a',
+             'origin:refs/heads/syncwheel/state/channel-test'],
+        )
+        self.assertEqual(receipt['status'], 'succeeded')
+        self.git('-C', str(peer), 'fetch', '-q', 'origin')
+        self.assertEqual(self.git('-C', str(peer), 'rev-parse', 'origin/pr/a'), self.a)
+        self.assertEqual(self.git('-C', str(peer), 'rev-parse', 'origin/channel/dev'),
+                         plan['currentRevision'])
+        module = self.load_module()
+        state = module.coordination_state_from_commit(self.repo, receipt['coordinationState'])
+        self.assertEqual(state['changed_refs'], {
+            'refs/heads/pr/a': self.a, 'refs/heads/channel/dev': plan['currentRevision'],
+        })
+        for ref in state['changed_refs']:
+            claim = module.coordination_claim_ref(ref)
+            self.assertEqual(self.git('ls-remote', 'origin', claim).split()[0], state['claims'][ref])
+            self.assertEqual(
+                module.coordination_claim_from_commit(self.repo, state['claims'][ref])['operation_token'],
+                state['operation_token'],
+            )
+
+    def test_publish_new_channel_leaves_published_stack_and_claim_alone(self):
+        self.prepare_new_channel(('a', 'b'))
+        module = self.load_module()
+        claim = module.coordination_claim_ref('refs/heads/pr/a')
+        before = self.git('ls-remote', 'origin', 'refs/heads/pr/a', claim)
+        plan = self.plan(operation='publish')
+        self.assertEqual(plan['stackRefs'], {'refs/heads/pr/b': self.b})
+        self.mutate('channel', 'publish', 'dev')
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/pr/a', claim), before)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/pr/b').split()[0], self.b)
+
+    def test_new_channel_refuses_to_publish_an_older_stack_pin(self):
+        self.prepare_new_channel()
+        before = self.git('ls-remote', 'origin')
+        self.advance_stack('a', 'a.txt', 'newer change\n')
+        error = self.cli('channel', 'publish', 'dev', expected=2)
+        self.assertIn('must match the channel pin', error.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+
+    def test_joint_publish_rejects_another_clone_between_preview_and_apply(self):
+        peer = self.prepare_new_channel()
+        plan = self.plan(operation='publish')
+        self.git('-C', str(peer), 'push', '-q', 'origin', 'origin/main:refs/heads/pr/a')
+        before = self.git('ls-remote', 'origin')
+        rejected = self.cli(
+            'channel', 'publish', 'dev', '--plan-digest', plan['planDigest'], '--apply', expected=2
+        )
+        self.assertIn('already exists', rejected.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+
+    def test_joint_publish_leases_every_source_claim_and_state_through_atomic_push(self):
+        peer = self.prepare_new_channel()
+        module = self.load_module()
+        sources = ['refs/heads/pr/a', 'refs/heads/channel/dev']
+        state = 'refs/heads/syncwheel/state/channel-test'
+        refs = [*sources, *(module.coordination_claim_ref(ref) for ref in sources), state]
+        original = module.run_authorized_push
+        for index, ref in enumerate(refs):
+            with self.subTest(ref=ref):
+                plan = self.plan(operation='publish')
+                args = mock.Mock(
+                    repo=str(self.repo), manifest=None, personal=None, channel='dev',
+                    apply=True, plan_digest=plan['planDigest'], operation_id=f'race-{index}',
+                )
+                raced = {}
+
+                def race(repo, command, *args, **kwargs):
+                    self.assertIn('--atomic', command)
+                    for target in refs:
+                        lease = plan['coordinationStateRevision'] if target == state else ''
+                        self.assertIn(f'--force-with-lease={target}:{lease}', command)
+                    if ref == state:
+                        self.git('-C', str(peer), 'fetch', '-q', 'origin', state)
+                        tip = self.git(
+                            '-C', str(peer), '-c', 'user.name=Peer', '-c', 'user.email=peer@example.invalid',
+                            'commit-tree', 'FETCH_HEAD^{tree}', '-p', 'FETCH_HEAD', '-m', 'advance state',
+                        )
+                    else:
+                        tip = self.base
+                    self.git('-C', str(peer), 'push', '-q', 'origin', f'{tip}:{ref}')
+                    raced['refs'] = self.git('ls-remote', 'origin')
+                    return original(repo, command, *args, **kwargs)
+
+                with mock.patch.object(module, 'run_authorized_push', side_effect=race) as push:
+                    with self.assertRaises(module.SyncwheelError):
+                        module.command_channel_publish(args)
+                push.assert_called_once()
+                self.assertEqual(self.git('ls-remote', 'origin'), raced['refs'])
+                if ref != state:
+                    self.git('-C', str(peer), 'push', '-q', 'origin', f':{ref}')
+
+    def test_joint_publish_reconciles_crash_after_push_by_intent_without_replay(self):
+        peer = self.prepare_new_channel(('a', 'b'), published=(), composition=('a',))
+        module = self.load_module()
+        plan = self.plan(operation='publish')
+        args = mock.Mock(
+            repo=str(self.repo), manifest=None, personal=None, channel='dev',
+            apply=True, plan_digest=plan['planDigest'], operation_id=None,
+        )
+
+        class Crash(BaseException):
+            pass
+
+        publish = module.coordinated_publish
+        # An interrupted preparation with the same digest and tips owns a
+        # different token. The winner's receipt cannot settle that operation.
+        with mock.patch.object(module, 'coordinated_publish', side_effect=Crash):
+            with self.assertRaises(Crash):
+                module.command_channel_publish(args)
+        args.operation_id = 'winning-operation'
+
+        def crash_after_push(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise Crash
+
+        with mock.patch.object(module, 'coordinated_publish', side_effect=crash_after_push):
+            with self.assertRaises(Crash):
+                module.command_channel_publish(args)
+        _, path = module.load_manifest(self.repo)
+        prepared = module.channel_operation_events(self.repo, path, args.operation_id)[-1]
+        self.assertEqual(prepared['type'], 'channel_operation_prepared')
+        self.git('-C', str(peer), 'fetch', '-q', 'origin')
+        before = self.git('ls-remote', 'origin')
+        other = json.loads(self.cli('channel', 'operation', 'reconcile', plan['operationId']).stdout)
+        self.assertEqual(other['proposedStatus'], 'unknown')
+        outcome = self.mutate('channel', 'operation', 'reconcile', args.operation_id)
+        self.assertEqual(outcome['status'], 'succeeded')
+        self.assertEqual(outcome['actionOutcomes'][0]['observedAfter']['landingEvidence'], 'state')
+        self.assertEqual([item['status'] for item in outcome['actionOutcomes']], ['succeeded'] * 3)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
+
     def test_active_publication_atomically_carries_channel_and_v2_local_fails_closed(self):
         data = self.manifest()
         data['coordination']['mode'] = 'active-active'

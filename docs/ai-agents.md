@@ -33,9 +33,12 @@ retains its own authorization boundary. A merge preference never widens authorit
 Explicitly authorized native maintenance follows [its separate procedure](native-maintenance.md)
 without invoking the installed CLI or revision provider for this preflight.
 
-Assign an independent reviewer subagent through the environment's authored role
-routing. Record its identity, reviewed full SHA, verdict, findings and validation;
-the writer cannot approve its own work. Resolve findings, request review of the
+Assign an independent reviewer through the repository's documented review process.
+Use an agent supported by the environment or a human reviewer. If the environment
+declares an authored role-routing contract, follow it; Syncwheel does not supply
+or require an external role catalog or harness launcher. Record the reviewer's
+identity, reviewed full SHA, verdict, findings and validation; the writer cannot
+approve its own work. Resolve findings, request review of the
 new delta and pin the resulting verdict to the final SHA. If the reviewer becomes
 unavailable, explicitly reassign that bounded review and preserve the prior record.
 Do not treat an old verdict as approval of a new head.
@@ -386,6 +389,14 @@ checks, registry CAS and guarded `stack add --at-source` checks remain enforced.
 - preview `worktree release <lane> --reason <why>` before using `--apply` for a
   dead or abandoned lane; apply records the reason in the ledger and refuses an
   existing dirty worktree with its recovery remedy
+- add `--existing-private-branch <branch>` when the canonical private GitHub
+  remote already holds the exact lane tip on that branch. Syncwheel verifies
+  repository privacy and the exact branch tip, records custody in the cleanup
+  receipt and keeps the local recovery anchor. This route makes no remote
+  write. A pending retry retains the same branch and checks it again before
+  local retirement. Ignored files and initialized submodules require separate
+  preservation before this operation. An already failed hidden archive may
+  switch to this route while the original local branch holds the anchored tip
 - for `captured_pending_cleanup`, first leave the lane directory, then preview the
   named `worktree release <lane> --reason "complete captured lane cleanup"` with
   the same `--manifest` or `--personal` selector; add `--apply` only after review.
@@ -499,9 +510,10 @@ repository admin permission, an allowlisted PR/commit/source repository, an
 exact stack head, green CI, no unresolved review work, and recognized GitHub
 rules. Repositories without CI may explicitly set clone-local `checks: "none"`;
 the plan reports that opt-out as a warning and still honors required GitHub
-checks. The
-admin bypass is limited to required reviews and always includes
-`--match-head-commit`; no branch deletion is performed.
+checks. Merge exceptions default to none and are bounded by the authenticated
+target branch policy. Use `syncwheel stack merge-pr --help` and the merge plan
+to inspect the effective policy. The merge pins the candidate head and required
+GitHub reviews remain enforced.
 
 ## Agentwheel installable skill
 

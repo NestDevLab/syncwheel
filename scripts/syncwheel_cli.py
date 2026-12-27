@@ -328,7 +328,7 @@ def build_parser(commands, version):
     repo_authority_set_p.set_defaults(func=commands['command_repo_authority_set'])
 
     repo_pr_merge_p = repo_sub.add_parser(
-        'pr-merge-policy', help='inspect or set the private GitHub PR merge policy'
+        'pr-merge-policy', help='inspect or set local GitHub merge preferences within the shared repository policy'
     )
     repo_pr_merge_sub = repo_pr_merge_p.add_subparsers(
         dest='pr_merge_policy_command', required=True
@@ -341,7 +341,10 @@ def build_parser(commands, version):
     repo_pr_merge_set_p.add_argument('--repository', required=True)
     repo_pr_merge_set_p.add_argument('--base', action='append', required=True)
     repo_pr_merge_set_p.add_argument('--method', choices=sorted(GITHUB_PR_MERGE_METHODS), required=True)
-    repo_pr_merge_set_p.add_argument('--allow-bypass', action='append', default=[])
+    repo_pr_merge_set_p.add_argument(
+        '--allow-bypass', action='append', default=[],
+        help='select an exception granted by .syncwheel/pr-merge-policy.json on the target branch',
+    )
     repo_pr_merge_set_p.add_argument('--merge-actor', action='append', required=True)
     repo_pr_merge_set_p.add_argument('--pr-author', action='append')
     repo_pr_merge_set_p.add_argument('--commit-author', action='append')
@@ -522,8 +525,9 @@ def build_parser(commands, version):
     )
     coordination_repair_p.add_argument(
         '--ref',
+        action='append',
         required=False,
-        help='full already-owned managed branch ref to repair (required while planning)',
+        help='full owned branch ref; repeat only with fast-forward-state-cas (required while planning)',
     )
     coordination_repair_p.add_argument('-a', '--apply', action='store_true')
     coordination_repair_p.add_argument(
@@ -624,6 +628,8 @@ def build_parser(commands, version):
     worktree_release_p = worktree_sub.add_parser('release', parents=[common])
     worktree_release_p.add_argument('lane')
     worktree_release_p.add_argument('--reason', required=True, help='why this dead or abandoned lane is being released')
+    worktree_release_p.add_argument('--existing-private-branch', metavar='BRANCH',
+                                    help='reuse an exact tip already at this branch on the canonical private GitHub remote')
     worktree_release_p.add_argument('-a', '--apply', action='store_true', help='create any recovery ref and remove the released lane record')
     worktree_release_p.add_argument('-j', '--json', action='store_true')
     worktree_release_p.set_defaults(func=commands['command_worktree_release'])
@@ -939,6 +945,14 @@ def build_parser(commands, version):
     journal_recover_p.add_argument('--apply', action='store_true')
     journal_recover_p.add_argument('--rollback', metavar='RECEIPT')
     journal_recover_p.set_defaults(func=commands['command_journal_recover'])
+    journal_realign_p = journal_sub.add_parser('realign', parents=[common],
+        help='back up uncommitted files and realign snapshots proven present or superseded remotely')
+    journal_realign_p.add_argument('--apply', action='store_true')
+    journal_realign_p.add_argument('--accept-superseded', action='append', default=[], metavar='COMMIT',
+        help='explicitly accept one published unproven full commit SHA (repeatable)')
+    journal_realign_p.add_argument('--reason', help='non-empty reason for accepting unproven commits')
+    journal_realign_p.add_argument('--plan-digest', help='exact digest from the realign preview')
+    journal_realign_p.set_defaults(func=commands['command_journal_realign'])
     journal_schedule_p = journal_sub.add_parser('schedule', parents=[common])
     journal_schedule_p.add_argument('schedule_command', choices=('install', 'status', 'remove'))
     journal_schedule_p.add_argument('--committed-only', action='store_true', help='schedule publication without working-tree snapshots')
@@ -1131,6 +1145,11 @@ def build_parser(commands, version):
     stack_merge_pr_p = stack_sub.add_parser(
         'merge-pr', parents=[common],
         help='plan or apply a policy-bound GitHub PR merge',
+        description=(
+            'Preview or apply an exact GitHub merge. Exceptions are denied by default. '
+            'The live target branch grants exceptions through .syncwheel/pr-merge-policy.json; '
+            'local preferences can only narrow those grants.'
+        ),
     )
     stack_merge_pr_p.add_argument('stack')
     stack_merge_pr_p.add_argument('--operation-id')
@@ -1146,6 +1165,10 @@ def build_parser(commands, version):
     )
     stack_release_desk_p.add_argument('stack')
     stack_release_desk_p.add_argument('--legacy-worktree')
+    stack_release_desk_p.add_argument('--existing-private-branch', metavar='BRANCH',
+                                      help='verify exact private custody of a clean registered or legacy desk')
+    stack_release_desk_p.add_argument('--attest-device', metavar='OLD:CURRENT',
+                                      help='attest an unchanged registered desk after its device ID changed')
     stack_release_desk_p.add_argument('--reason', required=True)
     stack_release_desk_p.add_argument('--confirm-writers-stopped', action='store_true')
     stack_release_desk_p.add_argument('--plan-digest')
@@ -1228,6 +1251,16 @@ def build_parser(commands, version):
         ),
     )
     int_rebuild_p.set_defaults(func=commands['command_int_rebuild'])
+
+    int_release_p = int_sub.add_parser('release-desk', parents=[common],
+                                       help='retire a completed detached replay desk')
+    int_release_p.add_argument('--worktree', required=True)
+    int_release_p.add_argument('--existing-private-branch', required=True)
+    int_release_p.add_argument('--reason', required=True)
+    int_release_p.add_argument('--plan-digest')
+    int_release_p.add_argument('--confirm-writers-stopped', action='store_true')
+    int_release_p.add_argument('--apply', action='store_true')
+    int_release_p.set_defaults(func=commands['command_int_release_desk'])
 
     int_push_p = int_sub.add_parser('push', parents=[common])
     add_push_args(int_push_p)
@@ -1312,7 +1345,7 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_worktree_unlock'],
     ), mutates='always')
     register((commands['command_worktree_open'],), mutates='always', remedy=True)
-    register((commands['command_stack_release_desk'],), mutates='apply')
+    register((commands['command_stack_release_desk'], commands['command_int_release_desk']), mutates='apply')
     register((commands['command_stack_set'],), mutates='stack-set', manifest_mutates='stack-set')
     register((commands['command_stack_close'], commands['command_stack_sync']), mutates='always',
              manifest_mutates='always', primary_scope='metadata')
@@ -1373,6 +1406,7 @@ def entrypoint_behavior_table(commands, internal_writers=()):
         commands['command_journal_snapshot'],
         commands['command_journal_publish'],
         commands['command_journal_pull'], commands['command_journal_recover'],
+        commands['command_journal_realign'],
     ), mutates='apply')
     register((commands['command_repo_mode_set'],), mutates='apply', manifest_mutates='apply')
     register((commands['command_manifest_recover_control'],), mutates='apply', manifest_mutates='apply', remedy=True)

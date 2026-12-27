@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.11`
+Current version: `0.53.28`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -296,12 +296,64 @@ under the same exact state-ref lease. It never updates the managed branch and
 refuses non-descendants, intervals above 1024 commits, plan drift, ownership
 uncertainty, or concurrent ref changes.
 
+If several managed refs advanced independently, name every drifted ref in one
+reviewed fast-forward repair:
+
+```bash
+syncwheel coordination repair --freeze-backend fast-forward-state-cas \
+  --ref refs/heads/integration/shared --ref refs/heads/pr/feature > repair-plan.json
+syncwheel coordination repair --freeze-backend fast-forward-state-cas \
+  --apply --plan-file repair-plan.json
+```
+
+The named set must exactly equal the drifted set; duplicates, omitted drift,
+aligned extra refs, missing refs, inactive refs or any failed per-ref proof refuse
+the entire plan. Other backends and digest migration/heal remain single-ref. A fast-forward
+batch preserves even a legacy or orphaned parent digest; migrate or heal it
+separately after aligning the managed refs.
+Apply recomputes every proof, rechecks ownership and all guarded refs, then
+pushes one state child under one state-ref lease. Only the selected managed tips
+change; `changed_refs` stays empty and the parent's snapshot, digest, claims,
+tombstones and unselected tips remain unchanged. No code ref is pushed.
+
+For state-only repair, if a push landed or may have landed, the error names its
+child state tip: run `syncwheel handoff`, then plan again. Only one porcelain
+rejection per pushed ref proves that nothing was recorded; seeing the old tip
+alone does not. A proven lease rejection with a rival tip reports another writer
+winning. Successful pushes continue to post-verification. After a failed push
+without proof of rejection, matching new tips for every written ref also allow
+post-verification; otherwise the error reports the observed state and any
+verification failure.
+With several push URLs, `repaired` refers to the coordination remote; failures on other URLs are not reported.
+
+A fast-forwarded managed ref and a remotely deleted managed ref cannot currently
+be repaired while both are pending: batch FF refuses missing refs, and scalar
+missing-ref restore refuses the other drift. There is no combined repair for
+that situation.
+
+Joint plan/apply requires **0.53.25**. Reading the repaired state and publishing
+stacks afterwards are tested down to **0.47.10**; claims backfill and scalar
+repair on that state are tested with **0.53.22**. Versions before 0.47.10 are
+unverified.
+
+Single-ref plans, digests and evidence retain schema 1. Multi-ref plans use
+schema 2 with ordered `repairedRefs` and a `refProofs` map; their evidence uses
+schema 2 with a `refs` map and scope `repair-evidence-set:v2`. Versions before 0.53.25
+cannot apply these plans. Tested older readers treat the new evidence as opaque
+and do not validate multi-ref proofs. Supporting readers validate version 2 evidence strictly only
+in scope `repair-evidence-set:v2`. Evidence carried into another scope by an
+older writer is inert history: it remains readable and is never used as proof
+for that publication. Current writers remove or replace inherited set evidence;
+backfill validates its child before pushing. The repair proof remains in the
+parent history.
+
 When coordination state still owns a ref that was deleted remotely, use
 `--freeze-backend missing-ref-create-cas`. The reviewed plan requires the ref
 to remain actively declared and absent and the recorded commit object to exist
 locally. Apply records a durable intent, then atomically creates that exact ref,
 publishes a successor ownership claim, and appends a child state under exact
-leases. A retry can complete an interrupted successful publication from its
+leases. After a lost reply, run `syncwheel handoff`, then re-apply the same
+reviewed plan: the retry recovers an interrupted successful publication from its
 operation token. Inactive or tombstoned refs are rejected; if any guarded ref
 or claim appears or changes, nothing is overwritten.
 
@@ -844,9 +896,8 @@ Practical meaning:
 
 For repositories that explicitly use `ai-managed` source delivery, the
 optional digest-bound GitHub PR merge path is documented in
-[`docs/github-pr-merge.md`](docs/github-pr-merge.md). Its private policy stays
-clone-local and its admin bypass is limited to required reviews. Its allowed
-bases are exact names or `PREFIX/*` patterns such as `save/*` for release
+[`docs/github-pr-merge.md`](docs/github-pr-merge.md). The versioned target
+branch policy bounds which exceptions a clone may select. Allowed bases are exact names or `PREFIX/*` patterns such as `save/*` for release
 branches. CI is required
 by default; repositories without CI can explicitly select clone-local
 `checks: "none"`, which remains visible as a merge-plan warning. Integration
@@ -1529,7 +1580,7 @@ syncwheel journal snapshot            # plan
 syncwheel journal snapshot --apply    # locked temporary-index commit
 syncwheel journal snapshot --path notes.txt --path docs/status.md --apply
 syncwheel journal publish --committed-only --apply  # never snapshot unfinished edits
-syncwheel journal publish             # plan snapshot and exact-lease push
+syncwheel journal publish             # plan snapshot and fast-forward push
 syncwheel journal publish --apply
 syncwheel journal pull                # fetch and plan a fast-forward to the remote tip
 syncwheel journal pull --apply
@@ -1580,10 +1631,16 @@ journal branch, reports `aligned`, `ahead`, or `behind`, and stops on
 divergence. When behind, it keeps local changes to paths the remote did not
 touch, accepts changes that are byte-identical to the remote tip (including
 the residue of a fast-forward the ref guard refused), and fast-forwards under a
-Syncwheel ref-move authorization. `journal publish --apply` runs the same pull
-first, so a publisher that fell behind catches up instead of stopping. If its
-push loses the lease, the unpublished snapshot returns to the working tree and
-the next run retries. Raw `git merge` or `git pull` on the journal branch stays
+Syncwheel ref-move authorization. Before each snapshot or publish, Syncwheel
+fetches the journal branch. If it diverged, unpublished snapshot diffs are
+replayed onto the remote tip using isolated recovery, then new work is recorded.
+Remote content is authoritative: a remote deletion that conflicts with a local
+snapshot stops recovery instead of restoring the deleted file. Conflicts report
+the original commit and paths with exit code 2, leaving the local branch, index
+and checkout unchanged. Publication uses a normal fast-forward push without
+force options. If the remote advances again and rejects that push, any snapshot
+created by this publish returns to the working tree; existing replayed commits
+remain local for the next run. Raw `git merge` or `git pull` on the journal branch stays
 refused by the `reference-transaction` guard.
 
 A path changed differently on both sides is a conflict. The default pull stops
@@ -1674,14 +1731,17 @@ Defer unmerged work safely with the [proof-bound stack archive lifecycle](docs/s
 
 ### Recover diverged journal snapshots
 
-When local unpublished snapshots and new remote commits diverge, preview and
-apply a recovery before publishing:
+Snapshot and publish automatically recover diverged unpublished snapshots.
+To inspect and apply the recovery separately without publishing:
 
 ```bash
 syncwheel journal recover
 syncwheel journal recover --apply
 syncwheel journal publish --committed-only --apply
 ```
+
+If published snapshots were subsequently superseded on the journal branch, use
+[governed realignment](#realign-published-and-superseded-journal-snapshots) below.
 
 Recovery is journal-only. It fetches remote refs, reports in-sync, ahead-only,
 behind-only or diverged, and delegates behind-only updates to journal pull.
@@ -1701,10 +1761,107 @@ recovered head and clean affected paths:
 syncwheel journal recover --rollback <receipt> --apply
 ```
 
-Recovery and rollback never push. Review the recovered history before running
-journal publish. A prepared receipt retained after interruption records the
+Standalone recovery and rollback never push. Inspect the recovered history
+before publishing separately when using this manual workflow. A prepared receipt retained after interruption records the
 intended transition; inspect the branch before deciding whether rollback is
 needed.
+
+### Realign published and superseded journal snapshots
+
+When local snapshots were also published on another remote ref and the remote
+journal already contains or supersedes their content, use this explicit path:
+
+```bash
+syncwheel journal realign
+syncwheel journal realign --apply
+```
+
+The preview fetches remote refs and checks every single-parent local snapshot
+missing from the remote journal. At least one must be published on another remote
+ref; when none are published, realign refuses with the `journal recover` route.
+Local path detection excludes addresses resolving to the same Git common
+directory, including gitfiles, repository suffixes and `file://` paths. After
+creating the backup, realign also excludes any remote advertising its exact new
+ref and object ID, regardless of address. A server hiding that ref can prevent
+recognition of an opaque self alias; this observation cannot authenticate remote
+identity when refs are hidden. Each changed path's resulting blob and mode
+(including absence) must match
+an entry in the remote journal's ancestry since the common base, including that
+base. A historical match proves supersession when newer remote work changed it.
+This is exact content equivalence, not a heuristic that any later edit supersedes
+local work. Unproven snapshots produce an `acceptance-required` preview (exit 2),
+with full SHAs, subjects, publishing refs as `{remote, ref}`, and each path's
+blob and mode in the snapshot and remote tip. Preview writes no receipt, backup, index or working
+files; only the existing remote fetch runs. Both preview paths run the same
+obstruction and index checks and include `saved_paths`, identifying uncommitted
+files that will be archived and not reapplied when that list is nonempty;
+a clean preview reports no uncommitted changes. No-op snapshots carry no
+unique content. Merge snapshots, unmerged indexes, sparse/assume-unchanged index
+entries and dirty submodules are refused.
+
+When exact proof cannot establish supersession, review every unproven commit
+and explicitly accept only those already published on another remote ref:
+
+```bash
+syncwheel journal realign --apply \
+  --accept-superseded <full-40-hex-commit> \
+  --accept-superseded <another-full-40-hex-commit> \
+  --reason "Published snapshots were superseded" --plan-digest <preview-planDigest>
+```
+
+All three flags are required when anything is unproven. The accepted set must
+exactly equal the preview's unproven set: no partial list, duplicates,
+abbreviations, ranges, refs, `all`, unknown or already-proven commits. A blank
+reason is refused. Acceptance flags are refused when all snapshots are proven.
+Unique local-only commits cannot be accepted. When some snapshots are published
+and some remain local-only, keep the local work unless you judge it superseded;
+only then publish it elsewhere before accepting it. Publishing is not a recovery
+step for work you still need. Publication of every accepted commit is checked
+again immediately before moving the local branch.
+The digest binds the branch, remote, local head, remote tip and each unproven
+commit's paths, blobs and modes. Publishing refs are excluded: adding a ref does
+not stale a decision, but removing the last eligible publishing ref prevents
+acceptance. A changed content plan requires a fresh preview and decision.
+Automatic proof remains exact and keeps its existing fetch sequence. After the
+backup, it queries just that ref on remotes providing publication evidence;
+accepted realigns also refresh remote refs. Every accepted commit must retain
+publication on a remaining remote, while the automatic path still requires at
+least one published snapshot. Acceptance does not infer semantic or line-level
+equivalence.
+
+Apply saves the staged and unstaged changes as private binary `staged.patch` and
+`unstaged.patch` files under the Git directory, including untracked files as
+additions. It also saves the original index and a receipt. A local
+`refs/backup/syncwheel/journal-realign/...` ref pins a backup commit whose first
+parent is the original local head, second parent preserves the staged index, and
+tree preserves the working files. Content staged and then reverted in the working
+tree is preserved in `<backup>^2` and `staged.patch`, even if the saved working-tree
+diff is empty. Before moving, Syncwheel verifies that this
+ref resolves to the saved backup and contains every accepted commit. The private
+receipt records accepted SHAs, path blobs and modes, publishing refs, reason,
+time and digest. JSON results and terminal recovery instructions give exact
+commands for the old head and each accepted path: `git show` for blobs,
+root-anchored literal pathspecs for deletions, and `git ls-tree` for submodule
+entries. The saved worktree is read with `git diff <backup-ref>^1 <backup-ref>`.
+These commands work from subdirectories and require no force or branch mutation.
+The backup records submodule gitlink IDs, not the submodule commits themselves;
+retain submodule repositories separately. Successful results and receipts omit
+the acceptance `remedy`. The archive and patches are private; they may
+contain unfinished or sensitive local work and are never published.
+
+Only after preserving that state does Syncwheel move the local branch to the
+observed remote tip through its own ref-move authorization and exact local CAS.
+The checkout and index align with the remote. Archived changes are **not
+reapplied**; the result names the backup ref and patch paths. Ignored files remain
+untouched, and obstructing files stop checkout. The command never pushes.
+
+To restore the saved work, use a separate checkout at the receipt's `before`
+revision, then apply each nonempty patch: `staged.patch` with `git apply --index`
+followed by `unstaged.patch` with `git apply`. Skip empty patches. They preserve binary content, deletions,
+file modes and symlinks. Inspect and reconcile that saved work before applying it
+to the new journal tip; applying it there may conflict. A stopped operation retains
+its backup and prepared receipt for inspection instead of deleting recovery data.
+
 
 ### User, repository and lane worktree preferences
 

@@ -168,6 +168,41 @@ class ExecutionEvidenceTest(unittest.TestCase):
         blockers, _ = execution.candidate_gates(report, profile, 'b' * 40, sensitive=False)
         self.assertTrue(blockers)
 
+    def test_ci_receipt_with_descriptive_reference_binds_immutable_forge_job(self):
+        head = 'a' * 40
+        initial = receipt(
+            head, 'tests', source='ci', reference='Qualify Platform; targeted suite passed',
+            ci_run_id=401, verified_job=602,
+            required_checks=[{'name': 'Qualify Platform', 'job': 602, 'conclusion': 'success'}],
+        )
+        report = resolve_preferences({'worktree_policy': {'preset': 'minimal'}})
+        actual = {
+            'name': 'Qualify Platform', 'headSha': head, 'runId': 401,
+            'checkRunId': 602, 'conclusion': 'SUCCESS',
+        }
+
+        def verify(receipt_data, observed):
+            profile = execution.record_receipts({}, [receipt_data])
+            before = copy.deepcopy(profile)
+            result = execution.candidate_gates(
+                report, profile, head, sensitive=False, checks=[observed],
+                successful_check=lambda item, sha: item['headSha'] == sha and item['conclusion'] == 'SUCCESS',
+            )
+            self.assertEqual(profile, before)
+            return result
+
+        self.assertEqual(verify(initial, actual), ([], {'tests': initial}))
+        for field, mismatch in (
+            ('runId', 402), ('checkRunId', 603), ('name', 'Build'),
+            ('headSha', 'b' * 40), ('conclusion', 'FAILURE'), ('conclusion', 'SKIPPED'),
+        ):
+            with self.subTest(field=field, mismatch=mismatch):
+                blockers, _ = verify(initial, dict(actual, **{field: mismatch}))
+                self.assertEqual(blockers[0]['code'], 'targeted_test_evidence_missing')
+        for invalid in (dict(initial, required_checks=[]), dict(initial, verified_job=603)):
+            blockers, _ = verify(invalid, actual)
+            self.assertEqual(blockers[0]['code'], 'targeted_test_evidence_missing')
+
     def test_sensitive_review_requires_independent_receipt_for_this_sha(self):
         head = 'a' * 40
         profile = execution.record_receipts({}, [receipt(head, 'tests')])
