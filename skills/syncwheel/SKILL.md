@@ -566,7 +566,14 @@ metadata operations may preserve unrelated unstaged changes: authority on an unt
 personal manifest, private PR merge policy set/clear, empty non-coordinated draft close
 with its default reason or `closed` and without force or branch deletion, and
 non-coordinated archive, and stack sync without pending recovery. Stack sync updates
-the selected manifest and ledger; it does not recover promotions or clean up lanes.
+the selected manifest and ledger, and commits a git-tracked shared manifest alone on
+the integration branch; it does not recover promotions or clean up lanes. If an earlier
+version left that manifest uncommitted, repeat `stack sync <id>`; it accepts only the
+exact last recorded sync. It refuses a lane's own git-tracked copy and prints the
+primary command. If an earlier version left such a copy modified, inspect it with
+`git diff -- .syncwheel/manifest.json` and discard it only if the sole difference is that
+stack's commit list; otherwise keep the edit. With a missing or `local-only` policy sync
+makes no control commit; follow the command that the next refusal prints.
 Conflicts, unrelated staged
 paths and dirty shared control metadata still stop these operations. Pending control
 recovery requires the printed explicit remedy; metadata commands never start it on a

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.53.30 - 2026-12-29
+
+- Commit a git-tracked shared manifest after `stack sync`, in a control commit holding only that file, so later commands are no longer refused. Preserve unrelated unstaged product changes, refuse unsafe checkouts before writing, and restore the manifest if Git rejects the commit.
+- Finish a sync that an earlier version left uncommitted by repeating `stack sync <stack>`. Accept only the exact last recorded sync with an unmoved source branch, published or not. Refusals for a dirty control manifest now name the command that accepts the state found.
+- Refuse `stack sync` on a governed lane's own copy of a git-tracked manifest and print the command for the primary checkout. Previously it left the lane's copy modified. Inspect such a copy with `git diff` and discard it only if the sole difference is that stack's commit list.
+- When Git tracks the control manifest but `syncwheel_tracking` is missing or `local-only`, `stack sync` still saves it without a control commit. Later refusals now name the command that settles it: `int rebuild`, or `repo tracking set` when the integration base itself carries a `local-only` manifest without active-active coordination.
+- After a control commit interrupted before its index update, name the exact command that updates the index entry.
+
 ## 0.53.29 - 2026-12-27
 
 - Explain whether a branch requested for stack publication is involved in a reported ownership conflict.

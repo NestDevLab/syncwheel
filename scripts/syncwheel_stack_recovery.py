@@ -36,6 +36,7 @@ from syncwheel_retire_copy import (
 
 RECOVERY_COMMAND = 'syncwheel manifest recover-stack'
 MANIFEST = '.syncwheel/manifest.json'
+STACK_SYNC_ROLLBACK = 'stack_sync_rollback'
 COMMIT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 
 
@@ -107,10 +108,40 @@ def _manifest_events(events):
     return [event for event in events if event['type'] in {'manifest_saved', 'manifest_initialized'}]
 
 
+def _effective_saves(events):
+    """Drop trailing sync rollbacks; callers bind the restored bytes by digest."""
+    saves = _manifest_events(events)
+    while saves and _receipt_payload(saves[-1]).get('reason') == STACK_SYNC_ROLLBACK:
+        saves.pop()
+    return saves
+
+
 def _target_summary(event, stack_id):
     rows = [item for item in (_receipt_payload(event).get('stacks') or []) if item['id'] == stack_id]
     require(len(rows) <= 1, 'ambiguous target stack in the native manifest ledger')
     return rows[0] if rows else None
+
+
+def recorded_stack_sync(head_bytes, dirty_bytes, manifest_path, events):
+    """Return the stack whose last recorded sync is the whole manifest change."""
+    saves = _effective_saves(events)
+    payload = _receipt_payload(saves[-1]) if saves else {}
+    context = payload.get('context') or {}
+    require(payload.get('reason') == 'stack_sync' and context.get('stack'),
+            'the last recorded manifest change is not a stack sync')
+    dirty = normalized_manifest(dirty_bytes, manifest_path, native_source=True)
+    stack = _stack(dirty, context['stack'])
+    require(stack and context.get('branch') == stack['branch']
+            and payload.get('manifest_hash') == manifest_digest(dirty)
+            and Path(payload.get('manifest_path', '')).resolve() == Path(manifest_path).resolve(),
+            'the manifest was edited after its last recorded stack sync')
+    expected = normalized_manifest(head_bytes, manifest_path)
+    committed = _stack(expected, stack['id'])
+    require(committed, f"stack {stack['id']!r} is not declared in HEAD")
+    committed['commits'] = stack['commits']
+    require(expected == dirty,
+            f"the manifest differs from HEAD in more than the commits of stack {stack['id']!r}")
+    return stack
 
 
 def _ledger_digest(events):
@@ -140,7 +171,7 @@ class StackRecovery:
 
     def history(self, manifest, head, stack, events, head_stack, source_tip):
         stack_id, branch = self.stack_id, stack['branch']
-        saves = _manifest_events(events)
+        saves = _effective_saves(events)
         require(saves, 'no native manifest ledger evidence')
         latest = saves[-1]
         payload = _receipt_payload(latest)

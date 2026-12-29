@@ -3,7 +3,7 @@
 Keep many long-lived pull requests clean, rebuildable, and publishable from one
 manifest.
 
-Current version: `0.53.29`
+Current version: `0.53.30`
 
 Operational private `disabled`, `minimal`, `standard`, `strict` and per-field
 custom preferences are available through
@@ -1193,12 +1193,20 @@ Use `stack sync` when the branch already represents the intended PR stack. Use
 `stack set` or `stack add` when you want to declare an explicit revision range
 or append a new commit.
 
-`stack sync` updates the selected manifest and its ledger. Unrelated unstaged
-product changes in the primary are preserved, along with its index and ignore
-files. Pending promotion or control recovery must be completed through the
+`stack sync` updates the selected manifest and its ledger. A git-tracked shared
+manifest is also committed on the integration branch, in a control commit that
+holds only that file. Unrelated unstaged product changes in the primary are
+preserved, along with other index entries and ignore files. Sync refuses before
+writing when that commit is unsafe: another branch is checked out, a Git operation
+is unfinished, or the index is locked. It also refuses a lane's own git-tracked copy
+and prints the command for the primary checkout. When `syncwheel_tracking` is missing
+or `local-only`, sync makes no control commit; `int rebuild` normally settles a
+manifest that Git tracks. Pending promotion or control recovery must be completed through the
 printed explicit remedy before retrying; syncing does not recover promotions or
 clean up worktrees. Conflicts, staged changes and dirty shared control metadata
-remain blocking.
+remain blocking, with one exception: repeating `stack sync <id>` commits a sync of
+that stack that an earlier version left uncommitted. See
+[Finish an uncommitted stack sync](docs/manifest-stack-recovery.md#finish-an-uncommitted-stack-sync).
 
 After a parent PR lands, use `stack set <id> --target-branch main` to update
 only the stack's delivery target. Source commits, base, branch refs and integration

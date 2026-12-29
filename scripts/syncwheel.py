@@ -55,7 +55,7 @@ import syncwheel_update_policy as _update_policy
 from syncwheel_desks import DeskLifecycle, read_regular
 from syncwheel_stack_recovery import COMMIT_ID as RECOVERY_COMMIT_ID
 from syncwheel_stack_recovery import MANIFEST as STACK_RECOVERY_MANIFEST
-from syncwheel_stack_recovery import StackRecovery
+from syncwheel_stack_recovery import STACK_SYNC_ROLLBACK, StackRecovery, recorded_stack_sync
 from syncwheel_retire_copy import (
     RetireCopy,
     observed_file as retire_copy_observed_file,
@@ -20857,13 +20857,18 @@ def commit_git_tracked_manifest(
     transaction = _manifest_storage.active_manifest_write_transaction(manifest_path)
     rollback = transaction.get('guardedRollback') if transaction else None
     if rollback:
-        return rollback.commit_tracked(
-            relatives,
-            with_git_identity(repo_root, [
-                'git', 'commit', '--only', '-m',
-                'chore(syncwheel): update tracked metadata', '--', *relatives,
-            ]), run,
-        )
+        command = with_git_identity(repo_root, [
+            'git', 'commit', '--only', '-m',
+            'chore(syncwheel): update tracked metadata', '--', *relatives,
+        ])
+        if SYNCWHEEL_OWNS_REF_MOVES:
+            return rollback.commit_tracked(relatives, command, run)
+        # Stack sync owns no other ref move, so only this commit is authorized.
+        with ref_move_authorization(repo_root) as nonce:
+            def authorized_run(argv, cwd, env):
+                return run(argv, cwd=cwd, env={**env, MANAGED_REF_MOVE_AUTH_ENV: nonce})
+
+            return rollback.commit_tracked(relatives, command, authorized_run)
     git_add_paths(repo_root, paths, force_paths=[manifest_path])
     changed = git(
         repo_root, 'diff', '--cached', '--quiet', 'HEAD', '--', *relatives, check=False
@@ -21831,24 +21836,209 @@ def uses_metadata_primary_scope(args, repo_root, manifest_path, manifest):
     return ordinary_empty_draft_close(manifest, stack_map(manifest).get(args.stack), args, reason)
 
 
+def native_stack_withdrawal_preview(primary_root, manifest_path, stack_id):
+    """Return the recover-stack preview only when its own proof accepts the state."""
+    if not stack_id:
+        return None
+    try:
+        common = git_common_dir(primary_root)
+        operation = StackRecovery(_StackRecoveryPorts(primary_root, manifest_path, common),
+                                  primary_root, manifest_path, common, stack_id, 'REASON')
+        operation.plan(operation.events())
+    except (SyncwheelError, OSError, UnicodeError):
+        return None
+    return shlex.join(['syncwheel', 'manifest', 'recover-stack', stack_id,
+                       '--repo', str(primary_root), '--reason', 'REASON'])
+
+
 def dirty_primary_control_manifest_refusal(primary_root):
-    preview = shlex.join([
-        'syncwheel', 'manifest', 'recover-stack', 'STACK',
-        '--repo', str(primary_root), '--reason', 'REASON',
-    ])
-    return ('primary checkout control manifest is dirty; '
-            f'if it contains one native stack declaration, preview with {preview}')
+    """Name only commands whose own proof accepts the manifest change found here."""
+    primary_root = Path(primary_root)
+    manifest_path = primary_root / '.syncwheel' / 'manifest.json'
+    synced, reason, saved_stack, shared, policy_remedy = None, '', None, False, ''
+    scope = _READONLY_DIAGNOSTICS.set(True)
+    try:
+        saves = [event['payload'] for event in load_ledger_events(primary_root, manifest_path)
+                 if event['type'] == 'manifest_saved'
+                 and event['payload'].get('reason') in {'stack_create', 'stack_sync'}]
+        saved_stack = (saves[-1].get('context') or {}).get('stack') if saves else None
+        withdrawal = native_stack_withdrawal_preview(primary_root, manifest_path, saved_stack)
+        try:
+            synced = require_recorded_stack_sync(primary_root, manifest_path)
+            shared = control_manifest_tracking(primary_root, manifest_path) == SYNCWHEEL_TRACKING_GIT_TRACKED
+            if shared:
+                require_stack_sync_commit_checkout(primary_root, manifest_path, synced['id'], primary_root)
+            else:
+                policy_remedy = uncommitted_sync_policy_remedy(primary_root, manifest_path)
+        except (SyncwheelError, OSError, UnicodeError) as exc:
+            synced, reason = None, str(exc)
+    except (SyncwheelError, OSError, UnicodeError) as exc:
+        withdrawal, reason = None, str(exc)
+    finally:
+        _READONLY_DIAGNOSTICS.reset(scope)
+    message = 'primary checkout control manifest is dirty; '
+    if synced and not shared:
+        return (message + f"the only change is the last recorded sync of stack {synced['id']!r}, but "
+                + policy_remedy)
+    if synced:
+        command = shlex.join(['syncwheel', 'stack', 'sync', synced['id'],
+                              *manifest_path_remedy_options(primary_root, manifest_path)])
+        message += (f"the only change is the last recorded sync of stack {synced['id']!r}. "
+                    f'Commit it with {command}, then retry')
+        if withdrawal:
+            message += f'; to withdraw that unpublished stack instead, preview with {withdrawal}'
+        return message
+    if withdrawal:
+        return message + f'to withdraw its unpublished native declaration, preview with {withdrawal}'
+    diff = shlex.join(['git', '-C', str(primary_root), 'diff', '--', '.syncwheel/manifest.json'])
+    return (message + f'stack sync cannot commit it: {reason}. manifest recover-stack does not accept it either. '
+            f'Preserve the change and review it with {diff}')
 
 
-def require_metadata_primary_index(primary_root):
+def require_recorded_stack_sync(root, manifest_path):
+    """Prove that a dirty control manifest is exactly the last native stack sync."""
+    stack = recorded_stack_sync(
+        git_bytes(root, 'show', 'HEAD:.syncwheel/manifest.json'), manifest_path.read_bytes(),
+        manifest_path, load_ledger_events(root, manifest_path),
+    )
+    # The branch tip is the last synced commit. An advanced base alone is not a source move.
+    recorded = stack['commits'][-1] if stack['commits'] else stack['base']
+    moved = (ref_tip(root, f"refs/heads/{stack['branch']}") != recorded if stack['commits']
+             else rev_list(root, f"{recorded}..{stack['branch']}", offline=True))
+    if moved:
+        raise SyncwheelError(
+            f"source branch {stack['branch']!r} no longer matches the sync recorded for stack "
+            f"{stack['id']!r}. Keep any newer commits on another branch and return the source "
+            f'branch to {recorded} before retrying'
+        )
+    # `:<old mode> <new mode> ...` pairs with the path that follows it.
+    fields = git(root, 'diff', '--raw', '--no-renames', '-z', env={'GIT_OPTIONAL_LOCKS': '0'}).stdout.split('\0')
+    changed = dict(zip(fields[1::2], fields[::2]))
+    modes = changed.pop('.syncwheel/manifest.json', ':- -').split()[:2]
+    if modes[0].lstrip(':') != modes[1]:
+        raise SyncwheelError(f'the manifest file mode changed from {modes[0].lstrip(":")} to {modes[1]}; '
+                             'restore the mode before retrying')
+    if changed:
+        raise SyncwheelError('other tracked files also have changes; set them aside first with '
+                             + shlex.join(['git', '-C', str(root), 'stash', 'push', '--', *changed]))
+    return stack
+
+
+def control_manifest_tracking(root, manifest_path):
+    """Return the policy of a control manifest that Git tracks, or None when it does not."""
+    if manifest_path != root / '.syncwheel' / 'manifest.json' or not git_path_is_tracked(root, manifest_path):
+        return None
+    manifest, _ = _manifest_storage.load_manifest(root, manifest_path)
+    return (manifest or {}).get('syncwheel_tracking') or 'not set'
+
+
+def uncommitted_sync_policy_remedy(root, manifest_path):
+    """Name what commits a recorded sync when the tracking policy leaves it uncommitted."""
+    manifest, _ = _manifest_storage.load_manifest(root, manifest_path)
+    selection = manifest_path_remedy_options(root, manifest_path)
+    integration = manifest['integration']
+    branch = get_current_branch(root)
+    if branch != integration['branch']:
+        raise SyncwheelError(f"{root} is on {branch!r}, not on integration branch {integration['branch']!r}")
+    policy = manifest.get('syncwheel_tracking')
+    message = f"stack sync does not commit it while syncwheel_tracking is {policy or 'not set'}. "
+    # A rebuild settles the control commit, or drops one that only the integration branch
+    # carries. It cannot change a manifest that comes from the integration base itself.
+    rebuild = not control_manifest_stays_untracked(manifest) or git(
+        root, 'cat-file', '-e', f"{integration['base']}:.syncwheel/manifest.json", check=False,
+    ).returncode != 0
+    if rebuild:
+        message += 'Rebuild the integration branch with ' + shlex.join(
+            ['syncwheel', 'int', 'rebuild', *selection, '--reason', 'REASON']) + ', then retry'
+        if policy is not None:
+            return message
+        message += '. Or, if'
+    else:
+        message += 'If'
+    choose = shlex.join(['syncwheel', 'repo', 'tracking', 'set', 'git-tracked', '--apply', *selection])
+    unstage = shlex.join(['git', '-C', str(root), 'restore', '--staged', '--', '.syncwheel/manifests/README.md'])
+    return (message + f' this repository shares its manifest, commit that policy with {choose}; '
+            f'if .syncwheel/manifests/README.md is then staged, unstage it with {unstage}')
+
+
+def refuse_stale_control_index(root):
+    """Name the repair for a control commit whose index update was interrupted."""
+    staged = git(root, 'diff', '--cached', '--name-only', '-z').stdout
+    if staged != '.syncwheel/manifest.json\0':
+        return
+    previous = git(root, 'rev-parse', '--verify', '--quiet', 'HEAD~1:.syncwheel/manifest.json', check=False).stdout
+    indexed = git(root, 'rev-parse', '--verify', '--quiet', ':.syncwheel/manifest.json', check=False).stdout
+    if not indexed or indexed != previous or git(
+        root, 'diff', '--quiet', 'HEAD', '--', '.syncwheel/manifest.json',
+        check=False, env={'GIT_OPTIONAL_LOCKS': '0'},
+    ).returncode != 0:
+        return
+    restore = shlex.join(['git', '-C', str(root), 'restore', '--staged', '--', '.syncwheel/manifest.json'])
+    raise SyncwheelError('the control manifest is committed, but its Git index entry is still the previous '
+                         f'version. Update it with {restore}, then retry')
+
+
+def require_stack_sync_commit_checkout(root, manifest_path, stack_id, primary_root):
+    """Refuse, before sync writes, a checkout that cannot take its control commit."""
+    manifest, _ = _manifest_storage.load_manifest(root, manifest_path)
+    expected = manifest['integration']['branch']
+    branch = git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD', check=False).stdout.strip()
+    if branch != expected:
+        remedy = f'Switch that checkout to {expected!r} and retry'
+        if root != primary_root and get_current_branch(primary_root) == expected:
+            remedy = 'Use ' + shlex.join(['syncwheel', 'stack', 'sync', stack_id, '--repo', str(primary_root)])
+        raise SyncwheelError(
+            f'stack sync commits the control manifest only on integration branch {expected!r}; '
+            f'{root} is on {repr(branch) if branch else "a detached HEAD"}. {remedy}'
+        )
+    operation = interrupted_git_operation(root)
+    if operation:
+        raise SyncwheelError(f'stack sync cannot commit the control manifest during an interrupted {operation} in {root}')
+    index = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'index').stdout.strip())
+    if os.path.lexists(index.with_name('index.lock')):
+        raise SyncwheelError(f'stack sync cannot commit the control manifest while the Git index of {root} is locked')
+    semantics = parse_index_semantics(
+        index.read_bytes(), git(root, 'rev-parse', '--show-object-format').stdout.strip(),
+    )
+    entries = [entry for entry in (semantics or {}).get('entries', ()) if entry[0] == b'.syncwheel/manifest.json']
+    if len(entries) != 1 or entries[0][4] or entries[0][5]:
+        raise SyncwheelError(
+            f'stack sync cannot commit the control manifest with a split, sparse or flagged Git index in {root}'
+        )
+
+
+def prepare_stack_sync_checkouts(repo_root, manifest_path, primary_root, stack_id):
+    """Check every touched checkout and say whether sync owes a control commit."""
+    if repo_root != primary_root:
+        require_metadata_primary_index(primary_root)
+    tracking = control_manifest_tracking(repo_root, manifest_path)
+    commits = tracking == SYNCWHEEL_TRACKING_GIT_TRACKED
+    if commits and repo_root != primary_root:
+        # A lane copy names the primary command, whether or not the copy is modified.
+        require_stack_sync_commit_checkout(repo_root, manifest_path, stack_id, primary_root)
+    require_metadata_primary_index(repo_root, retry_sync=stack_id if commits else None)
+    if commits:
+        require_stack_sync_commit_checkout(repo_root, manifest_path, stack_id, primary_root)
+    return commits
+
+
+def require_metadata_primary_index(primary_root, *, retry_sync=None):
     if git(primary_root, 'ls-files', '-u').stdout.strip():
         raise SyncwheelError('primary checkout has index conflicts')
+    refuse_stale_control_index(primary_root)
     staged = git(primary_root, 'diff', '--cached', '--name-only', '-z').stdout.split('\0')
     if any(staged):
         raise SyncwheelError('primary checkout has unrelated staged paths: '
                              + ', '.join(sorted(set(staged) - {''})))
     if git(primary_root, 'diff', '--quiet', '--', '.syncwheel/manifest.json',
            check=False, env={'GIT_OPTIONAL_LOCKS': '0'}).returncode != 0:
+        if retry_sync is not None:
+            try:
+                recorded = require_recorded_stack_sync(primary_root, primary_root / '.syncwheel' / 'manifest.json')
+            except (SyncwheelError, OSError, UnicodeError):
+                recorded = None
+            if recorded and recorded['id'] == retry_sync:
+                return
         raise SyncwheelError(dirty_primary_control_manifest_refusal(primary_root))
 
 
@@ -21882,11 +22072,11 @@ def primary_checkout_preflight(args):
     repo_root, selected_path = resolve_command_manifest_selection(args)
     if args.func == command_stack_sync:
         primary_root = primary_authority_manifest_path(repo_root).parent.parent
-        require_metadata_primary_index(primary_root)
-        if repo_root != primary_root:
-            require_metadata_primary_index(repo_root)
+        args._stack_sync_commits = prepare_stack_sync_checkouts(
+            repo_root, selected_path, primary_root, args.stack,
+        )
         args._metadata_primary_root = primary_root
-        args._metadata_preserve_primary = True
+        args._metadata_preserve_primary = not args._stack_sync_commits
         return
     tracking_selection = getattr(args, '_tracking_selection', None)
     if tracking_selection is not None:
@@ -21960,6 +22150,8 @@ def primary_checkout_preflight(args):
             command_int_push,
             command_coordination_compose,
         }
+        if args.func in bounded_publication_commands or args.func in scoped_primary_commands:
+            refuse_stale_control_index(primary_root)
         if args.func in bounded_publication_commands:
             if git(primary_root, 'ls-files', '-u').stdout.strip() or git(
                 primary_root, 'diff', '--cached', '--quiet', check=False
@@ -22698,17 +22890,25 @@ def main():
                         selected, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
                         if not selected or not uses_metadata_primary_scope(args, repo_root, manifest_path, selected):
                             raise SyncwheelError('metadata update scope changed before apply; review and retry')
-                        require_metadata_primary_index(primary_root)
+                        transaction = _manifest_storage.active_manifest_write_transaction(manifest_path)
                         if args.func == command_stack_sync:
                             if coordination_is_active(selected) and publication_owner is None:
                                 raise SyncwheelError('stack sync coordination changed before apply; retry')
                             require_stack_sync_metadata_paths(repo_root, manifest_path)
-                            if repo_root != primary_root:
-                                require_metadata_primary_index(repo_root)
-                        if not args._metadata_preserve_primary and primary_checkout_dirty_entries(primary_root):
-                            raise SyncwheelError('primary checkout changed before metadata apply; review and retry')
+                            if args._stack_sync_commits:
+                                # Taken before the last check, so a peer edit is never the rollback image.
+                                from syncwheel_guarded_metadata import GuardedMetadataRollback
+                                transaction['guardedRollback'] = GuardedMetadataRollback(repo_root, manifest_path, git)
+                                transaction['rollbackReason'] = STACK_SYNC_ROLLBACK
+                            if prepare_stack_sync_checkouts(
+                                repo_root, manifest_path, primary_root, args.stack,
+                            ) != args._stack_sync_commits:
+                                raise SyncwheelError('stack sync tracking changed before apply; retry')
+                        else:
+                            require_metadata_primary_index(primary_root)
+                            if not args._metadata_preserve_primary and primary_checkout_dirty_entries(primary_root):
+                                raise SyncwheelError('primary checkout changed before metadata apply; review and retry')
                         require_private_metadata_paths(args, repo_root, manifest_path)
-                        transaction = _manifest_storage.active_manifest_write_transaction(manifest_path)
                         transaction['preserveGitignore'] = True
                     return execute_parsed_command(args)
             return execute_parsed_command(args)

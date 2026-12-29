@@ -1159,7 +1159,8 @@ class ManifestStore:
                     transaction['expectedDigest'] = manifest_digest(current)
                     self.append_ledger_event(
                         repo_root, 'manifest_saved', manifest_event_payload(
-                            manifest_path, current, 'stack_add_rollback', {'detail': detail},
+                            manifest_path, current, transaction.get('rollbackReason', 'stack_add_rollback'),
+                            {'detail': detail},
                         ), manifest_path,
                     )
                     raise SyncwheelError(f'{failure}; {detail}') from failure
