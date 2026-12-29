@@ -1,9 +1,10 @@
 # Withdraw a ledger-owned control declaration
 
-A stack created in the shared manifest can leave that control file dirty after
-`stack sync`. Ordinary publication and archive commands refuse that state. If the
-only change is the exact declaration recorded by native stack operations, inspect
-an explicit withdrawal plan from the primary checkout:
+Before 0.53.30, `stack sync` left a git-tracked shared manifest uncommitted, and
+later publication and archive commands refuse that state. To keep the stack,
+[finish the sync](#finish-an-uncommitted-stack-sync). To withdraw an unpublished
+stack instead, when the only change is the exact declaration recorded by native
+stack operations, inspect an explicit withdrawal plan from the primary checkout:
 
 ```bash
 syncwheel manifest recover-stack example --reason "Declaration belongs in a personal manifest"
@@ -50,6 +51,28 @@ restoring the manifest manually or bypassing a guard. After success, inspect
 
 `manifest recover-control` handles a different case: a native replay backup and
 an unchanged replay manifest. It is not an undo command for an edited declaration.
+
+## Finish an uncommitted stack sync
+
+Repeat the sync from the primary checkout, for a published or unpublished stack:
+
+```bash
+syncwheel stack sync example
+```
+
+It creates the missing control commit, which contains only the manifest, and pushes
+nothing. It accepts the change only when all of these hold:
+
+- the manifest is exactly the one saved by the last recorded sync of that stack,
+  and differs from HEAD only in that stack's commits
+- the source branch is still at the last recorded commit
+- nothing is staged and no other tracked file has changes; untracked files are left alone
+- the integration branch is checked out, with no unfinished Git operation
+
+Manual edits and any other difference refuse without writing. If the source branch
+moved, keep its newer commits on another branch, return the source to the commit
+named in the refusal, sync, then restore the newer commits and sync again. Set other
+tracked changes aside with the printed `git stash` command.
 
 ## Publishing a shared control change
 

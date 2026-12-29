@@ -21,6 +21,18 @@ CLI = REPO_ROOT / 'scripts' / 'syncwheel.py'
 FIXTURE = REPO_ROOT / 'tests' / 'fixtures' / 'simple-repo'
 
 
+def uncommitted_stack_sync(module, repo, stack_id):
+    """Leave the manifest as stack sync did when it never recorded a control commit."""
+    path = repo / '.syncwheel' / 'manifest.json'
+    manifest, _ = module.load_manifest(repo, path)
+    stack = module.stack_map(manifest)[stack_id]
+    stack['commits'] = module.rev_list(repo, f"{stack['base']}..{stack['branch']}")
+    with module.manifest_write_transaction(repo, path, commit_tracked_changes=False):
+        module.save_manifest_with_ledger(
+            repo, path, manifest, 'stack_sync', {'stack': stack_id, 'branch': stack['branch']},
+        )
+
+
 class SyncwheelFixtureTest(unittest.TestCase):
     def captured_push_copy(self):
         manifest = self.read_manifest()

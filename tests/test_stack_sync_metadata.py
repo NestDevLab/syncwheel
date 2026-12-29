@@ -68,13 +68,25 @@ class StackSyncMetadataTest(unittest.TestCase):
         fixture.dirty_product()
         fixture.product.chmod(0o755)
         before = fixture.state()
+        head = fixture.git('rev-parse', 'HEAD').decode().strip()
         mode = fixture.product.stat().st_mode
 
         fixture.cli('stack', 'sync', 'feature')
 
         manifest = json.loads(fixture.manifest_path.read_text())
         self.assertEqual(manifest['stacks'][0]['commits'], [tip])
-        self.assertEqual(fixture.state(), before)
+        control = fixture.git('rev-parse', 'HEAD').decode().strip()
+        self.assertEqual(fixture.git('rev-parse', 'HEAD^').decode().strip(), head)
+        self.assertEqual(fixture.git('diff', '--name-only', 'HEAD^', 'HEAD'), b'.syncwheel/manifest.json\n')
+        self.assertEqual(fixture.git('diff', '--cached', '--name-only'), b'')
+        after = fixture.state()
+        branch = fixture.git('symbolic-ref', 'HEAD').strip() + b' '
+        before['refs'] = before['refs'].replace(branch + head.encode(), branch + control.encode())
+        before['worktrees'] = before['worktrees'].replace(head.encode(), control.encode())
+        for state in (before, after):
+            del state['index_bytes']
+            state['index'] = [row for row in state['index'].splitlines() if b'manifest.json' not in row]
+        self.assertEqual(after, before)
         self.assertEqual(fixture.product.stat().st_mode, mode)
         self.assert_sync_event(fixture.module, fixture.repo, fixture.manifest_path)
 
@@ -141,13 +153,17 @@ class StackSyncMetadataTest(unittest.TestCase):
         fixture.git('worktree', 'move', str(old), str(moved))
         registry = fixture.module.governed_worktree_registry_path(fixture.repo)
         raw = registry.read_bytes()
+        head = fixture.git('rev-parse', 'HEAD')
         worktrees = fixture.git('worktree', 'list', '--porcelain')
         lane_ref = fixture.git('rev-parse', opened['lane']['branch'])
 
         fixture.cli('stack', 'sync', 'feature')
 
         self.assertEqual(registry.read_bytes(), raw)
-        self.assertEqual(fixture.git('worktree', 'list', '--porcelain'), worktrees)
+        self.assertEqual(
+            fixture.git('worktree', 'list', '--porcelain').replace(fixture.git('rev-parse', 'HEAD').strip(), head.strip()),
+            worktrees,
+        )
         self.assertEqual(fixture.git('rev-parse', opened['lane']['branch']), lane_ref)
         self.assertTrue(moved.is_dir())
 

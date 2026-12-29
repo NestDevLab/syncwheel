@@ -290,8 +290,10 @@ intent, `stack promote` may adopt it only from exact published stack, ref, and
 tombstone evidence; adoption must not publish a new remote state. Never leave a
 publish intent that no command can terminalize, and never let
 a foreign pending intent be the reason an unrelated publication cannot run.
-`stack sync` only records the stack branch in the selected manifest. It preserves
-unrelated unstaged primary product files, the index, ignore files and other refs.
+`stack sync` only records the stack branch in the selected manifest. It commits a
+git-tracked shared manifest alone on the integration branch and preserves unrelated
+unstaged primary product files, other index entries, ignore files and other refs.
+Repeat it to finish a sync that an earlier version left uncommitted.
 It refuses pending promotion or control recovery with an explicit remedy instead
 of performing recovery or worktree cleanup as a side effect.
 An explicit `--manifest` overrides an inherited personal profile or environment

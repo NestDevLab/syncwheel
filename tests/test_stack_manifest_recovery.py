@@ -90,7 +90,7 @@ class StackManifestRecoveryTest(unittest.TestCase):
         self.lane_path = Path(self.lane['path'])
         self.lane_index = Path(self.git('rev-parse', '--path-format=absolute', '--git-path',
                                         'index', cwd=self.lane_path).decode().strip())
-        self.cli('stack', 'sync', 'withdrawn')
+        fixtures.uncommitted_stack_sync(self.module, self.repo, 'withdrawn')
         self.assertEqual(self.git('diff', '--name-only').decode().strip(), '.syncwheel/manifest.json')
         self.assertEqual(self.git('diff', '--cached', '--name-only'), b'')
         self.before_events = self.module.load_ledger_events(self.repo, self.manifest)
@@ -332,7 +332,7 @@ raise SystemExit(syncwheel.main())
                     '--manifest', str(self.manifest), expected=2,
                     extra_env=self.env, cwd=self.lane_path,
                 )
-                self.assertIn('manifest recover-stack STACK', refused.stderr)
+                self.assertIn('manifest recover-stack withdrawn', refused.stderr)
                 self.assertIn('--repo ' + shlex.quote(str(self.repo)), refused.stderr)
                 self.assertEqual(self.snapshot(), before)
 
