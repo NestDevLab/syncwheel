@@ -8,6 +8,7 @@ import subprocess
 import sys
 import unittest
 
+import test_coordination as coordination_fixtures
 import test_syncwheel as fixtures
 
 
@@ -343,39 +344,102 @@ class StackSyncControlCommitTest(unittest.TestCase):
         self.assertEqual((self.repo / 'alpha.txt').read_text(), 'unrelated edit\n')
         self.assertEqual(self.git('diff', '--name-only'), 'alpha.txt')
 
-    def set_policy(self, policy):
+    def commit_manifest(self, change):
         data = self.f.read_manifest()
-        data.pop('syncwheel_tracking')
-        if policy:
-            data['syncwheel_tracking'] = policy
+        change(data)
         self.manifest.write_text(json.dumps(data, indent=2) + '\n')
         with self.module.ref_move_authorization(self.repo) as nonce:
             self.env[self.module.MANAGED_REF_MOVE_AUTH_ENV] = nonce
-            self.git('commit', '-qam', 'Change tracking policy')
+            self.git('commit', '-qam', 'Change control settings')
             del self.env[self.module.MANAGED_REF_MOVE_AUTH_ENV]
 
-    def assert_tracked_manifest_without_shared_policy(self, policy, shown):
-        self.set_policy(policy)
-        self.assertIn(f'syncwheel_tracking is {shown}', self.refuse_unchanged('stack', 'sync', 's1'))
-        self.stuck()
-        for command in ('push', 'sync'):
-            refused = self.refuse_unchanged('stack', command, 's1')
-            self.assertIn(f'syncwheel_tracking is {shown}', refused)
-            self.assertNotIn('syncwheel stack sync', refused)
-        self.run_named(refused, 'commit that policy with ', '. If ')
-        self.assertEqual(self.status(), 'A  .syncwheel/manifests/README.md')
-        unstage = shlex.split(refused.split('unstage it with ', 1)[1].split('. Then retry', 1)[0])
-        self.git(*unstage[1:])
+    def assert_rebuild_settles_sync(self, stack='s1', commits=None):
+        head = self.git('rev-parse', 'HEAD')
+        self.cli('stack', 'sync', stack)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git('diff', '--name-only'), MANIFEST)
+        refused = self.refuse_unchanged('stack', 'push', stack)
+        self.assertNotIn('syncwheel stack sync', refused)
+        self.run_named(refused, 'Rebuild the integration branch with ', ', then retry')
+        self.cli('stack', 'push', stack)
+        commits = commits or [self.first, self.second]
+        self.assertEqual(self.commits(stack), commits)
+        self.assertEqual(self.git('--git-dir', self.origin, 'rev-parse', f'pr/{stack}'), commits[-1])
+        return refused
+
+    def test_missing_policy_sync_is_settled_by_the_named_rebuild(self):
+        self.commit_manifest(lambda data: data.pop('syncwheel_tracking'))
+        refused = self.assert_rebuild_settles_sync()
+        self.assertEqual(self.status(), '')
+        self.assertIn('repo tracking set git-tracked --apply --repo ' + str(self.repo), refused)
+
+    def test_local_only_rebuild_drops_a_manifest_the_base_does_not_carry(self):
+        clean = self.git('rev-parse', self.base + '^')
+        first = self.commit_on('First clean change', clean)
+        second = self.advance('s2', first, 'Second clean change')
+
+        def change(data):
+            data['syncwheel_tracking'] = 'local-only'
+            data['integration'].update(base=clean, stacks=['s2'])
+            data['stacks'][1].update(base=clean, commits=[first])
+        self.commit_manifest(change)
+        refused = self.assert_rebuild_settles_sync('s2', [first, second])
+        self.assertNotIn('tracking set', refused)
+        self.assertEqual(self.git('ls-files', '--', MANIFEST), '')
+
+    def test_local_only_manifest_from_the_base_names_the_policy_command(self):
+        self.commit_manifest(lambda data: data.update(syncwheel_tracking='local-only'))
         self.cli('stack', 'sync', 's1')
+        refused = self.refuse_unchanged('stack', 'push', 's1')
+        # A rebuild keeps the manifest that the integration base carries.
+        self.assertNotIn('int rebuild', refused)
+        self.run_named(refused, 'commit that policy with ', '; if ')
+        self.assertEqual(self.status(), 'A  .syncwheel/manifests/README.md')
+        self.git(*shlex.split(refused.split('unstage it with ', 1)[1])[1:])
         self.cli('stack', 'push', 's1')
-        self.assertEqual(self.commits(), [self.first, self.second])
         self.assertEqual(self.git('diff', '--name-only', 'HEAD'), '')
 
-    def test_tracked_manifest_with_missing_policy_names_the_policy_command(self):
-        self.assert_tracked_manifest_without_shared_policy(None, 'not set')
+    def test_coordinated_local_only_sync_is_settled_by_the_named_rebuild(self):
+        fixture = coordination_fixtures.ActiveActiveCoordinationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        origin = fixture.create_remote()
+        repo = fixture.clone(origin, 'work')
+        fixture.init_coordinated(repo)
+        tip = fixture.commit_on_branch(repo, 'pr/feature', 'first.txt')
+        fixture.run_cli(repo, 'stack', 'create', 'feature', tip, '--branch', 'pr/feature')
+        fixture.git(repo, 'switch', '-q', 'integration/shared')
+        path = repo / MANIFEST
+        data = json.loads(path.read_text())
+        data['syncwheel_tracking'] = 'local-only'
+        path.write_text(json.dumps(data, indent=2) + '\n')
+        fixture.git(repo, 'commit', '-qam', 'Use a local-only policy')
+        fixture.run_cli(repo, 'int', 'rebuild', '--reason', 'fixture')
+        fixture.run_cli(repo, 'int', 'push')
+        fixture.run_cli(repo, 'stack', 'push', 'feature')
+        fixture.git(repo, 'switch', '-q', 'pr/feature')
+        (repo / 'second.txt').write_text('second\n')
+        fixture.git(repo, 'add', 'second.txt')
+        fixture.git(repo, 'commit', '-qm', 'Second change')
+        second = fixture.git(repo, 'rev-parse', 'HEAD').stdout.strip()
+        fixture.git(repo, 'switch', '-q', 'integration/shared')
 
-    def test_tracked_manifest_with_local_only_policy_names_the_policy_command(self):
-        self.assert_tracked_manifest_without_shared_policy('local-only', 'local-only')
+        executable = fixture.bin_dir / 'syncwheel'
+        executable.unlink()
+        self.write_script(executable, 'exec ' + shlex.join([sys.executable, str(fixtures.CLI)]) + ' "$@"')
+        fixture.run_cli(repo, 'hooks', 'install', '--apply')
+        self.assertEqual(fixture.git(repo, 'status', '--porcelain').stdout, '')
+
+        fixture.run_cli(repo, 'stack', 'sync', 'feature')
+        self.assertEqual(fixture.git(repo, 'diff', '--name-only').stdout.strip(), MANIFEST)
+        refused = fixture.run_cli(repo, 'stack', 'push', 'feature', expected=2).stderr
+        self.assertNotIn('tracking set', refused)
+        command = shlex.split(refused.split('Rebuild the integration branch with ', 1)[1].split(', then retry', 1)[0])
+        fixture.run_cli(repo, *command[1:])
+        fixture.run_cli(repo, 'stack', 'push', 'feature')
+
+        self.assertEqual(fixture.git(repo, 'status', '--porcelain').stdout, '')
+        self.assertEqual(fixture.git(origin, 'rev-parse', 'pr/feature').stdout.strip(), second)
 
     def test_kill_before_the_index_update_names_the_exact_repair(self):
         head = self.git('rev-parse', 'HEAD')

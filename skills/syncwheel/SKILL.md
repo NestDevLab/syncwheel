@@ -570,7 +570,10 @@ the selected manifest and ledger, and commits a git-tracked shared manifest alon
 the integration branch; it does not recover promotions or clean up lanes. If an earlier
 version left that manifest uncommitted, repeat `stack sync <id>`; it accepts only the
 exact last recorded sync. It refuses a lane's own git-tracked copy and prints the
-primary command; a copy that an earlier version left modified can be discarded.
+primary command. If an earlier version left such a copy modified, inspect it with
+`git diff -- .syncwheel/manifest.json` and discard it only if the sole difference is that
+stack's commit list; otherwise keep the edit. With a missing or `local-only` policy sync
+makes no control commit; follow the command that the next refusal prints.
 Conflicts, unrelated staged
 paths and dirty shared control metadata still stop these operations. Pending control
 recovery requires the printed explicit remedy; metadata commands never start it on a

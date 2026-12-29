@@ -21855,7 +21855,7 @@ def dirty_primary_control_manifest_refusal(primary_root):
     """Name only commands whose own proof accepts the manifest change found here."""
     primary_root = Path(primary_root)
     manifest_path = primary_root / '.syncwheel' / 'manifest.json'
-    synced, reason, saved_stack, shared = None, '', None, False
+    synced, reason, saved_stack, shared, policy_remedy = None, '', None, False, ''
     scope = _READONLY_DIAGNOSTICS.set(True)
     try:
         saves = [event['payload'] for event in load_ledger_events(primary_root, manifest_path)
@@ -21866,7 +21866,10 @@ def dirty_primary_control_manifest_refusal(primary_root):
         try:
             synced = require_recorded_stack_sync(primary_root, manifest_path)
             shared = control_manifest_tracking(primary_root, manifest_path) == SYNCWHEEL_TRACKING_GIT_TRACKED
-            require_stack_sync_commit_checkout(primary_root, manifest_path, synced['id'], primary_root)
+            if shared:
+                require_stack_sync_commit_checkout(primary_root, manifest_path, synced['id'], primary_root)
+            else:
+                policy_remedy = uncommitted_sync_policy_remedy(primary_root, manifest_path)
         except (SyncwheelError, OSError, UnicodeError) as exc:
             synced, reason = None, str(exc)
     except (SyncwheelError, OSError, UnicodeError) as exc:
@@ -21876,7 +21879,7 @@ def dirty_primary_control_manifest_refusal(primary_root):
     message = 'primary checkout control manifest is dirty; '
     if synced and not shared:
         return (message + f"the only change is the last recorded sync of stack {synced['id']!r}, but "
-                + stack_sync_tracking_refusal(primary_root, manifest_path))
+                + policy_remedy)
     if synced:
         command = shlex.join(['syncwheel', 'stack', 'sync', synced['id'],
                               *manifest_path_remedy_options(primary_root, manifest_path)])
@@ -21929,14 +21932,33 @@ def control_manifest_tracking(root, manifest_path):
     return (manifest or {}).get('syncwheel_tracking') or 'not set'
 
 
-def stack_sync_tracking_refusal(root, manifest_path):
-    policy = control_manifest_tracking(root, manifest_path)
-    choose = shlex.join(['syncwheel', 'repo', 'tracking', 'set', 'git-tracked', '--apply',
-                         *manifest_path_remedy_options(root, manifest_path)])
+def uncommitted_sync_policy_remedy(root, manifest_path):
+    """Name what commits a recorded sync when the tracking policy leaves it uncommitted."""
+    manifest, _ = _manifest_storage.load_manifest(root, manifest_path)
+    selection = manifest_path_remedy_options(root, manifest_path)
+    integration = manifest['integration']
+    branch = get_current_branch(root)
+    if branch != integration['branch']:
+        raise SyncwheelError(f"{root} is on {branch!r}, not on integration branch {integration['branch']!r}")
+    policy = manifest.get('syncwheel_tracking')
+    message = f"stack sync does not commit it while syncwheel_tracking is {policy or 'not set'}. "
+    # A rebuild settles the control commit, or drops one that only the integration branch
+    # carries. It cannot change a manifest that comes from the integration base itself.
+    rebuild = not control_manifest_stays_untracked(manifest) or git(
+        root, 'cat-file', '-e', f"{integration['base']}:.syncwheel/manifest.json", check=False,
+    ).returncode != 0
+    if rebuild:
+        message += 'Rebuild the integration branch with ' + shlex.join(
+            ['syncwheel', 'int', 'rebuild', *selection, '--reason', 'REASON']) + ', then retry'
+        if policy is not None:
+            return message
+        message += '. Or, if'
+    else:
+        message += 'If'
+    choose = shlex.join(['syncwheel', 'repo', 'tracking', 'set', 'git-tracked', '--apply', *selection])
     unstage = shlex.join(['git', '-C', str(root), 'restore', '--staged', '--', '.syncwheel/manifests/README.md'])
-    return (f'Git tracks the control manifest while syncwheel_tracking is {policy}, so stack sync cannot commit it. '
-            f'If this repository shares its manifest, commit that policy with {choose}. '
-            f'If .syncwheel/manifests/README.md is then staged, unstage it with {unstage}. Then retry')
+    return (message + f' this repository shares its manifest, commit that policy with {choose}; '
+            f'if .syncwheel/manifests/README.md is then staged, unstage it with {unstage}')
 
 
 def refuse_stale_control_index(root):
@@ -21997,8 +22019,6 @@ def prepare_stack_sync_checkouts(repo_root, manifest_path, primary_root, stack_i
     require_metadata_primary_index(repo_root, retry_sync=stack_id if commits else None)
     if commits:
         require_stack_sync_commit_checkout(repo_root, manifest_path, stack_id, primary_root)
-    elif tracking:
-        raise SyncwheelError(stack_sync_tracking_refusal(repo_root, manifest_path))
     return commits
 
 

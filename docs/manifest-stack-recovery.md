@@ -75,15 +75,26 @@ named in the refusal, sync, then restore the newer commits and sync again. Set o
 tracked changes aside with the printed `git stash` command.
 
 If Git tracks the manifest but `syncwheel_tracking` is missing or `local-only`,
-`stack sync` has no policy that allows a control commit and refuses before writing.
-When the repository shares its manifest, run the printed `repo tracking set git-tracked
---apply`, which also commits a sync left uncommitted. If it leaves
+`stack sync` saves it without a control commit, and later commands refuse the modified
+file. With the rest of the primary checkout clean, rebuild the integration branch:
+
+```bash
+syncwheel int rebuild --reason "Record the synced stack"
+```
+
+This commits the manifest when the policy is missing or active-active coordination is
+enabled. In a `local-only` repository without coordination, it drops the manifest from
+the integration branch instead. It cannot settle a `local-only` manifest that the
+integration base itself carries. In that case, if the repository shares its manifest,
+run the printed `repo tracking set git-tracked --apply`. If that leaves
 `.syncwheel/manifests/README.md` staged, unstage it with the printed command.
 
 A sync run from a lane's own copy of a git-tracked manifest refuses and prints the
 command for the primary checkout. Earlier versions left that copy modified. Sync the
-stack from the primary, then discard the copy's change from the lane with
-`git restore .syncwheel/manifest.json`.
+stack from the primary, then inspect the copy in the lane with
+`git diff -- .syncwheel/manifest.json`. Discard it with
+`git restore .syncwheel/manifest.json` only if the sole difference is that stack's
+commit list. Otherwise it holds an edit that exists nowhere else: keep it.
 
 If a sync is killed after its control commit but before the index update, the manifest
 shows as staged although the working file matches HEAD. Later commands recognize this
