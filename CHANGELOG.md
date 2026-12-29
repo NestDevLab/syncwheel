@@ -4,6 +4,9 @@
 
 - Commit a git-tracked shared manifest after `stack sync`, in a control commit holding only that file, so later commands are no longer refused. Preserve unrelated unstaged product changes, refuse unsafe checkouts before writing, and restore the manifest if Git rejects the commit.
 - Finish a sync that an earlier version left uncommitted by repeating `stack sync <stack>`. Accept only the exact last recorded sync with an unmoved source branch, published or not. Refusals for a dirty control manifest now name the command that accepts the state found.
+- Refuse `stack sync` on a governed lane's own copy of a git-tracked manifest and print the command for the primary checkout. Previously it left the lane's copy modified; that copy can be discarded.
+- Refuse `stack sync` before writing when Git tracks the control manifest but `syncwheel_tracking` is missing or `local-only`, and name the policy command. Previously it left a change that no later command accepted.
+- After a control commit interrupted before its index update, name the exact command that updates the index entry.
 
 ## 0.53.29 - 2026-12-27
 

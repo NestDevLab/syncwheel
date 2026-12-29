@@ -108,6 +108,14 @@ def _manifest_events(events):
     return [event for event in events if event['type'] in {'manifest_saved', 'manifest_initialized'}]
 
 
+def _effective_saves(events):
+    """Drop trailing sync rollbacks; callers bind the restored bytes by digest."""
+    saves = _manifest_events(events)
+    while saves and _receipt_payload(saves[-1]).get('reason') == STACK_SYNC_ROLLBACK:
+        saves.pop()
+    return saves
+
+
 def _target_summary(event, stack_id):
     rows = [item for item in (_receipt_payload(event).get('stacks') or []) if item['id'] == stack_id]
     require(len(rows) <= 1, 'ambiguous target stack in the native manifest ledger')
@@ -116,10 +124,7 @@ def _target_summary(event, stack_id):
 
 def recorded_stack_sync(head_bytes, dirty_bytes, manifest_path, events):
     """Return the stack whose last recorded sync is the whole manifest change."""
-    saves = _manifest_events(events)
-    # A rolled back retry restores earlier bytes; the digest below still binds them.
-    while saves and _receipt_payload(saves[-1]).get('reason') == STACK_SYNC_ROLLBACK:
-        saves.pop()
+    saves = _effective_saves(events)
     payload = _receipt_payload(saves[-1]) if saves else {}
     context = payload.get('context') or {}
     require(payload.get('reason') == 'stack_sync' and context.get('stack'),
@@ -166,7 +171,7 @@ class StackRecovery:
 
     def history(self, manifest, head, stack, events, head_stack, source_tip):
         stack_id, branch = self.stack_id, stack['branch']
-        saves = _manifest_events(events)
+        saves = _effective_saves(events)
         require(saves, 'no native manifest ledger evidence')
         latest = saves[-1]
         payload = _receipt_payload(latest)

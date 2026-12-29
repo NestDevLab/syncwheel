@@ -569,7 +569,8 @@ non-coordinated archive, and stack sync without pending recovery. Stack sync upd
 the selected manifest and ledger, and commits a git-tracked shared manifest alone on
 the integration branch; it does not recover promotions or clean up lanes. If an earlier
 version left that manifest uncommitted, repeat `stack sync <id>`; it accepts only the
-exact last recorded sync.
+exact last recorded sync. It refuses a lane's own git-tracked copy and prints the
+primary command; a copy that an earlier version left modified can be discarded.
 Conflicts, unrelated staged
 paths and dirty shared control metadata still stop these operations. Pending control
 recovery requires the printed explicit remedy; metadata commands never start it on a

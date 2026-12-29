@@ -1198,7 +1198,9 @@ manifest is also committed on the integration branch, in a control commit that
 holds only that file. Unrelated unstaged product changes in the primary are
 preserved, along with other index entries and ignore files. Sync refuses before
 writing when that commit is unsafe: another branch is checked out, a Git operation
-is unfinished, or the index is locked. Pending promotion or control recovery must be completed through the
+is unfinished, or the index is locked. It also refuses when Git tracks the manifest
+but `syncwheel_tracking` is missing or `local-only`, and when the selected manifest
+is a lane's own copy; the refusal prints the command to use. Pending promotion or control recovery must be completed through the
 printed explicit remedy before retrying; syncing does not recover promotions or
 clean up worktrees. Conflicts, staged changes and dirty shared control metadata
 remain blocking, with one exception: repeating `stack sync <id>` commits a sync of

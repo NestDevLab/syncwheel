@@ -64,7 +64,7 @@ It creates the missing control commit, which contains only the manifest, and pus
 nothing. It accepts the change only when all of these hold:
 
 - the manifest is exactly the one saved by the last recorded sync of that stack,
-  and differs from HEAD only in that stack's commits
+  and differs from HEAD only in that stack's commits, with an unchanged file mode
 - the source branch is still at the last recorded commit
 - nothing is staged and no other tracked file has changes; untracked files are left alone
 - the integration branch is checked out, with no unfinished Git operation
@@ -73,6 +73,21 @@ Manual edits and any other difference refuse without writing. If the source bran
 moved, keep its newer commits on another branch, return the source to the commit
 named in the refusal, sync, then restore the newer commits and sync again. Set other
 tracked changes aside with the printed `git stash` command.
+
+If Git tracks the manifest but `syncwheel_tracking` is missing or `local-only`,
+`stack sync` has no policy that allows a control commit and refuses before writing.
+When the repository shares its manifest, run the printed `repo tracking set git-tracked
+--apply`, which also commits a sync left uncommitted. If it leaves
+`.syncwheel/manifests/README.md` staged, unstage it with the printed command.
+
+A sync run from a lane's own copy of a git-tracked manifest refuses and prints the
+command for the primary checkout. Earlier versions left that copy modified. Sync the
+stack from the primary, then discard the copy's change from the lane with
+`git restore .syncwheel/manifest.json`.
+
+If a sync is killed after its control commit but before the index update, the manifest
+shows as staged although the working file matches HEAD. Later commands recognize this
+state and print `git restore --staged -- .syncwheel/manifest.json`.
 
 ## Publishing a shared control change
 

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import unittest
@@ -187,7 +188,13 @@ class StackSyncControlCommitTest(unittest.TestCase):
         event = self.module.load_ledger_events(self.repo, self.manifest)[-1]
         self.assertEqual(event['payload']['reason'], 'stack_sync_rollback')
 
-        # A vetoed retry of an uncommitted sync must stay recoverable.
+        # A vetoed retry of an uncommitted sync must stay recoverable, or withdrawable.
+        tip = self.advance('s2', self.first)
+        self.stuck('s2')
+        self.cli('stack', 'sync', 's2', expected=2)
+        plan = json.loads(self.cli('manifest', 'recover-stack', 's2', '--reason', 'fixture').stdout)
+        self.assertEqual(plan['sourceTip'], tip)
+        self.git('restore', MANIFEST)
         self.stuck()
         self.cli('stack', 'sync', 's1', expected=2)
         self.assertEqual(self.git('diff', '--name-only'), MANIFEST)
@@ -214,7 +221,12 @@ class StackSyncControlCommitTest(unittest.TestCase):
     def test_lane_manifest_copy_names_the_primary_command(self):
         lane = self.f.tmp / 'lane'
         self.git('worktree', 'add', '-q', '-b', 'lane', lane, 'main-integration')
+        self.refuse_unchanged('stack', 'sync', 's1', '--repo', lane)
+        self.assertEqual(self.git('status', '--porcelain', cwd=lane), '')
+        # Older versions left such a copy modified; it holds nothing the primary sync needs.
+        fixtures.uncommitted_stack_sync(self.module, lane, 's1')
         refused = self.refuse_unchanged('stack', 'sync', 's1', '--repo', lane)
+        self.git('restore', MANIFEST, cwd=lane)
         self.assertEqual(self.git('status', '--porcelain', cwd=lane), '')
         self.run_named(refused, 'Use ')
         self.assertEqual(self.commits(), [self.first, self.second])
@@ -302,8 +314,17 @@ class StackSyncControlCommitTest(unittest.TestCase):
             self.manifest.write_bytes(recorded + b'\n')
             self.assertIn('native serialization', self.refuse_unchanged('stack', 'sync', 's1'))
         self.manifest.write_bytes(recorded)
+        with self.subTest(change='file mode'):
+            mode = self.manifest.stat().st_mode
+            self.manifest.chmod(0o755)
+            self.assertIn('file mode changed from 100644 to 100755', self.refuse_unchanged('stack', 'sync', 's1'))
+            self.manifest.chmod(mode)
         with self.subTest(change='other tracked file'):
             (self.repo / 'alpha.txt').write_text('unrelated edit\n')
+            edit(title)
+            # Setting files aside cannot help while the manifest itself is unproven.
+            self.assertNotIn('stash', self.refuse_unchanged('stack', 'sync', 's1'))
+            self.manifest.write_bytes(recorded)
             refused = self.refuse_unchanged('stack', 'sync', 's1')
             command = shlex.split(refused.split('set them aside first with ', 1)[1].split('. manifest', 1)[0])
             self.assertEqual(command[-2:], ['--', 'alpha.txt'])
@@ -321,6 +342,64 @@ class StackSyncControlCommitTest(unittest.TestCase):
         self.git('stash', 'pop')
         self.assertEqual((self.repo / 'alpha.txt').read_text(), 'unrelated edit\n')
         self.assertEqual(self.git('diff', '--name-only'), 'alpha.txt')
+
+    def set_policy(self, policy):
+        data = self.f.read_manifest()
+        data.pop('syncwheel_tracking')
+        if policy:
+            data['syncwheel_tracking'] = policy
+        self.manifest.write_text(json.dumps(data, indent=2) + '\n')
+        with self.module.ref_move_authorization(self.repo) as nonce:
+            self.env[self.module.MANAGED_REF_MOVE_AUTH_ENV] = nonce
+            self.git('commit', '-qam', 'Change tracking policy')
+            del self.env[self.module.MANAGED_REF_MOVE_AUTH_ENV]
+
+    def assert_tracked_manifest_without_shared_policy(self, policy, shown):
+        self.set_policy(policy)
+        self.assertIn(f'syncwheel_tracking is {shown}', self.refuse_unchanged('stack', 'sync', 's1'))
+        self.stuck()
+        for command in ('push', 'sync'):
+            refused = self.refuse_unchanged('stack', command, 's1')
+            self.assertIn(f'syncwheel_tracking is {shown}', refused)
+            self.assertNotIn('syncwheel stack sync', refused)
+        self.run_named(refused, 'commit that policy with ', '. If ')
+        self.assertEqual(self.status(), 'A  .syncwheel/manifests/README.md')
+        unstage = shlex.split(refused.split('unstage it with ', 1)[1].split('. Then retry', 1)[0])
+        self.git(*unstage[1:])
+        self.cli('stack', 'sync', 's1')
+        self.cli('stack', 'push', 's1')
+        self.assertEqual(self.commits(), [self.first, self.second])
+        self.assertEqual(self.git('diff', '--name-only', 'HEAD'), '')
+
+    def test_tracked_manifest_with_missing_policy_names_the_policy_command(self):
+        self.assert_tracked_manifest_without_shared_policy(None, 'not set')
+
+    def test_tracked_manifest_with_local_only_policy_names_the_policy_command(self):
+        self.assert_tracked_manifest_without_shared_policy('local-only', 'local-only')
+
+    def test_kill_before_the_index_update_names_the_exact_repair(self):
+        head = self.git('rev-parse', 'HEAD')
+        program = (
+            'import os, signal, sys\n'
+            f'sys.path.insert(0, {str(Path(fixtures.CLI).parent)!r})\n'
+            'import syncwheel\n'
+            'from syncwheel_guarded_metadata import GuardedMetadataRollback\n'
+            'GuardedMetadataRollback._align_index = lambda *_: os.kill(os.getpid(), signal.SIGKILL)\n'
+            "sys.argv = ['syncwheel', 'stack', 'sync', 's1']\n"
+            'syncwheel.main()\n'
+        )
+        killed = subprocess.run([sys.executable, '-c', program], cwd=self.repo,
+                                env={**os.environ, **self.env}, capture_output=True)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        self.assertEqual(self.git('rev-parse', 'HEAD^'), head)
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), MANIFEST)
+        for command in (('sync', 's1'), ('push', 's1'), ('add', 's1', self.second)):
+            refused = self.refuse_unchanged('stack', *command)
+            self.assertIn('index entry is still the previous version', refused)
+        repair = shlex.split(refused.split('Update it with ', 1)[1].split(', then retry', 1)[0])
+        self.git(*repair[1:])
+        self.assertEqual(self.status(), '')
+        self.cli('stack', 'push', 's1')
 
     def test_retry_refuses_an_edit_that_an_earlier_uncommitted_sync_recorded(self):
         """The ledger proves the last save, not other differences it carried from the file."""

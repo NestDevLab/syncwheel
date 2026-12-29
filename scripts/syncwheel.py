@@ -21855,7 +21855,7 @@ def dirty_primary_control_manifest_refusal(primary_root):
     """Name only commands whose own proof accepts the manifest change found here."""
     primary_root = Path(primary_root)
     manifest_path = primary_root / '.syncwheel' / 'manifest.json'
-    synced, reason, saved_stack = None, '', None
+    synced, reason, saved_stack, shared = None, '', None, False
     scope = _READONLY_DIAGNOSTICS.set(True)
     try:
         saves = [event['payload'] for event in load_ledger_events(primary_root, manifest_path)
@@ -21865,6 +21865,7 @@ def dirty_primary_control_manifest_refusal(primary_root):
         withdrawal = native_stack_withdrawal_preview(primary_root, manifest_path, saved_stack)
         try:
             synced = require_recorded_stack_sync(primary_root, manifest_path)
+            shared = control_manifest_tracking(primary_root, manifest_path) == SYNCWHEEL_TRACKING_GIT_TRACKED
             require_stack_sync_commit_checkout(primary_root, manifest_path, synced['id'], primary_root)
         except (SyncwheelError, OSError, UnicodeError) as exc:
             synced, reason = None, str(exc)
@@ -21873,6 +21874,9 @@ def dirty_primary_control_manifest_refusal(primary_root):
     finally:
         _READONLY_DIAGNOSTICS.reset(scope)
     message = 'primary checkout control manifest is dirty; '
+    if synced and not shared:
+        return (message + f"the only change is the last recorded sync of stack {synced['id']!r}, but "
+                + stack_sync_tracking_refusal(primary_root, manifest_path))
     if synced:
         command = shlex.join(['syncwheel', 'stack', 'sync', synced['id'],
                               *manifest_path_remedy_options(primary_root, manifest_path)])
@@ -21890,13 +21894,6 @@ def dirty_primary_control_manifest_refusal(primary_root):
 
 def require_recorded_stack_sync(root, manifest_path):
     """Prove that a dirty control manifest is exactly the last native stack sync."""
-    changed = [name for name in git(
-        root, 'diff', '--name-only', '-z', env={'GIT_OPTIONAL_LOCKS': '0'},
-    ).stdout.split('\0') if name]
-    others = [name for name in changed if name != '.syncwheel/manifest.json']
-    if others:
-        raise SyncwheelError('other tracked files also have changes; set them aside first with '
-                             + shlex.join(['git', '-C', str(root), 'stash', 'push', '--', *others]))
     stack = recorded_stack_sync(
         git_bytes(root, 'show', 'HEAD:.syncwheel/manifest.json'), manifest_path.read_bytes(),
         manifest_path, load_ledger_events(root, manifest_path),
@@ -21911,7 +21908,52 @@ def require_recorded_stack_sync(root, manifest_path):
             f"{stack['id']!r}. Keep any newer commits on another branch and return the source "
             f'branch to {recorded} before retrying'
         )
+    # `:<old mode> <new mode> ...` pairs with the path that follows it.
+    fields = git(root, 'diff', '--raw', '--no-renames', '-z', env={'GIT_OPTIONAL_LOCKS': '0'}).stdout.split('\0')
+    changed = dict(zip(fields[1::2], fields[::2]))
+    modes = changed.pop('.syncwheel/manifest.json', ':- -').split()[:2]
+    if modes[0].lstrip(':') != modes[1]:
+        raise SyncwheelError(f'the manifest file mode changed from {modes[0].lstrip(":")} to {modes[1]}; '
+                             'restore the mode before retrying')
+    if changed:
+        raise SyncwheelError('other tracked files also have changes; set them aside first with '
+                             + shlex.join(['git', '-C', str(root), 'stash', 'push', '--', *changed]))
     return stack
+
+
+def control_manifest_tracking(root, manifest_path):
+    """Return the policy of a control manifest that Git tracks, or None when it does not."""
+    if manifest_path != root / '.syncwheel' / 'manifest.json' or not git_path_is_tracked(root, manifest_path):
+        return None
+    manifest, _ = _manifest_storage.load_manifest(root, manifest_path)
+    return (manifest or {}).get('syncwheel_tracking') or 'not set'
+
+
+def stack_sync_tracking_refusal(root, manifest_path):
+    policy = control_manifest_tracking(root, manifest_path)
+    choose = shlex.join(['syncwheel', 'repo', 'tracking', 'set', 'git-tracked', '--apply',
+                         *manifest_path_remedy_options(root, manifest_path)])
+    unstage = shlex.join(['git', '-C', str(root), 'restore', '--staged', '--', '.syncwheel/manifests/README.md'])
+    return (f'Git tracks the control manifest while syncwheel_tracking is {policy}, so stack sync cannot commit it. '
+            f'If this repository shares its manifest, commit that policy with {choose}. '
+            f'If .syncwheel/manifests/README.md is then staged, unstage it with {unstage}. Then retry')
+
+
+def refuse_stale_control_index(root):
+    """Name the repair for a control commit whose index update was interrupted."""
+    staged = git(root, 'diff', '--cached', '--name-only', '-z').stdout
+    if staged != '.syncwheel/manifest.json\0':
+        return
+    previous = git(root, 'rev-parse', '--verify', '--quiet', 'HEAD~1:.syncwheel/manifest.json', check=False).stdout
+    indexed = git(root, 'rev-parse', '--verify', '--quiet', ':.syncwheel/manifest.json', check=False).stdout
+    if not indexed or indexed != previous or git(
+        root, 'diff', '--quiet', 'HEAD', '--', '.syncwheel/manifest.json',
+        check=False, env={'GIT_OPTIONAL_LOCKS': '0'},
+    ).returncode != 0:
+        return
+    restore = shlex.join(['git', '-C', str(root), 'restore', '--staged', '--', '.syncwheel/manifest.json'])
+    raise SyncwheelError('the control manifest is committed, but its Git index entry is still the previous '
+                         f'version. Update it with {restore}, then retry')
 
 
 def require_stack_sync_commit_checkout(root, manifest_path, stack_id, primary_root):
@@ -21947,20 +21989,23 @@ def prepare_stack_sync_checkouts(repo_root, manifest_path, primary_root, stack_i
     """Check every touched checkout and say whether sync owes a control commit."""
     if repo_root != primary_root:
         require_metadata_primary_index(primary_root)
-    control = manifest_path == repo_root / '.syncwheel' / 'manifest.json'
-    commits = False
-    if control and git_path_is_tracked(repo_root, manifest_path):
-        manifest, _ = _manifest_storage.load_manifest(repo_root, manifest_path)
-        commits = bool(manifest) and manifest.get('syncwheel_tracking') == SYNCWHEEL_TRACKING_GIT_TRACKED
+    tracking = control_manifest_tracking(repo_root, manifest_path)
+    commits = tracking == SYNCWHEEL_TRACKING_GIT_TRACKED
+    if commits and repo_root != primary_root:
+        # A lane copy names the primary command, whether or not the copy is modified.
+        require_stack_sync_commit_checkout(repo_root, manifest_path, stack_id, primary_root)
     require_metadata_primary_index(repo_root, retry_sync=stack_id if commits else None)
     if commits:
         require_stack_sync_commit_checkout(repo_root, manifest_path, stack_id, primary_root)
+    elif tracking:
+        raise SyncwheelError(stack_sync_tracking_refusal(repo_root, manifest_path))
     return commits
 
 
 def require_metadata_primary_index(primary_root, *, retry_sync=None):
     if git(primary_root, 'ls-files', '-u').stdout.strip():
         raise SyncwheelError('primary checkout has index conflicts')
+    refuse_stale_control_index(primary_root)
     staged = git(primary_root, 'diff', '--cached', '--name-only', '-z').stdout.split('\0')
     if any(staged):
         raise SyncwheelError('primary checkout has unrelated staged paths: '
@@ -22085,6 +22130,8 @@ def primary_checkout_preflight(args):
             command_int_push,
             command_coordination_compose,
         }
+        if args.func in bounded_publication_commands or args.func in scoped_primary_commands:
+            refuse_stale_control_index(primary_root)
         if args.func in bounded_publication_commands:
             if git(primary_root, 'ls-files', '-u').stdout.strip() or git(
                 primary_root, 'diff', '--cached', '--quiet', check=False
